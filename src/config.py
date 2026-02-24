@@ -1,0 +1,80 @@
+"""
+應用程式設定管理模組。
+
+從 .env 檔案讀取環境變數並提供統一的設定存取介面。
+"""
+
+import os
+from dataclasses import dataclass, field
+
+import torch
+from dotenv import load_dotenv
+
+
+@dataclass
+class AppConfig:
+    """應用程式設定。"""
+
+    # Telegram
+    telegram_bot_token: str = ""
+
+    # ASR 引擎選擇（qwen / breeze）
+    asr_engine: str = "qwen"
+
+    # Qwen 模型設定
+    model_name: str = "Qwen/Qwen3-ASR-1.7B"
+    forced_aligner_name: str = "Qwen/Qwen3-ForcedAligner-0.6B"
+    enable_timestamps: bool = True
+    max_new_tokens: int = 512
+
+    # Breeze 模型設定
+    breeze_model_name: str = "MediaTek-Research/Breeze-ASR-25"
+
+    # VAD（語音活動偵測）
+    enable_vad: bool = True
+
+    # 應用程式
+    max_text_length: int = 4000
+
+    # 日誌
+    log_level: str = "INFO"
+
+    # 裝置（自動偵測）
+    device: str = field(init=False)
+    dtype: torch.dtype = field(init=False, default=torch.bfloat16)
+
+    def __post_init__(self):
+        """自動偵測 CUDA 可用性。"""
+        if torch.cuda.is_available():
+            self.device = "cuda:0"
+        else:
+            self.device = "cpu"
+
+
+def load_config() -> AppConfig:
+    """
+    從 .env 檔案載入設定。
+
+    Returns:
+        AppConfig: 應用程式設定實例。
+    """
+    load_dotenv()
+
+    config = AppConfig(
+        telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", ""),
+        asr_engine=os.getenv("ASR_ENGINE", "qwen"),
+        model_name=os.getenv("MODEL_NAME", "Qwen/Qwen3-ASR-1.7B"),
+        forced_aligner_name=os.getenv(
+            "FORCED_ALIGNER_NAME", "Qwen/Qwen3-ForcedAligner-0.6B"
+        ),
+        enable_timestamps=os.getenv("ENABLE_TIMESTAMPS", "true").lower() == "true",
+        max_new_tokens=int(os.getenv("MAX_NEW_TOKENS", "512")),
+        breeze_model_name=os.getenv(
+            "BREEZE_MODEL_NAME", "MediaTek-Research/Breeze-ASR-25"
+        ),
+        enable_vad=os.getenv("ENABLE_VAD", "true").lower() == "true",
+        max_text_length=int(os.getenv("MAX_TEXT_LENGTH", "4000")),
+        log_level=os.getenv("LOG_LEVEL", "INFO"),
+    )
+
+    return config
