@@ -1,0 +1,43 @@
+# ==========================================
+# Qwen3-ASR 核心與分詞器依賴
+# ==========================================
+transformers>=4.48.0
+accelerate
+tiktoken
+sentencepiece
+
+# ==========================================
+# 音訊處理套件 (開會情境必備)
+# ==========================================
+# librosa & soundfile: 讀取與處理各種取樣率的音檔
+librosa
+soundfile
+# pydub: 處理 mp3、m4a 等非標準格式，或是進行音檔裁切超好用
+pydub
+# ffmpeg-python: 讓你在 Python 裡直接呼叫 ffmpeg 處理複雜的音訊轉檔
+ffmpeg-python
+# torchaudio: Breeze-ASR-25 用來載入與 resample 音訊
+torchaudio
+# silero-vad: 語音活動偵測，過濾靜音段落
+silero-vad
+numpy
+scipy
+
+# ==========================================
+# 後端 API 與進階工具 (為你的 ASR Bot 鋪路)
+# ==========================================
+# FastAPI 家族: 如果你之後想把這個 ASR 包裝成一個 API，讓其他程式 (如龍蝦) 呼叫
+fastapi
+uvicorn
+python-multipart  # 讓 FastAPI 能夠接收上傳的音訊檔案
+
+# ==========================================
+# 其他實用工具
+# ==========================================
+# python-dotenv: 方便你未來管理環境變數或 API Key
+python-dotenv
+
+# ==========================================
+# Telegram Bot
+# ==========================================
+python-telegram-bot>=21.0

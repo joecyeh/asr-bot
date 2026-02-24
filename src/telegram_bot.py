@@ -1,0 +1,234 @@
+"""
+Telegram Bot 模組。
+
+接收使用者上傳的音訊檔案，進行語音辨識後回傳逐字稿。
+"""
+
+import os
+import tempfile
+
+from telegram import Update
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
+
+from .audio_utils import cleanup_temp_files, is_supported_audio
+from .config import AppConfig
+from .logger import get_logger
+from .transcriber import TranscriptResult, transcribe_file
+
+
+# 模型實例（由 setup_bot 時注入）
+_model = None
+_config = None
+
+
+def _get_logger():
+    global _config
+    level = _config.log_level if _config else "INFO"
+    return get_logger(__name__, level)
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """處理 /start 指令。"""
+    logger = _get_logger()
+    user = update.effective_user
+    logger.info(f"使用者 {user.id} ({user.full_name}) 啟動了 Bot")
+
+    await update.message.reply_text(
+        "👋 你好！我是 ASR 語音辨識機器人。\n\n"
+        "📎 請傳送語音訊息或上傳音訊檔案，我會幫你轉成文字逐字稿。\n\n"
+        "支援格式：m4a、mp3、ogg、flac、wav、opus 等\n"
+        "⏱️ 逐字稿會附上時間戳記方便對照。"
+    )
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """處理 /help 指令。"""
+    await update.message.reply_text(
+        "📖 使用說明：\n\n"
+        "1️⃣ 直接傳送語音訊息（Voice Message）\n"
+        "2️⃣ 或上傳音訊檔案（Audio / Document）\n"
+        "3️⃣ 等待幾秒鐘，我會回傳逐字稿\n\n"
+        "💡 若逐字稿太長，會以 .txt 檔案回傳。"
+    )
+
+
+async def _process_audio(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    file_id: str,
+    file_name: str | None = None,
+) -> None:
+    """
+    下載並處理音訊檔案。
+
+    Args:
+        update: Telegram 更新物件。
+        context: Bot context。
+        file_id: Telegram 檔案 ID。
+        file_name: 原始檔案名稱。
+    """
+    logger = _get_logger()
+    global _model, _config
+
+    if _model is None or _config is None:
+        await update.message.reply_text("❌ 系統尚未就緒，請稍後再試。")
+        return
+
+    # 通知使用者正在處理
+    processing_msg = await update.message.reply_text(
+        "⏳ 正在處理音訊，請稍候...\n"
+        "（較長的音訊可能需要數分鐘）"
+    )
+
+    temp_input = None
+    temp_output = None
+
+    try:
+        # 1. 下載檔案
+        file = await context.bot.get_file(file_id)
+        suffix = ".ogg"  # 預設（Telegram voice 通常是 ogg）
+        if file_name:
+            _, ext = os.path.splitext(file_name)
+            if ext:
+                suffix = ext
+
+        temp_fd, temp_input = tempfile.mkstemp(suffix=suffix, prefix="tg_audio_")
+        os.close(temp_fd)
+
+        await file.download_to_drive(temp_input)
+        logger.info(f"已下載音訊檔案：{temp_input}（{file_name or 'voice'}）")
+
+        # 2. 轉錄
+        result: TranscriptResult = transcribe_file(_model, temp_input, _config)
+
+        if not result.text.strip():
+            await processing_msg.edit_text("🔇 未偵測到語音內容，請確認音訊是否包含人聲。")
+            return
+
+        # 3. 準備回覆內容
+        output_text = result.formatted_text or result.text
+        lang_info = f"🌐 語言：{result.language}\n" if result.language else ""
+        header = f"{lang_info}📝 逐字稿：\n\n"
+        full_response = header + output_text
+
+        # 4. 判斷回覆方式
+        if len(full_response) <= _config.max_text_length:
+            await processing_msg.edit_text(full_response)
+            logger.info(f"已回傳文字逐字稿（{len(full_response)} 字）")
+        else:
+            # 超過字數上限，回傳 txt 檔
+            temp_fd, temp_output = tempfile.mkstemp(
+                suffix=".txt", prefix="transcript_"
+            )
+            os.close(temp_fd)
+
+            with open(temp_output, "w", encoding="utf-8") as f:
+                f.write(full_response)
+
+            await processing_msg.edit_text(
+                f"{lang_info}📄 逐字稿過長（{len(full_response)} 字），已轉為檔案回傳。"
+            )
+            await update.message.reply_document(
+                document=open(temp_output, "rb"),
+                filename="transcript.txt",
+                caption="📝 完整逐字稿",
+            )
+            logger.info(f"已回傳 txt 檔案（{len(full_response)} 字）")
+
+    except Exception as e:
+        logger.error(f"處理音訊時發生錯誤：{e}", exc_info=True)
+        try:
+            await processing_msg.edit_text(
+                f"❌ 處理音訊時發生錯誤：\n{str(e)[:500]}"
+            )
+        except Exception:
+            pass
+
+    finally:
+        # 清除暫存檔
+        paths_to_clean = [p for p in [temp_input, temp_output] if p]
+        if paths_to_clean:
+            cleanup_temp_files(*paths_to_clean)
+
+
+async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """處理語音訊息。"""
+    logger = _get_logger()
+    logger.info(f"收到語音訊息，來自使用者 {update.effective_user.id}")
+    voice = update.message.voice
+    await _process_audio(update, context, voice.file_id, file_name="voice.ogg")
+
+
+async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """處理音訊檔案。"""
+    logger = _get_logger()
+    audio = update.message.audio
+    logger.info(
+        f"收到音訊檔案：{audio.file_name}，來自使用者 {update.effective_user.id}"
+    )
+    await _process_audio(
+        update, context, audio.file_id, file_name=audio.file_name
+    )
+
+
+async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """處理文件上傳（音訊格式）。"""
+    logger = _get_logger()
+    doc = update.message.document
+
+    if not doc.file_name:
+        await update.message.reply_text("⚠️ 無法辨識檔案類型，請上傳音訊檔案。")
+        return
+
+    if not is_supported_audio(doc.file_name):
+        await update.message.reply_text(
+            "⚠️ 不支援此檔案格式。\n"
+            "支援格式：m4a、mp3、ogg、flac、wav、opus、aac"
+        )
+        return
+
+    logger.info(
+        f"收到文件上傳：{doc.file_name}，來自使用者 {update.effective_user.id}"
+    )
+    await _process_audio(update, context, doc.file_id, file_name=doc.file_name)
+
+
+def create_bot(model, config: AppConfig) -> Application:
+    """
+    建立 Telegram Bot Application。
+
+    Args:
+        model: 已載入的 ASR 模型。
+        config: 應用程式設定。
+
+    Returns:
+        Application: Telegram Bot Application。
+    """
+    global _model, _config
+    _model = model
+    _config = config
+
+    logger = get_logger(__name__, config.log_level)
+    logger.info("正在建立 Telegram Bot...")
+
+    app = Application.builder().token(config.telegram_bot_token).build()
+
+    # 註冊指令處理器
+    app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CommandHandler("help", cmd_help))
+
+    # 註冊訊息處理器
+    app.add_handler(MessageHandler(filters.VOICE, handle_voice))
+    app.add_handler(MessageHandler(filters.AUDIO, handle_audio))
+    app.add_handler(
+        MessageHandler(filters.Document.ALL, handle_document)
+    )
+
+    logger.info("Telegram Bot 建立完成 ✓")
+    return app
