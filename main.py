@@ -15,6 +15,9 @@ import warnings
 os.environ["TRANSFORMERS_VERBOSITY"] = "error"
 warnings.filterwarnings("ignore", message=".*TRANSFORMERS_CACHE.*")
 warnings.filterwarnings("ignore", message=".*pad_token_id.*")
+# 關掉 pyannote 的 TF32 / std() 警告
+warnings.filterwarnings("ignore", message=".*TensorFloat-32.*")
+warnings.filterwarnings("ignore", message=".*std\\(\\): degrees of freedom.*")
 
 from src.config import load_config
 from src.logger import get_logger
@@ -25,6 +28,13 @@ from src.transcriber import transcribe_file
 def run_cli(args):
     """CLI 模式：直接轉錄音檔。"""
     config = load_config()
+
+    # CLI 參數覆蓋 .env 設定
+    if args.engine:
+        config.asr_engine = args.engine
+    if args.speaker_labels:
+        config.enable_speaker_labels = True
+
     logger = get_logger("cli", config.log_level)
 
     logger.info(f"輸入音檔：{args.input}")
@@ -72,16 +82,17 @@ def run_bot():
     # 顯示設定
     logger.info(f"ASR 引擎：{config.asr_engine}")
     if config.asr_engine == "qwen":
-        logger.info(f"模型名稱：{config.model_name}")
+        logger.info(f"模型名稱：{config.qwen_model_name}")
     else:
         logger.info(f"模型名稱：{config.breeze_model_name}")
     logger.info(f"運算裝置：{config.device}")
     logger.info(f"資料型態：{config.dtype}")
     logger.info(f"啟用時間戳記：{config.enable_timestamps}")
     if config.enable_timestamps:
-        logger.info(f"ForcedAligner：{config.forced_aligner_name}")
+        logger.info(f"ForcedAligner：{config.qwen_forced_aligner_name}")
     logger.info(f"最大生成 Token 數：{config.max_new_tokens}")
     logger.info(f"啟用 VAD：{config.enable_vad}")
+    logger.info(f"啟用語者標籤：{config.enable_speaker_labels}")
     logger.info(f"文字回覆上限：{config.max_text_length} 字")
 
     # 載入模型
@@ -109,7 +120,7 @@ def main():
   python3 main.py --input 會議錄音.m4a --output 逐字稿.txt
 
   # Telegram Bot 模式（需先設定 .env 中的 TELEGRAM_BOT_TOKEN）
-  python3 main.py --bot
+  python3 main.py -b
         """,
     )
 
@@ -120,7 +131,7 @@ def main():
         help="輸入音訊檔案路徑（m4a/mp3/ogg/wav/flac 等）",
     )
     group.add_argument(
-        "--bot",
+        "--bot", "-b",
         action="store_true",
         help="啟動 Telegram Bot 模式（預設）",
     )
@@ -130,6 +141,21 @@ def main():
         type=str,
         default=None,
         help="輸出逐字稿檔案路徑（僅 CLI 模式，省略則輸出到終端）",
+    )
+
+    parser.add_argument(
+        "--engine", "-e",
+        type=str,
+        choices=["qwen", "breeze"],
+        default=None,
+        help="ASR 引擎（qwen / breeze，預設讀取 .env）",
+    )
+
+    parser.add_argument(
+        "--speaker-labels", "-s",
+        action="store_true",
+        default=False,
+        help="啟用語者標籤（Speaker Diarization）",
     )
 
     args = parser.parse_args()

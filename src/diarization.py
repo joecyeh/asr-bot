@@ -1,0 +1,120 @@
+"""
+語者標籤（Speaker Diarization）模組。
+
+使用 pyannote-audio 辨識音訊中的不同語者，為每個語音段落標註語者身份。
+"""
+
+from dataclasses import dataclass
+
+from .logger import get_logger
+
+
+@dataclass
+class SpeakerSegment:
+    """語者標籤段落。"""
+
+    speaker: str
+    start_sec: float
+    end_sec: float
+
+    @property
+    def duration_sec(self) -> float:
+        return self.end_sec - self.start_sec
+
+
+# 模組層級快取，避免重複載入
+_pipeline = None
+
+
+def _load_pipeline(device: str, hf_token: str):
+    """
+    載入 pyannote speaker diarization pipeline（單例快取）。
+
+    Args:
+        device: 運算裝置 ("cuda:0" or "cpu")。
+        hf_token: HuggingFace API Token。
+
+    Returns:
+        已載入的 diarization pipeline。
+    """
+    import torch
+    from pyannote.audio import Pipeline
+
+    global _pipeline
+    if _pipeline is not None:
+        return _pipeline
+
+    logger = get_logger(__name__)
+    logger.info("正在載入語者標籤模型 (pyannote/speaker-diarization-3.1)...")
+
+    _pipeline = Pipeline.from_pretrained(
+        "pyannote/speaker-diarization-3.1",
+        token=hf_token,
+    )
+
+    torch_device = torch.device(device)
+    _pipeline.to(torch_device)
+
+    logger.info("語者標籤模型載入完成 ✓")
+    return _pipeline
+
+
+def run_diarization(
+    wav_path: str,
+    device: str = "cpu",
+    hf_token: str = "",
+) -> list[SpeakerSegment]:
+    """
+    對音訊檔案執行語者標籤辨識。
+
+    Args:
+        wav_path: WAV 音訊檔案路徑。
+        device: 運算裝置。
+        hf_token: HuggingFace API Token。
+
+    Returns:
+        list[SpeakerSegment]: 語者段落列表，依時間排序。
+
+    Raises:
+        ValueError: 當 hf_token 為空時。
+    """
+    logger = get_logger(__name__)
+
+    if not hf_token:
+        raise ValueError(
+            "語者標籤需要 HuggingFace API Token。"
+            "請在 .env 中設定 HF_TOKEN，"
+            "並在 HuggingFace 上接受 pyannote/speaker-diarization-3.1 模型條款。"
+        )
+
+    pipeline = _load_pipeline(device, hf_token)
+
+    logger.info(f"正在執行語者標籤辨識：{wav_path}")
+    output = pipeline(wav_path)
+
+    # 新版 pyannote 回傳 DiarizeOutput dataclass，取 speaker_diarization 屬性
+    annotation = getattr(output, "speaker_diarization", output)
+
+    # 將 pyannote 輸出轉換為 SpeakerSegment
+    # 語者標籤正規化：SPEAKER_00 → Speaker 1（依出現順序編號）
+    speaker_map: dict[str, str] = {}
+    segments: list[SpeakerSegment] = []
+
+    for turn, _, speaker_label in annotation.itertracks(yield_label=True):
+        if speaker_label not in speaker_map:
+            speaker_map[speaker_label] = f"Speaker {len(speaker_map) + 1}"
+
+        segments.append(
+            SpeakerSegment(
+                speaker=speaker_map[speaker_label],
+                start_sec=turn.start,
+                end_sec=turn.end,
+            )
+        )
+
+    logger.info(
+        f"語者標籤辨識完成：偵測到 {len(speaker_map)} 位語者，"
+        f"共 {len(segments)} 個段落"
+    )
+
+    return segments

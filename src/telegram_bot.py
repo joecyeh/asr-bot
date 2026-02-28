@@ -43,7 +43,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "👋 你好！我是 ASR 語音辨識機器人。\n\n"
         "📎 請傳送語音訊息或上傳音訊檔案，我會幫你轉成文字逐字稿。\n\n"
         "支援格式：m4a、mp3、ogg、flac、wav、opus 等\n"
-        "⏱️ 逐字稿會附上時間戳記方便對照。"
+        "⏱️ 逐字稿會附上時間戳記方便對照。\n"
+        "👥 自動辨識不同語者並標註語者身份。"
     )
 
 

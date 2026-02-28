@@ -10,6 +10,7 @@ from typing import Optional
 from .asr_base import ASRModelBase, ASRResult, ASRSegment
 from .audio_utils import convert_to_wav, cleanup_temp_files
 from .config import AppConfig
+from .diarization import SpeakerSegment, run_diarization
 from .logger import get_logger
 
 
@@ -29,7 +30,7 @@ class TranscriptResult:
 
 def _format_time(seconds: float) -> str:
     """
-    將秒數格式化為 [MM:SS] 或 [HH:MM:SS]。
+    將秒數格式化為 MM:SS 或 HH:MM:SS。
 
     Args:
         seconds: 秒數。
@@ -43,19 +44,22 @@ def _format_time(seconds: float) -> str:
     secs = total_sec % 60
 
     if hours > 0:
-        return f"[{hours:02d}:{minutes:02d}:{secs:02d}]"
-    return f"[{minutes:02d}:{secs:02d}]"
+        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
 
 
-def _format_transcript_with_timestamps(text: str, time_stamps: list) -> str:
+def _format_transcript_with_timestamps(
+    text: str,
+    time_stamps: list,
+    include_speakers: bool = False,
+) -> str:
     """
     將轉錄文字與時間戳記合併為格式化文字。
-
-    直接使用模型產生的段落分割，每個段落標註起止時間。
 
     Args:
         text: 原始轉錄文字。
         time_stamps: 時間戳記列表（ASRSegment）。
+        include_speakers: 是否在輸出中包含語者標籤。
 
     Returns:
         str: 帶時間戳的格式化文字。
@@ -67,7 +71,12 @@ def _format_transcript_with_timestamps(text: str, time_stamps: list) -> str:
     for ts in time_stamps:
         start = _format_time(ts.start_time)
         end = _format_time(ts.end_time)
-        result_parts.append(f"{start} - {end}  {ts.text}")
+        time_range = f"[{start} - {end}]"
+
+        if include_speakers and ts.speaker:
+            result_parts.append(f"[{ts.speaker}] {time_range}  {ts.text}")
+        else:
+            result_parts.append(f"{time_range}  {ts.text}")
 
     return "\n".join(result_parts)
 
@@ -85,7 +94,7 @@ def _transcribe_single(
         model: ASR 模型。
         wav_path: WAV 檔案路徑。
         config: 設定。
-        offset_sec: 時間偏移量（秒），用於 VAD 段落對齊回原始音檔時間。
+        offset_sec: 時間偏移量（秒），用於段落對齊回原始音檔時間。
 
     Returns:
         ASRResult 或 None。
@@ -123,8 +132,9 @@ def transcribe_file(
     """
     轉錄音訊檔案。
 
-    若啟用 VAD：先偵測語音段落，逐段送 ASR，合併結果。
-    若未啟用 VAD：直接整段送 ASR。
+    若啟用語者標籤：以 pyannote 語者段落為單位，逐段送 ASR。
+    若未啟用語者標籤但啟用 VAD：以 VAD 段落為單位逐段送 ASR。
+    否則：直接整段送 ASR。
 
     Args:
         model: 已載入的 ASR 模型（ASRModelBase 介面）。
@@ -142,6 +152,16 @@ def transcribe_file(
     is_temp = wav_path != file_path
 
     try:
+        # 2. 選擇轉錄策略
+        if config.enable_speaker_labels:
+            try:
+                return _transcribe_with_diarization(model, wav_path, config)
+            except ValueError as e:
+                logger.warning(f"語者標籤功能停用：{e}")
+            except Exception as e:
+                logger.error(f"語者標籤辨識失敗，回退至一般轉錄：{e}")
+
+        # 回退路徑：語者分離停用或失敗
         if config.enable_vad:
             return _transcribe_with_vad(model, wav_path, config)
         else:
@@ -150,6 +170,109 @@ def transcribe_file(
     finally:
         if is_temp:
             cleanup_temp_files(wav_path)
+
+
+def _transcribe_with_diarization(
+    model: ASRModelBase,
+    wav_path: str,
+    config: AppConfig,
+) -> TranscriptResult:
+    """以 pyannote 語者段落為單位，逐段擷取音訊並送 ASR。"""
+    from .vad import extract_segment
+
+    logger = get_logger(__name__, config.log_level)
+
+    # 1. 語者分離
+    speaker_segments = run_diarization(
+        wav_path,
+        device=config.device,
+        hf_token=config.hf_token,
+    )
+
+    if not speaker_segments:
+        logger.warning("語者分離未偵測到任何段落，回退至一般轉錄")
+        if config.enable_vad:
+            return _transcribe_with_vad(model, wav_path, config)
+        return _transcribe_direct(model, wav_path, config)
+
+    # 2. 逐段轉錄
+    all_text_parts = []
+    all_time_stamps = []
+    detected_language = ""
+    temp_files = []
+
+    for i, seg in enumerate(speaker_segments):
+        logger.info(
+            f"正在轉錄語者段落 {i + 1}/{len(speaker_segments)} "
+            f"[{seg.speaker}] ({seg.start_sec:.1f}s - {seg.end_sec:.1f}s, "
+            f"長度 {seg.duration_sec:.1f}s)"
+        )
+
+        # 擷取該語者段落的音訊
+        pad_sec = 0.2
+        actual_start_sec = max(0.0, seg.start_sec - pad_sec)
+        seg_wav = extract_segment(wav_path, seg.start_sec, seg.end_sec, pad_sec=pad_sec)
+        temp_files.append(seg_wav)
+
+        # ASR 轉錄
+        result = _transcribe_single(model, seg_wav, config, offset_sec=actual_start_sec)
+
+        if result and result.text.strip():
+            all_text_parts.append(result.text)
+
+            if result.time_stamps:
+                # 每個時間戳都帶上語者標籤
+                for ts in result.time_stamps:
+                    all_time_stamps.append(
+                        ASRSegment(
+                            text=ts.text,
+                            start_time=ts.start_time,
+                            end_time=ts.end_time,
+                            speaker=seg.speaker,
+                        )
+                    )
+            else:
+                # 模型沒回傳細粒度時間戳，用語者段落整段的時間
+                all_time_stamps.append(
+                    ASRSegment(
+                        text=result.text,
+                        start_time=seg.start_sec,
+                        end_time=seg.end_sec,
+                        speaker=seg.speaker,
+                    )
+                )
+
+            if not detected_language:
+                detected_language = result.language
+
+    # 清除暫存段落檔案
+    if temp_files:
+        cleanup_temp_files(*temp_files)
+
+    if not all_text_parts:
+        logger.warning("所有語者段落均無辨識結果")
+        return TranscriptResult()
+
+    # 3. 合併結果
+    merged_text = "".join(all_text_parts)
+
+    logger.info(
+        f"語音辨識完成，共 {len(speaker_segments)} 個語者段落，"
+        f"偵測語言：{detected_language}"
+    )
+
+    # 格式化（含語者標籤）
+    formatted_text = _format_transcript_with_timestamps(
+        merged_text, all_time_stamps, include_speakers=True
+    )
+    logger.info(f"已產生帶語者標籤的逐字稿，共 {len(all_time_stamps)} 個標記")
+
+    return TranscriptResult(
+        text=merged_text,
+        language=detected_language,
+        formatted_text=formatted_text,
+        time_stamps=all_time_stamps,
+    )
 
 
 def _transcribe_direct(
@@ -209,7 +332,7 @@ def _transcribe_with_vad(
         seg_wav = extract_segment(wav_path, seg.start_sec, seg.end_sec, pad_sec=pad_sec)
         temp_files.append(seg_wav)
 
-        # 轉錄，帶偏移量（必須使用帶有 padding 的實際開始時間，否則時間戳會偏差）
+        # 轉錄，帶偏移量
         result = _transcribe_single(model, seg_wav, config, offset_sec=actual_start_sec)
 
         if result and result.text.strip():

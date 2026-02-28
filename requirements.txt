@@ -20,6 +20,8 @@ ffmpeg-python
 torchaudio
 # silero-vad: 語音活動偵測，過濾靜音段落
 silero-vad
+# pyannote-audio: 語者標籤（Speaker Diarization），辨識不同語者
+pyannote-audio>=3.1
 numpy
 scipy
 

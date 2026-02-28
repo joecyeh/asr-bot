@@ -77,7 +77,7 @@ def convert_to_wav(input_path: str, output_dir: str | None = None) -> str:
 
 def cleanup_temp_files(*paths: str) -> None:
     """
-    清除暫存檔案。
+    清除暫存檔案，若父目錄為空的 asr_ 暫存目錄也一併刪除。
 
     Args:
         *paths: 要刪除的檔案路徑。
@@ -87,5 +87,9 @@ def cleanup_temp_files(*paths: str) -> None:
             if path and os.path.exists(path):
                 os.remove(path)
                 logger.debug(f"已刪除暫存檔案：{path}")
+                parent = os.path.dirname(path)
+                if os.path.basename(parent).startswith("asr_") and not os.listdir(parent):
+                    os.rmdir(parent)
+                    logger.debug(f"已刪除暫存目錄：{parent}")
         except OSError as e:
             logger.warning(f"刪除暫存檔案失敗：{path}，錯誤：{e}")

@@ -19,11 +19,11 @@ class AppConfig:
     telegram_bot_token: str = ""
 
     # ASR 引擎選擇（qwen / breeze）
-    asr_engine: str = "qwen"
+    asr_engine: str = "breeze"
 
     # Qwen 模型設定
-    model_name: str = "Qwen/Qwen3-ASR-1.7B"
-    forced_aligner_name: str = "Qwen/Qwen3-ForcedAligner-0.6B"
+    qwen_model_name: str = "Qwen/Qwen3-ASR-1.7B"
+    qwen_forced_aligner_name: str = "Qwen/Qwen3-ForcedAligner-0.6B"
     enable_timestamps: bool = True
     max_new_tokens: int = 512
 
@@ -32,6 +32,10 @@ class AppConfig:
 
     # VAD（語音活動偵測）
     enable_vad: bool = True
+
+    # 語者標籤（Speaker Diarization）
+    enable_speaker_labels: bool = False
+    hf_token: str = ""
 
     # 應用程式
     max_text_length: int = 4000
@@ -62,10 +66,10 @@ def load_config() -> AppConfig:
 
     config = AppConfig(
         telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", ""),
-        asr_engine=os.getenv("ASR_ENGINE", "qwen"),
-        model_name=os.getenv("MODEL_NAME", "Qwen/Qwen3-ASR-1.7B"),
-        forced_aligner_name=os.getenv(
-            "FORCED_ALIGNER_NAME", "Qwen/Qwen3-ForcedAligner-0.6B"
+        asr_engine=os.getenv("ASR_ENGINE", "breeze"),
+        qwen_model_name=os.getenv("QWEN_MODEL_NAME", "Qwen/Qwen3-ASR-1.7B"),
+        qwen_forced_aligner_name=os.getenv(
+            "QWEN_FORCED_ALIGNER_NAME", "Qwen/Qwen3-ForcedAligner-0.6B"
         ),
         enable_timestamps=os.getenv("ENABLE_TIMESTAMPS", "true").lower() == "true",
         max_new_tokens=int(os.getenv("MAX_NEW_TOKENS", "512")),
@@ -73,6 +77,8 @@ def load_config() -> AppConfig:
             "BREEZE_MODEL_NAME", "MediaTek-Research/Breeze-ASR-25"
         ),
         enable_vad=os.getenv("ENABLE_VAD", "true").lower() == "true",
+        enable_speaker_labels=os.getenv("ENABLE_SPEAKER_LABELS", "false").lower() == "true",
+        hf_token=os.getenv("HF_TOKEN", ""),
         max_text_length=int(os.getenv("MAX_TEXT_LENGTH", "4000")),
         log_level=os.getenv("LOG_LEVEL", "INFO"),
     )

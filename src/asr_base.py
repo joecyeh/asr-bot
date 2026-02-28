@@ -16,6 +16,7 @@ class ASRSegment:
     text: str = ""
     start_time: float = 0.0
     end_time: float = 0.0
+    speaker: str = ""
 
 
 @dataclass
