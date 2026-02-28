@@ -129,7 +129,7 @@ def load_qwen_model(config: AppConfig) -> QwenASRModel:
     """
     logger = get_logger(__name__, config.log_level)
 
-    logger.info(f"正在載入 Qwen3-ASR 模型：{config.model_name}")
+    logger.info(f"正在載入 Qwen3-ASR 模型：{config.qwen_model_name}")
     logger.info(f"使用裝置：{config.device}，資料型態：{config.dtype}")
 
     # 準備 ForcedAligner 參數
@@ -137,17 +137,17 @@ def load_qwen_model(config: AppConfig) -> QwenASRModel:
     forced_aligner_kwargs = None
 
     if config.enable_timestamps:
-        forced_aligner = config.forced_aligner_name
+        forced_aligner = config.qwen_forced_aligner_name
         forced_aligner_kwargs = dict(
             dtype=config.dtype,
             device_map=config.device,
         )
-        logger.info(f"啟用時間戳記，載入 ForcedAligner：{config.forced_aligner_name}")
+        logger.info(f"啟用時間戳記，載入 ForcedAligner：{config.qwen_forced_aligner_name}")
     else:
         logger.info("未啟用時間戳記，跳過 ForcedAligner 載入")
 
     qwen_model = Qwen3ASRModel.from_pretrained(
-        config.model_name,
+        config.qwen_model_name,
         dtype=config.dtype,
         device_map=config.device,
         forced_aligner=forced_aligner,

@@ -1,6 +1,6 @@
 # 🎙️ ASR Bot — 語音轉文字工具
 
-支援 **Qwen3-ASR** 與 **Breeze-ASR-25** 雙引擎的語音辨識工具，內建 **Silero VAD** 前處理，提供 CLI 與 Telegram Bot 兩種使用模式。
+支援 **Qwen3-ASR** 與 **Breeze-ASR-25** 雙引擎的語音辨識工具，內建 **Silero VAD** 前處理與 **pyannote 語者標籤**，提供 CLI 與 Telegram Bot 兩種使用模式。
 
 ---
 
@@ -9,6 +9,7 @@
 - **雙 ASR 引擎**
   - **Qwen3-ASR**：多語言支援、ForcedAligner 時間戳記對齊
   - **Breeze-ASR-25**：基於 Whisper-large-v2 微調，專為繁體中文與中英混用情境最佳化
+- **語者標籤**：使用 pyannote/speaker-diarization-3.1 辨識不同語者，以語者段落為單位送 ASR，精確標註每句話的說話者
 - **VAD 前處理**：使用 Silero VAD 自動偵測語音段落，跳過靜音，適合 1 小時以上的長錄音
 - **Telegram Bot**：傳送語音訊息或音訊檔案，即時回傳逐字稿
 - **CLI 模式**：直接在終端轉錄音訊檔案
@@ -17,44 +18,38 @@
 
 ---
 
-## � 處理流程
+## 🔄 處理流程
 
-```
-音訊檔案（m4a/mp3/ogg/...）
-  │
-  ▼
-audio_utils：轉換為 mono 16kHz WAV
-  │
-  ▼
-┌─ VAD 開啟（預設）─────────────────────────────┐
-│ Silero VAD 偵測語音段落                         │
-│   → 過濾靜音，只保留有語音的時間範圍              │
-│   → 合併相鄰過近的語音段（< 1 秒間隔）           │
-│                                                │
-│ 逐段擷取音訊（前後各加 0.4s padding 防吃字）      │
-│   → 分別送 ASR 模型                             │
-│   → 模型內部自動處理 chunking：                  │
-│     • Qwen：energy-based split (≤1200s)        │
-│     • Breeze：30s sliding window               │
-│                                                │
-│ 時間戳偏移回原始音檔時間 → 合併所有段落結果        │
-└────────────────────────────────────────────────┘
-┌─ VAD 關閉 ─────────────────────────────────────┐
-│ 整段 WAV 直接送 ASR 模型                         │
-└────────────────────────────────────────────────┘
-  │
-  ▼
-格式化輸出（含時間戳記）
+```mermaid
+flowchart TD
+    Audio(["音訊檔案 (m4a/mp3/ogg/...)"]) --> Wav["audio_utils：轉換為 mono 16kHz WAV"]
+    Wav --> CheckDia{"啟用語者標籤？"}
+
+    CheckDia -- "是" --> Dia["pyannote 語者分離 (speaker-diarization-3.1)"]
+    Dia -- "成功" --> DiaExtract["逐語者段落擷取音訊 (前後加 0.2s padding)"]
+    DiaExtract --> DiaASR["分別送 ASR 轉錄，時間戳對齊原始音檔 (每段帶上該語者身份)"]
+    DiaASR --> OutDia(["輸出：[Speaker N] [MM:SS - MM:SS]  文字"])
+
+    Dia -. "失敗或未偵測到段落 (自動回退)" .-> CheckVAD
+    CheckDia -- "否 (預設)" --> CheckVAD{"啟用 VAD？ (預設開啟)"}
+
+    CheckVAD -- "是" --> Vad["Silero VAD 偵測語音段落 (過濾靜音)"]
+    Vad --> VadExtract["逐段擷取音訊 (前後加 0.4s padding)"]
+    VadExtract --> VadASR["分別送 ASR 轉錄，並將時間戳對齊原始音檔"]
+    VadASR --> OutNormal(["輸出：[MM:SS - MM:SS]  文字"])
+
+    CheckVAD -- "否" --> Direct["整段 WAV 直接送 ASR 模型"]
+    Direct --> OutNormal
 ```
 
 > **設計備註**
+> - **語者標籤架構**：以 pyannote 的語者段落為單位送 ASR（而非 ASR 後貼標籤），每段音訊只含單一語者，確保標籤準確性。
 > - **Padding 不會造成重複辨識**：VAD 的 `merge_gap_sec=1.0s` 保證相鄰段落間距 > 1 秒，而雙邊 padding 總和僅 `0.4s × 2 = 0.8s`，因此段落音訊在時間軸上不會重疊。
-> - **不做 Volume Normalization**：Whisper / Qwen3 內部做了自己的特徵正規化，外部 Peak Normalize 反而可能因為偶發峰值（咳嗽、摔門）壓低整段語音音量。
-> - **Qwen 內部 chunking**：`qwen_asr` 的 `split_audio_into_chunks` 使用 energy-based boundary search，不是 VAD。我們的 VAD 負責過濾靜音，Qwen 自己負責長段落的內部分割。
+> - **不做 Volume Normalization**：Whisper / Qwen3 內部做了自己的特徵正規化，外部 Peak Normalize 反而可能因為偶發峰值壓低整段語音音量。
 
 ---
 
-## �📋 系統需求
+## 📋 系統需求
 
 - Python 3.10+
 - CUDA 相容 GPU（建議，CPU 亦可執行但較慢）
@@ -87,14 +82,14 @@ cp .env.example .env
 
 ```env
 # ASR 引擎選擇（qwen 或 breeze）
-ASR_ENGINE=qwen
+ASR_ENGINE=breeze
 
 # Telegram Bot Token（Bot 模式需要）
 TELEGRAM_BOT_TOKEN=your-telegram-bot-token-here
 
 # Qwen 模型設定
-MODEL_NAME=Qwen/Qwen3-ASR-1.7B
-FORCED_ALIGNER_NAME=Qwen/Qwen3-ForcedAligner-0.6B
+QWEN_MODEL_NAME=Qwen/Qwen3-ASR-1.7B
+QWEN_FORCED_ALIGNER_NAME=Qwen/Qwen3-ForcedAligner-0.6B
 ENABLE_TIMESTAMPS=true
 MAX_NEW_TOKENS=512
 
@@ -103,7 +98,17 @@ BREEZE_MODEL_NAME=MediaTek-Research/Breeze-ASR-25
 
 # VAD（語音活動偵測，預設開啟）
 ENABLE_VAD=true
+
+# 語者標籤（預設關閉，需要 HuggingFace Token）
+ENABLE_SPEAKER_LABELS=false
+HF_TOKEN=your-huggingface-token-here
 ```
+
+#### 使用語者標籤的額外步驟
+
+1. 前往 [pyannote/speaker-diarization-3.1](https://huggingface.co/pyannote/speaker-diarization-3.1) 接受模型條款
+2. 前往 [HuggingFace Settings](https://huggingface.co/settings/tokens) 產生 Access Token
+3. 將 Token 填入 `.env` 的 `HF_TOKEN`
 
 ### 3. 使用
 
@@ -111,20 +116,31 @@ ENABLE_VAD=true
 
 ```bash
 # 轉錄音檔，輸出到終端
-python3 main.py --input 會議錄音.m4a
+python3 main.py -i 會議錄音.m4a
 
 # 轉錄音檔，儲存到檔案
-python3 main.py --input 會議錄音.m4a --output 逐字稿.txt
+python3 main.py -i 會議錄音.m4a -o 逐字稿.txt
 
-# 使用 Breeze 引擎
-ASR_ENGINE=breeze python3 main.py --input 會議錄音.m4a
+# 指定 ASR 引擎
+python3 main.py -i 會議錄音.m4a -e breeze
+python3 main.py -i 會議錄音.m4a -e qwen
 
-# 使用 Qwen3 引擎
-ASR_ENGINE=qwen python3 main.py --input 會議錄音.m4a
+# 啟用語者標籤（需先設定 HF_TOKEN）
+python3 main.py -i 會議錄音.m4a -s
 
-# 關閉 VAD（直接整段送模型）
-ENABLE_VAD=false python3 main.py --input 會議錄音.m4a
+# 組合使用
+python3 main.py -i 會議錄音.m4a -e qwen -s -o 逐字稿.txt
 ```
+
+**CLI 參數一覽：**
+
+| 參數 | 縮寫 | 說明 |
+|------|------|------|
+| `--input` | `-i` | 輸入音訊檔案路徑 |
+| `--output` | `-o` | 輸出逐字稿路徑（省略則輸出到終端） |
+| `--engine` | `-e` | ASR 引擎：`qwen` / `breeze`（預設讀 .env） |
+| `--speaker-labels` | `-s` | 啟用語者標籤 |
+| `--bot` | `-b` | 啟動 Telegram Bot 模式 |
 
 #### Telegram Bot 模式
 
@@ -161,6 +177,7 @@ docker run --gpus all -it \
 | 中英混用 | ✅ | ✅ 強化 |
 | 多語言 | ✅ 多語言 | 主要中英 |
 | 時間戳記 | ✅ ForcedAligner（字元級 → 句子級合併） | ✅ Pipeline 內建（段落級） |
+| 語者標籤相性 | ✅ 佳（句子級細粒度） | 尚可（段落級較粗） |
 | 內部 chunking | energy-based split (≤1200s) | 30s sliding window |
 | 模型大小 | 1.7B | ~1.5B (large-v2) |
 
@@ -176,12 +193,13 @@ docker run --gpus all -it \
 │   ├── asr_model.py        # 模型載入與引擎分派
 │   ├── qwen_model.py       # Qwen3-ASR 模型（含字元→句子時間戳合併）
 │   ├── breeze_model.py     # Breeze-ASR-25 模型
+│   ├── diarization.py      # 語者標籤（pyannote speaker-diarization-3.1）
 │   ├── vad.py              # VAD 語音活動偵測（Silero VAD）
 │   ├── audio_utils.py      # 音訊格式轉換工具
 │   ├── config.py           # 設定管理
 │   ├── logger.py           # 日誌工具
 │   ├── telegram_bot.py     # Telegram Bot 模組
-│   └── transcriber.py      # 轉錄器（VAD + ASR 統一流程）
+│   └── transcriber.py      # 轉錄器（Diarization / VAD + ASR 統一流程）
 ├── tests/
 │   ├── test_30s.py         # 30 秒音檔測試
 │   └── test_transcribe.py  # 完整轉錄測試
@@ -198,3 +216,4 @@ docker run --gpus all -it \
 本專案中使用的模型各有其授權條款：
 - **Qwen3-ASR**：請參閱 [Qwen/Qwen3-ASR-1.7B](https://huggingface.co/Qwen/Qwen3-ASR-1.7B)
 - **Breeze-ASR-25**：請參閱 [MediaTek-Research/Breeze-ASR-25](https://huggingface.co/MediaTek-Research/Breeze-ASR-25)
+- **pyannote/speaker-diarization-3.1**：請參閱 [pyannote/speaker-diarization-3.1](https://huggingface.co/pyannote/speaker-diarization-3.1)
