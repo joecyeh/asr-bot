@@ -84,3 +84,22 @@ def load_config() -> AppConfig:
     )
 
     return config
+
+
+def create_gui_config() -> AppConfig:
+    """
+    建立 GUI 模式專用設定（CPU + Breeze，不讀取 .env）。
+
+    Returns:
+        AppConfig: GUI 模式設定實例。
+    """
+    config = AppConfig(
+        asr_engine="breeze",
+        enable_vad=True,
+        enable_speaker_labels=False,
+        enable_timestamps=True,
+    )
+    # 強制 CPU + float32（CPU 上 bfloat16 很慢或不支援）
+    config.device = "cpu"
+    config.dtype = torch.float32
+    return config
