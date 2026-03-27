@@ -105,7 +105,8 @@ def load_breeze_model(config: AppConfig) -> BreezeASRModel:
     """
     logger = get_logger(__name__, config.log_level)
 
-    model_name = config.breeze_model_name
+    # 優先使用本地路徑（exe 打包模式）
+    model_name = config.breeze_model_path or config.breeze_model_name
     logger.info(f"正在載入 Breeze-ASR-25 模型：{model_name}")
     logger.info(f"使用裝置：{config.device}，資料型態：{config.dtype}")
 

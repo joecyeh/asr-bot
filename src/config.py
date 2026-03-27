@@ -29,6 +29,8 @@ class AppConfig:
 
     # Breeze 模型設定
     breeze_model_name: str = "MediaTek-Research/Breeze-ASR-25"
+    # Breeze 本地模型路徑（exe 打包用，優先於 model_name）
+    breeze_model_path: str = ""
 
     # VAD（語音活動偵測）
     enable_vad: bool = True

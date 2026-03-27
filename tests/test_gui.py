@@ -27,3 +27,9 @@ def test_gui_config_enables_vad():
 def test_gui_config_uses_float32_on_cpu():
     config = create_gui_config()
     assert config.dtype == torch.float32
+
+
+def test_gui_config_has_breeze_model_path():
+    config = create_gui_config()
+    assert hasattr(config, "breeze_model_path")
+    assert config.breeze_model_path == ""
