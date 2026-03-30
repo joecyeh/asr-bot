@@ -1,6 +1,6 @@
 # 🎙️ ASR Bot — 語音轉文字工具
 
-支援 **Qwen3-ASR** 與 **Breeze-ASR-25** 雙引擎的語音辨識工具，內建 **Silero VAD** 前處理與 **pyannote 語者標籤**，提供 CLI 與 Telegram Bot 兩種使用模式。
+支援 **Qwen3-ASR** 與 **Breeze-ASR-25** 雙引擎的語音辨識工具，內建 **Silero VAD** 前處理與 **pyannote 語者標籤**，提供 **CLI**、**Telegram Bot** 與 **GUI 桌面模式**（可打包為 Windows EXE）三種使用方式。
 
 ---
 
@@ -13,6 +13,7 @@
 - **VAD 前處理**：使用 Silero VAD 自動偵測語音段落，跳過靜音，適合 1 小時以上的長錄音
 - **Telegram Bot**：傳送語音訊息或音訊檔案，即時回傳逐字稿
 - **CLI 模式**：直接在終端轉錄音訊檔案
+- **GUI 桌面模式**：tkinter 圖形介面，選擇音檔即可轉錄，支援打包為 Windows EXE
 - **多格式支援**：m4a、mp3、ogg、flac、wav、opus、aac 等
 - **時間戳記**：自動產生帶時間標記的逐字稿
 
@@ -96,6 +97,9 @@ MAX_NEW_TOKENS=512
 # Breeze 模型設定
 BREEZE_MODEL_NAME=MediaTek-Research/Breeze-ASR-25
 
+# HuggingFace 模型快取路徑（選用，預設 ~/.cache/huggingface）
+# HF_HOME=/mnt/data/HF_Models
+
 # VAD（語音活動偵測，預設開啟）
 ENABLE_VAD=true
 
@@ -142,6 +146,14 @@ python3 main.py -i 會議錄音.m4a -e qwen -s -o 逐字稿.txt
 | `--speaker-labels` | `-s` | 啟用語者標籤 |
 | `--bot` | `-b` | 啟動 Telegram Bot 模式 |
 
+#### GUI 桌面模式
+
+```bash
+python gui.py
+```
+
+啟動後會出現圖形介面，選擇音檔後點擊「開始轉錄」即可。GUI 模式固定使用 Breeze-ASR-25 + CPU，不需設定 `.env`。
+
 #### Telegram Bot 模式
 
 ```bash
@@ -168,6 +180,41 @@ docker run --gpus all -it \
 
 ---
 
+## 📦 Windows EXE 打包
+
+將 GUI 模式打包為 Windows 可執行檔，讓非技術使用者雙擊即可使用。
+
+### 打包步驟
+
+```bash
+# 1. 安裝打包依賴
+pip install -r requirements-build.txt
+
+# 2. 執行打包腳本（自動下載模型 + ffmpeg + PyInstaller 打包）
+python build_exe.py
+```
+
+打包完成後，產物在 `dist/ASR-Bot/` 目錄，將整個資料夾壓縮即可分發。
+
+### 產出結構
+
+```
+dist/ASR-Bot/
+├── ASR-Bot.exe       # 雙擊啟動
+├── models/           # Breeze-ASR-25 模型權重
+├── ffmpeg/           # ffmpeg 執行檔
+└── _internal/        # PyInstaller 依賴
+```
+
+### 注意事項
+
+- 需在 **Windows** 環境下執行打包
+- 打包腳本會自動掃描產物，確保不含 `.env` 或 HF Token 等敏感資訊
+- CPU 推理速度較 GPU 慢，5 分鐘音檔可能需要數分鐘處理
+- 建議使用者電腦至少 8GB RAM
+
+---
+
 ## 🔧 ASR 引擎比較
 
 | 特性 | Qwen3-ASR | Breeze-ASR-25 |
@@ -187,7 +234,10 @@ docker run --gpus all -it \
 
 ```
 .
-├── main.py                 # 應用程式入口
+├── main.py                 # CLI / Bot 入口
+├── gui.py                  # GUI 桌面模式入口（tkinter）
+├── build_exe.py            # Windows EXE 打包腳本
+├── build_exe.spec          # PyInstaller 打包設定
 ├── src/
 │   ├── asr_base.py         # ASR 模型抽象介面
 │   ├── asr_model.py        # 模型載入與引擎分派
@@ -201,11 +251,13 @@ docker run --gpus all -it \
 │   ├── telegram_bot.py     # Telegram Bot 模組
 │   └── transcriber.py      # 轉錄器（Diarization / VAD + ASR 統一流程）
 ├── tests/
+│   ├── test_gui.py         # GUI 設定測試
 │   ├── test_30s.py         # 30 秒音檔測試
 │   └── test_transcribe.py  # 完整轉錄測試
 ├── .env.example            # 環境變數範例
 ├── Dockerfile              # Docker 建置檔
 ├── requirements.txt        # Python 依賴
+├── requirements-build.txt  # EXE 打包專用依賴
 └── README.md               # 本文件
 ```
 
