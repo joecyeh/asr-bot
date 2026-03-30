@@ -6,7 +6,15 @@ ASR Bot — GUI 入口。
 
 import os
 import sys
+
+# torchcodec 在 PyInstaller 打包後缺少 FFmpeg DLLs 會 RuntimeError，
+# 但 transformers 的 is_torchcodec_available() 只檢查 metadata 不檢查能否載入，
+# 導致 ASR pipeline 炸掉（huggingface/transformers#42499）。
+# 直接擋掉，讓 transformers fallback 到 soundfile。
+sys.modules["torchcodec"] = None  # type: ignore[assignment]
+
 import threading
+import traceback
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from pathlib import Path
@@ -19,19 +27,38 @@ def get_base_path() -> str:
     return os.path.dirname(os.path.abspath(__file__))
 
 
+def find_resource_dir(*parts: str) -> str:
+    """尋找打包後資源目錄，兼容 PyInstaller 新舊 onedir 佈局。"""
+    app_base = get_base_path()
+    candidates = []
+
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", "")
+        if meipass:
+            candidates.append(meipass)
+        candidates.append(os.path.join(app_base, "_internal"))
+
+    candidates.append(app_base)
+
+    for base in candidates:
+        path = os.path.join(base, *parts)
+        if os.path.isdir(path):
+            return path
+
+    return ""
+
+
 def get_model_path() -> str:
     """取得模型路徑。"""
-    base = get_base_path()
-    model_dir = os.path.join(base, "models", "Breeze-ASR-25")
-    if os.path.isdir(model_dir):
-        return model_dir
-    return ""
+    return find_resource_dir("models", "Breeze-ASR-25")
 
 
 def setup_ffmpeg():
     """設定打包內的 ffmpeg 路徑。"""
-    base = get_base_path()
-    ffmpeg_dir = os.path.join(base, "ffmpeg")
+    ffmpeg_dir = find_resource_dir("ffmpeg")
+    if not ffmpeg_dir:
+        return
+
     ffmpeg_exe = os.path.join(ffmpeg_dir, "ffmpeg.exe")
     ffprobe_exe = os.path.join(ffmpeg_dir, "ffprobe.exe")
 
@@ -204,7 +231,7 @@ class ASRApp:
 
             # 載入模型（首次）
             if self._model is None:
-                self._set_status("載入模型中...（首次啟動較慢，請稍候）")
+                self._set_status("載入模型中...（首次載入模型較慢，請稍候）")
                 self._config = create_gui_config()
 
                 # 設定本地模型路徑
@@ -233,8 +260,22 @@ class ASRApp:
             self._set_result(output_text)
 
         except Exception as e:
+            error_details = traceback.format_exc()
+            log_path = os.path.join(get_base_path(), "asr-bot-error.log")
+            try:
+                with open(log_path, "w", encoding="utf-8") as f:
+                    f.write(error_details)
+            except OSError:
+                log_path = ""
+
             self._set_status(f"錯誤：{e}")
-            self.root.after(0, lambda: messagebox.showerror("轉錄失敗", str(e)))
+            self._set_result(error_details)
+
+            error_message = str(e)
+            if log_path:
+                error_message += f"\n\n詳細錯誤已寫入：\n{log_path}"
+
+            self.root.after(0, lambda: messagebox.showerror("轉錄失敗", error_message))
 
         finally:
             self._set_running(False)

@@ -27,6 +27,12 @@ ffmpeg_dir = BASE_DIR / "ffmpeg"
 if ffmpeg_dir.is_dir():
     datas.append((str(ffmpeg_dir), "ffmpeg"))
 
+# silero_vad 模型資料（PyInstaller 不會自動打包 package data）
+import silero_vad as _silero_vad
+_silero_vad_dir = Path(_silero_vad.__file__).parent / "data"
+if _silero_vad_dir.is_dir():
+    datas.append((str(_silero_vad_dir), os.path.join("silero_vad", "data")))
+
 # src 模組
 datas.append((str(BASE_DIR / "src"), "src"))
 
@@ -59,30 +65,31 @@ hiddenimports = [
     # torch CPU
     "torch",
     "torch.nn",
+    # Keep torch.cuda python package for CPU fallback checks such as
+    # torch.cuda.is_available(); GPU DLLs are still stripped below.
+    "torch.cuda",
 ]
 
 # === 排除項目 ===
 excludes = [
     # CUDA / GPU
-    "torch.cuda",
-    "torch.distributed",
-    "torch.utils.tensorboard",
-    # 不需要的功能
+    # GUI-only build: speaker diarization / bot / Qwen path are not used
     "pyannote",
     "pyannote.audio",
+    "qwen_asr",
     "fastapi",
     "uvicorn",
     "python-multipart",
     # Telegram
     "telegram",
-    "httpx",
+    "telegram.ext",
+    # torchcodec: 需要 FFmpeg DLLs，排除後 transformers 會自動 fallback
+    "torchcodec",
     # 其他
     "matplotlib",
-    "PIL",
     "IPython",
     "jupyter",
     "notebook",
-    "tensorboard",
     "pytest",
 ]
 
