@@ -66,6 +66,11 @@ def load_config() -> AppConfig:
     """
     load_dotenv()
 
+    # 設定 HuggingFace 模型快取路徑
+    hf_home = os.getenv("HF_HOME")
+    if hf_home:
+        os.environ["HF_HOME"] = hf_home
+
     config = AppConfig(
         telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", ""),
         asr_engine=os.getenv("ASR_ENGINE", "breeze"),
