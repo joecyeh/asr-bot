@@ -53,20 +53,35 @@ def get_model_path() -> str:
     return find_resource_dir("models", "Breeze-ASR-25")
 
 
+def prepend_to_path(path: str) -> None:
+    """將目錄加到目前 process 的 PATH 最前面，避免子程序找不到 ffmpeg/ffprobe。"""
+    if not path or not os.path.isdir(path):
+        return
+
+    current_path = os.environ.get("PATH", "")
+    entries = current_path.split(os.pathsep) if current_path else []
+    normalized = os.path.normcase(os.path.normpath(path))
+
+    if any(os.path.normcase(os.path.normpath(entry)) == normalized for entry in entries if entry):
+        return
+
+    os.environ["PATH"] = path if not current_path else path + os.pathsep + current_path
+
+
 def setup_ffmpeg():
     """設定打包內的 ffmpeg 路徑。"""
     ffmpeg_dir = find_resource_dir("ffmpeg")
     if not ffmpeg_dir:
         return
 
+    prepend_to_path(ffmpeg_dir)
+
     ffmpeg_exe = os.path.join(ffmpeg_dir, "ffmpeg.exe")
-    ffprobe_exe = os.path.join(ffmpeg_dir, "ffprobe.exe")
 
     if os.path.isfile(ffmpeg_exe):
         from pydub import AudioSegment
+
         AudioSegment.converter = ffmpeg_exe
-        if os.path.isfile(ffprobe_exe):
-            AudioSegment.ffprobe = ffprobe_exe
 
 
 # 支援的音檔格式（與 audio_utils.SUPPORTED_EXTENSIONS 一致）
