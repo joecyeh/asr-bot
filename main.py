@@ -20,7 +20,7 @@ warnings.filterwarnings("ignore", message=".*TensorFloat-32.*")
 warnings.filterwarnings("ignore", message=".*std\\(\\): degrees of freedom.*")
 
 from src.config import load_config
-from src.logger import get_logger
+from src.logger import get_logger, write_console_text
 from src.asr_model import load_model
 from src.transcriber import transcribe_file
 
@@ -60,7 +60,7 @@ def run_cli(args):
             f.write(output_text)
         logger.info(f"逐字稿已儲存至：{args.output}（{len(output_text)} 字）")
     else:
-        print(output_text)
+        write_console_text(output_text)
 
 
 def run_bot():
