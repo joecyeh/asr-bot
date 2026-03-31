@@ -8,6 +8,43 @@ import logging
 import sys
 
 
+def _encode_for_stream(text: str, stream) -> str:
+    """將字串轉為目前輸出流可接受的內容。"""
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    return text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+
+
+def write_console_text(text: str, stream=None) -> None:
+    """安全寫入終端，遇到不支援字元時自動降級。"""
+    target = stream or sys.stdout
+    payload = text if text.endswith("\n") else text + "\n"
+    try:
+        target.write(payload)
+    except UnicodeEncodeError:
+        target.write(_encode_for_stream(payload, target))
+    if hasattr(target, "flush"):
+        target.flush()
+
+
+class SafeStreamHandler(logging.StreamHandler):
+    """避免 Windows cp950 等輸出流因特殊字元寫入失敗。"""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = self.format(record)
+            try:
+                self.stream.write(msg + self.terminator)
+            except UnicodeEncodeError:
+                safe_msg = _encode_for_stream(msg, self.stream)
+                safe_terminator = _encode_for_stream(self.terminator, self.stream)
+                self.stream.write(safe_msg + safe_terminator)
+            self.flush()
+        except RecursionError:
+            raise
+        except Exception:
+            self.handleError(record)
+
+
 def get_logger(name: str, level: str = "INFO") -> logging.Logger:
     """
     取得繁體中文 Logger 實例。
@@ -26,7 +63,7 @@ def get_logger(name: str, level: str = "INFO") -> logging.Logger:
 
     logger.setLevel(getattr(logging, level.upper(), logging.INFO))
 
-    handler = logging.StreamHandler(sys.stdout)
+    handler = SafeStreamHandler(sys.stdout)
     handler.setLevel(getattr(logging, level.upper(), logging.INFO))
 
     formatter = logging.Formatter(
