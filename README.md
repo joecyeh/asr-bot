@@ -45,7 +45,7 @@ flowchart TD
 
 > **設計備註**
 > - **語者標籤架構**：以 pyannote 的語者段落為單位送 ASR（而非 ASR 後貼標籤），每段音訊只含單一語者，確保標籤準確性。
-> - **Padding 不會造成重複辨識**：VAD 的 `merge_gap_sec=1.0s` 保證相鄰段落間距 > 1 秒，而雙邊 padding 總和僅 `0.4s × 2 = 0.8s`，因此段落音訊在時間軸上不會重疊。
+> - **Padding 會自動避開重疊**：VAD 現在會用較細的切段參數，並依相鄰段落間距自動收斂前後 padding，避免切得更細時在交界處重複辨識。
 > - **不做 Volume Normalization**：Whisper / Qwen3 內部做了自己的特徵正規化，外部 Peak Normalize 反而可能因為偶發峰值壓低整段語音音量。
 
 ---
@@ -102,6 +102,10 @@ BREEZE_MODEL_NAME=MediaTek-Research/Breeze-ASR-25
 
 # VAD（語音活動偵測，預設開啟）
 ENABLE_VAD=true
+VAD_MIN_SPEECH_DURATION_MS=500
+VAD_MIN_SILENCE_DURATION_MS=250
+VAD_MERGE_GAP_SEC=0.35
+VAD_MAX_SEGMENT_DURATION_SEC=20.0
 
 # 語者標籤（預設關閉，需要 HuggingFace Token）
 ENABLE_SPEAKER_LABELS=false

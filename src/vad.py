@@ -35,8 +35,9 @@ class SpeechSegment:
 def detect_speech_segments(
     wav_path: str,
     min_speech_duration_ms: int = 500,
-    min_silence_duration_ms: int = 300,
-    merge_gap_sec: float = 1.0,
+    min_silence_duration_ms: int = 250,
+    merge_gap_sec: float = 0.35,
+    max_segment_duration_sec: float = 20.0,
 ) -> list[SpeechSegment]:
     """
     偵測音訊中的語音段落。
@@ -46,6 +47,7 @@ def detect_speech_segments(
         min_speech_duration_ms: 最短語音長度（毫秒），短於此的視為噪音。
         min_silence_duration_ms: 最短靜音長度（毫秒），短於此不斷句。
         merge_gap_sec: 合併間距（秒），兩段語音間隔小於此值則合併。
+        max_segment_duration_sec: 單一段落允許的最長秒數，超過則強制拆段。
 
     Returns:
         list[SpeechSegment]: 語音段落列表。
@@ -92,18 +94,11 @@ def detect_speech_segments(
         for ts in timestamps
     ]
 
-    # 合併相鄰過近的段落
-    merged = [segments[0]]
-    for seg in segments[1:]:
-        prev = merged[-1]
-        if seg.start_sec - prev.end_sec <= merge_gap_sec:
-            # 合併：延伸前一段的結束時間
-            merged[-1] = SpeechSegment(
-                start_sec=prev.start_sec,
-                end_sec=seg.end_sec,
-            )
-        else:
-            merged.append(seg)
+    merged = _merge_speech_segments(
+        segments,
+        merge_gap_sec=merge_gap_sec,
+        max_segment_duration_sec=max_segment_duration_sec,
+    )
 
     total_speech = sum(s.duration_sec for s in merged)
     total_audio = waveform.shape[0] / sample_rate
@@ -117,11 +112,69 @@ def detect_speech_segments(
     return merged
 
 
+def _merge_speech_segments(
+    segments: list[SpeechSegment],
+    merge_gap_sec: float,
+    max_segment_duration_sec: float,
+) -> list[SpeechSegment]:
+    """
+    合併相鄰過近的段落，並限制單一段落的最長時間。
+
+    這樣可以保留自然停頓的合併效果，同時避免生成過長片段，
+    導致逐字稿只出現少數巨大時間區塊。
+    """
+    if not segments:
+        return []
+
+    merged = [segments[0]]
+
+    for seg in segments[1:]:
+        prev = merged[-1]
+        gap_sec = seg.start_sec - prev.end_sec
+        merged_duration = seg.end_sec - prev.start_sec
+
+        if gap_sec <= merge_gap_sec and merged_duration <= max_segment_duration_sec:
+            merged[-1] = SpeechSegment(
+                start_sec=prev.start_sec,
+                end_sec=seg.end_sec,
+            )
+            continue
+
+        merged.append(seg)
+
+    return _split_long_segments(merged, max_segment_duration_sec)
+
+
+def _split_long_segments(
+    segments: list[SpeechSegment],
+    max_segment_duration_sec: float,
+) -> list[SpeechSegment]:
+    """將過長段落按固定上限切開，避免單段過大。"""
+    if max_segment_duration_sec <= 0:
+        return segments
+
+    result = []
+    for seg in segments:
+        if seg.duration_sec <= max_segment_duration_sec:
+            result.append(seg)
+            continue
+
+        start_sec = seg.start_sec
+        while start_sec < seg.end_sec:
+            end_sec = min(start_sec + max_segment_duration_sec, seg.end_sec)
+            result.append(SpeechSegment(start_sec=start_sec, end_sec=end_sec))
+            start_sec = end_sec
+
+    return result
+
+
 def extract_segment(
     wav_path: str,
     start_sec: float,
     end_sec: float,
     pad_sec: float = 0.4,
+    pre_pad_sec: float | None = None,
+    post_pad_sec: float | None = None,
 ) -> str:
     """
     從 WAV 檔案擷取指定時間範圍的音訊段落，並加上前後緩衝。
@@ -130,7 +183,9 @@ def extract_segment(
         wav_path: 原始 WAV 檔案路徑。
         start_sec: 開始秒數。
         end_sec: 結束秒數。
-        pad_sec: 前後額外保留的緩衝時間（秒），避免 VAD 切太緊導致漏字。
+        pad_sec: 前後額外保留的緩衝時間（秒），未指定細部 padding 時使用。
+        pre_pad_sec: 開始前的緩衝時間（秒）。
+        post_pad_sec: 結束後的緩衝時間（秒）。
 
     Returns:
         str: 暫存 WAV 檔案路徑。
@@ -138,9 +193,14 @@ def extract_segment(
     waveform, sample_rate = torchaudio.load(wav_path)
     total_frames = waveform.shape[1]
 
+    if pre_pad_sec is None:
+        pre_pad_sec = pad_sec
+    if post_pad_sec is None:
+        post_pad_sec = pad_sec
+
     # 計算加入 padding 後的 frames，並確保不超出邊界
-    start_frame = int(max(0, start_sec - pad_sec) * sample_rate)
-    end_frame = int(min(total_frames, (end_sec + pad_sec) * sample_rate))
+    start_frame = int(max(0, start_sec - pre_pad_sec) * sample_rate)
+    end_frame = int(min(total_frames, (end_sec + post_pad_sec) * sample_rate))
 
     # 裁切
     segment = waveform[:, start_frame:end_frame]

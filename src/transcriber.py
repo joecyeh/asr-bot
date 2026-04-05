@@ -305,7 +305,13 @@ def _transcribe_with_vad(
     logger = get_logger(__name__, config.log_level)
 
     # 1. VAD 偵測語音段落
-    segments = detect_speech_segments(wav_path)
+    segments = detect_speech_segments(
+        wav_path,
+        min_speech_duration_ms=config.vad_min_speech_duration_ms,
+        min_silence_duration_ms=config.vad_min_silence_duration_ms,
+        merge_gap_sec=config.vad_merge_gap_sec,
+        max_segment_duration_sec=config.vad_max_segment_duration_sec,
+    )
 
     if not segments:
         logger.warning("VAD 未偵測到語音，跳過轉錄")
@@ -324,12 +330,23 @@ def _transcribe_with_vad(
             f"長度 {seg.duration_sec:.1f}s)"
         )
 
-        # VAD 建議的 padding
+        # 依相鄰段落間距自動收斂 padding，避免切細後音訊重疊。
         pad_sec = 0.4
-        actual_start_sec = max(0.0, seg.start_sec - pad_sec)
+        prev_gap_sec = seg.start_sec if i == 0 else max(0.0, seg.start_sec - segments[i - 1].end_sec)
+        next_gap_sec = max(0.0, segments[i + 1].start_sec - seg.end_sec) if i < len(segments) - 1 else pad_sec * 2
+        pre_pad_sec = min(pad_sec, prev_gap_sec / 2 if i > 0 else pad_sec)
+        post_pad_sec = min(pad_sec, next_gap_sec / 2 if i < len(segments) - 1 else pad_sec)
+        actual_start_sec = max(0.0, seg.start_sec - pre_pad_sec)
 
         # 擷取段落音訊（帶前後緩衝）
-        seg_wav = extract_segment(wav_path, seg.start_sec, seg.end_sec, pad_sec=pad_sec)
+        seg_wav = extract_segment(
+            wav_path,
+            seg.start_sec,
+            seg.end_sec,
+            pad_sec=pad_sec,
+            pre_pad_sec=pre_pad_sec,
+            post_pad_sec=post_pad_sec,
+        )
         temp_files.append(seg_wav)
 
         # 轉錄，帶偏移量

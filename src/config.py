@@ -34,6 +34,10 @@ class AppConfig:
 
     # VAD（語音活動偵測）
     enable_vad: bool = True
+    vad_min_speech_duration_ms: int = 500
+    vad_min_silence_duration_ms: int = 250
+    vad_merge_gap_sec: float = 0.35
+    vad_max_segment_duration_sec: float = 20.0
 
     # 語者標籤（Speaker Diarization）
     enable_speaker_labels: bool = False
@@ -84,6 +88,12 @@ def load_config() -> AppConfig:
             "BREEZE_MODEL_NAME", "MediaTek-Research/Breeze-ASR-25"
         ),
         enable_vad=os.getenv("ENABLE_VAD", "true").lower() == "true",
+        vad_min_speech_duration_ms=int(os.getenv("VAD_MIN_SPEECH_DURATION_MS", "500")),
+        vad_min_silence_duration_ms=int(os.getenv("VAD_MIN_SILENCE_DURATION_MS", "250")),
+        vad_merge_gap_sec=float(os.getenv("VAD_MERGE_GAP_SEC", "0.35")),
+        vad_max_segment_duration_sec=float(
+            os.getenv("VAD_MAX_SEGMENT_DURATION_SEC", "20.0")
+        ),
         enable_speaker_labels=os.getenv("ENABLE_SPEAKER_LABELS", "false").lower() == "true",
         hf_token=os.getenv("HF_TOKEN", ""),
         max_text_length=int(os.getenv("MAX_TEXT_LENGTH", "4000")),
