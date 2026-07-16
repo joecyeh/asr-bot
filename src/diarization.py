@@ -26,6 +26,32 @@ class SpeakerSegment:
 _pipeline = None
 
 
+def _patch_hf_hub_compat() -> None:
+    """
+    讓 pyannote 3.x 的 use_auth_token 參數與新版 huggingface_hub 相容。
+
+    新版 hub 移除了 use_auth_token（改名 token），pyannote 3.x 內部仍在使用；
+    此處包一層轉譯。冪等：重複呼叫不會重複包裝。
+    """
+    import huggingface_hub
+
+    for name in ("hf_hub_download", "snapshot_download"):
+        original = getattr(huggingface_hub, name, None)
+        if original is None or getattr(original, "_asr_bot_compat", False):
+            continue
+
+        def make_compat(fn):
+            def compat(*args, use_auth_token=None, **kwargs):
+                if use_auth_token is not None and "token" not in kwargs:
+                    kwargs["token"] = use_auth_token
+                return fn(*args, **kwargs)
+
+            compat._asr_bot_compat = True
+            return compat
+
+        setattr(huggingface_hub, name, make_compat(original))
+
+
 def _load_pipeline(device: str, hf_token: str):
     """
     載入 pyannote speaker diarization pipeline（單例快取）。
@@ -40,6 +66,11 @@ def _load_pipeline(device: str, hf_token: str):
     import os
 
     import torch
+
+    # 必須在 import pyannote 之前打補丁：pyannote 3.x 內部呼叫
+    # hf_hub_download(use_auth_token=...)，新版 huggingface_hub 已移除該參數。
+    # （升級 pyannote 4.x 會連動更換 torch 版本，對本環境風險過大）
+    _patch_hf_hub_compat()
     from pyannote.audio import Pipeline
 
     global _pipeline
@@ -55,7 +86,21 @@ def _load_pipeline(device: str, hf_token: str):
         os.environ["HF_TOKEN"] = hf_token
         os.environ["HUGGING_FACE_HUB_TOKEN"] = hf_token
 
-    pipeline = Pipeline.from_pretrained("pyannote/speaker-diarization-3.1")
+    # torch 2.6 起 torch.load 預設 weights_only=True，會拒載 pyannote 3.1 的
+    # checkpoint（含 TorchVersion 等 global）。官方權重屬信任來源，
+    # 僅在載入 pipeline 期間放行，載完即還原。
+    _orig_torch_load = torch.load
+
+    def _load_trusted(*args, **kwargs):
+        # 呼叫端（lightning）可能明確傳 True，需強制覆寫
+        kwargs["weights_only"] = False
+        return _orig_torch_load(*args, **kwargs)
+
+    torch.load = _load_trusted
+    try:
+        pipeline = Pipeline.from_pretrained("pyannote/speaker-diarization-3.1")
+    finally:
+        torch.load = _orig_torch_load
     if pipeline is None:
         raise ValueError(
             "pyannote pipeline 載入失敗：HF_TOKEN 無效，"
