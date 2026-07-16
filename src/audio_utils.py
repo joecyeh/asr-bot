@@ -82,32 +82,95 @@ def convert_to_wav(input_path: str, output_dir: str | None = None) -> str:
     return output_path
 
 
-def separate_vocals(wav_path: str, tool_python: str, timeout_sec: int = 3600) -> str:
+def convert_to_wav_hq(input_path: str) -> str:
     """
-    以 Demucs（獨立環境子行程）從錄音中抽出人聲 stem。
+    轉換為 44.1kHz stereo 高品質 WAV（Demucs 輸入用）。
+
+    人聲分離不可吃 16kHz mono——先降頻會丟失頻寬與立體聲線索且不可復原，
+    故另走高品質中繼檔。回傳暫存檔路徑，呼叫端負責清理。
+    """
+    logger.info(f"正在產生高品質中繼 WAV（44.1kHz stereo）：{input_path}")
+    audio = AudioSegment.from_file(input_path)
+    audio = audio.set_channels(2).set_frame_rate(44100)
+
+    output_dir = tempfile.mkdtemp(prefix="asr_hq_")
+    output_path = os.path.join(output_dir, Path(input_path).stem + "_hq.wav")
+    try:
+        audio.export(output_path, format="wav")
+    except Exception:
+        if os.path.exists(output_path):
+            os.remove(output_path)
+        if not os.listdir(output_dir):
+            os.rmdir(output_dir)
+        raise
+    return output_path
+
+
+def _validate_wav_output(path: str, expect_duration_sec: float) -> None:
+    """驗證 runner 產出的 WAV：存在、可解碼、16kHz、長度合理。"""
+    import torchaudio
+
+    if not os.path.isfile(path) or os.path.getsize(path) == 0:
+        raise RuntimeError(f"人聲分離輸出不存在或為空：{path}")
+    info = torchaudio.info(path)
+    if info.sample_rate != 16_000:
+        raise RuntimeError(f"人聲分離輸出取樣率異常：{info.sample_rate}")
+    duration = info.num_frames / info.sample_rate
+    if abs(duration - expect_duration_sec) > max(2.0, expect_duration_sec * 0.02):
+        raise RuntimeError(
+            f"人聲分離輸出長度異常：{duration:.1f}s（預期 {expect_duration_sec:.1f}s）"
+        )
+
+
+def separate_vocals(
+    hq_wav_path: str,
+    tool_python: str,
+    model: str = "04573f0d",
+    mix_ratio: float = 0.8,
+) -> tuple[str, str]:
+    """
+    以 Demucs（獨立環境子行程）做人聲分離。
 
     Args:
-        wav_path: 輸入 WAV 路徑。
+        hq_wav_path: 44.1kHz stereo 高品質 WAV（convert_to_wav_hq 產出）。
         tool_python: venv_diar 的 Python 直譯器（含 demucs 與 torch cu126）。
-        timeout_sec: 子行程逾時秒數。
+        model: Demucs 模型（預設 htdemucs_ft 的 vocals specialist）。
+        mix_ratio: vocals 混合比例（asr_input = ratio*vocals + (1-ratio)*original）。
 
     Returns:
-        str: 人聲 WAV 暫存檔路徑（16k mono），呼叫端負責清理。
+        (mix_path, original_path): 皆 16kHz mono，長度精確對齊，呼叫端負責清理。
+        mix 餵 VAD 與 ASR；original 餵 diarization 與逐段回退。
     """
     import json
     import subprocess
+
+    import torchaudio
 
     runner = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
         "sidecar",
         "vocal_separate.py",
     )
-    temp_fd, out_path = tempfile.mkstemp(suffix=".wav", prefix="vocals_")
-    os.close(temp_fd)
+    fd, mix_path = tempfile.mkstemp(suffix=".wav", prefix="vocmix_")
+    os.close(fd)
+    fd, orig_path = tempfile.mkstemp(suffix=".wav", prefix="vocorig_")
+    os.close(fd)
+
+    info = torchaudio.info(hq_wav_path)
+    duration_sec = info.num_frames / info.sample_rate
+    # timeout 依音訊長度計算（GPU RTF 遠低於 2x，此為含 CPU fallback 的保守值）
+    timeout_sec = max(3600, int(duration_sec * 2))
 
     try:
         proc = subprocess.run(
-            [tool_python, runner, "--wav", os.path.abspath(wav_path), "--out", out_path],
+            [
+                tool_python, runner,
+                "--wav", os.path.abspath(hq_wav_path),
+                "--out-mix", mix_path,
+                "--out-original", orig_path,
+                "--model", model,
+                "--mix-ratio", str(mix_ratio),
+            ],
             capture_output=True,
             text=True,
             timeout=timeout_sec,
@@ -117,12 +180,13 @@ def separate_vocals(wav_path: str, tool_python: str, timeout_sec: int = 3600) ->
                 f"人聲分離子行程失敗（exit {proc.returncode}）："
                 f"{proc.stderr.strip()[-300:]}"
             )
-        lines = [ln for ln in proc.stdout.strip().splitlines() if ln.strip()]
-        result_path = json.loads(lines[-1])["vocals"]
-        logger.info(f"人聲分離完成：{result_path}")
-        return result_path
+        # 只信任我們指定的輸出路徑，不採用 runner 回傳的任意路徑
+        _validate_wav_output(mix_path, duration_sec)
+        _validate_wav_output(orig_path, duration_sec)
+        logger.info(f"人聲分離完成：mix={mix_path}")
+        return mix_path, orig_path
     except Exception:
-        cleanup_temp_files(out_path)
+        cleanup_temp_files(mix_path, orig_path)
         raise
 
 

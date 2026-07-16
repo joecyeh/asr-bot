@@ -120,6 +120,38 @@ _UNRECOGNIZED_MARK = "[低音量，無法辨識]"
 _MARK_MIN_DURATION_SEC = 1.0
 
 
+def _separation_catastrophic(mix_path: str, orig_path: str, config, logger) -> bool:
+    """
+    人聲分離的災難保險：分離後 VAD 語音總長驟減時全檔回退。
+
+    門檻（覆蓋 <50% 且絕對少 30 秒以上）只攔災難級失敗——
+    正常的分離本來就會使 VAD 略縮（背景人聲被移除），不可設太敏感。
+    """
+    from .vad import detect_speech_segments
+
+    try:
+        mix_cov = sum(
+            s.duration_sec
+            for s in detect_speech_segments(mix_path, threshold=config.vad_threshold)
+        )
+        orig_cov = sum(
+            s.duration_sec
+            for s in detect_speech_segments(orig_path, threshold=config.vad_threshold)
+        )
+    except Exception as e:
+        logger.warning(f"分離品質檢查失敗，視為通過：{e}")
+        return False
+
+    if orig_cov <= 0:
+        return False
+    catastrophic = mix_cov < 0.5 * orig_cov and (orig_cov - mix_cov) > 30.0
+    logger.info(
+        f"分離品質檢查：VAD 覆蓋 原音 {orig_cov:.0f}s → 混音 {mix_cov:.0f}s"
+        f"（{'災難，回退' if catastrophic else '通過'}）"
+    )
+    return catastrophic
+
+
 def _attempt_segment(
     model,
     wav_path: str,
@@ -165,9 +197,15 @@ def _transcribe_segment_with_retry(
     base_pad_sec: float,
     logger,
     label: str,
+    fallback_wav: str | None = None,
 ):
     """
-    轉錄單一段落；空白或幻覺時以「峰值增益 + 加寬 padding」重試一次。
+    轉錄單一段落；空白或幻覺時重試一次。
+
+    重試策略：
+    - 人聲分離開啟（fallback_wav = 原音）：改用原音同時間區段——
+      分離造成的資訊遺失，放大已劣化的 stem 救不回來
+    - 未分離：同音訊「峰值增益 + 加寬 padding」，補救絕對音量過低
 
     回傳 ASRResult 或 None（兩次皆無結果，呼叫端應以 _UNRECOGNIZED_MARK 標記）。
     """
@@ -181,15 +219,16 @@ def _transcribe_segment_with_retry(
     if result and result.text.strip():
         return result
 
-    # 補救：極小聲段落常因絕對音量過低被模型放棄，增益 + 較長上下文重試
+    retry_source = fallback_wav or wav_path
+    retry_label = "原音重試" if fallback_wav else "增益重試"
     wide_pre, wide_post = _compute_segment_padding(index, segments, base_pad_sec * 2)
     result = _attempt_segment(
-        model, wav_path, config,
+        model, retry_source, config,
         seg.start_sec, seg.end_sec, wide_pre, wide_post, normalize=True,
     )
-    result = _drop_hallucination(result, logger, f"{label}（增益重試）")
+    result = _drop_hallucination(result, logger, f"{label}（{retry_label}）")
     if result and result.text.strip():
-        logger.info(f"{label} 增益重試成功")
+        logger.info(f"{label} {retry_label}成功")
         return result
     return None
 
@@ -291,19 +330,46 @@ def transcribe_file(
     logger.info(f"開始處理音訊檔案：{file_path}")
     source_wav = convert_to_wav(file_path)
     is_temp = source_wav != file_path
-    wav_path = source_wav
-    vocals_path = None
+
+    # 三路音訊（人聲分離關閉時三者相同）：
+    #   asr_wav   → VAD 切段與 ASR（分離開啟時 = 0.8 vocals + 0.2 original 混音）
+    #   diar_wav  → 語者分離（一律原音——分離會改變 speaker embedding 依賴的音色）
+    #   retry_wav → 逐段回退（分離段空白/幻覺時改用原音同時間區段重試；
+    #               只放大已劣化的 stem 救不回分離造成的資訊遺失）
+    asr_wav = source_wav
+    diar_wav = source_wav
+    retry_wav = None
+    temp_audio: list[str] = []
 
     try:
-        # 1.5 人聲分離（可選）：抽出人聲 stem 再進 VAD/diarization/ASR，
-        # 失敗時回退原始音訊，不中斷流程
+        # 1.5 人聲分離（可選）；任何失敗都回退原始音訊，不中斷流程
         if config.enable_vocal_separation:
-            from .audio_utils import separate_vocals
+            from .audio_utils import convert_to_wav_hq, separate_vocals
 
             logger.info("正在執行人聲分離（Demucs）...")
             try:
-                vocals_path = separate_vocals(wav_path, config.diar_python)
-                wav_path = vocals_path
+                # FireRed sidecar 讓路：Demucs 需大量 VRAM，兩者並存會 OOM。
+                # 分離完成後首次轉錄請求會自動重啟 sidecar。
+                if hasattr(model, "close"):
+                    model.close()
+
+                # Demucs 需要高品質輸入（44.1kHz stereo），不可吃 16k mono
+                hq_wav = convert_to_wav_hq(file_path)
+                temp_audio.append(hq_wav)
+                mix_path, orig16_path = separate_vocals(
+                    hq_wav,
+                    config.diar_python,
+                    model=config.demucs_model,
+                    mix_ratio=config.vocal_mix_ratio,
+                )
+                temp_audio.extend([mix_path, orig16_path])
+
+                if _separation_catastrophic(mix_path, orig16_path, config, logger):
+                    logger.warning("人聲分離品質災難門檻觸發，全檔回退原始音訊")
+                else:
+                    asr_wav = mix_path
+                    diar_wav = orig16_path
+                    retry_wav = orig16_path
             except Exception as e:
                 logger.warning(f"人聲分離失敗，改用原始音訊：{e}")
 
@@ -314,7 +380,7 @@ def transcribe_file(
             speaker_segments = None
             try:
                 speaker_segments = run_diarization(
-                    wav_path,
+                    diar_wav,
                     device=config.device,
                     hf_token=config.hf_token,
                     diar_python=config.diar_python,
@@ -325,21 +391,22 @@ def transcribe_file(
                 logger.error(f"語者分離失敗，回退至一般轉錄：{e}")
 
             if speaker_segments:
+                # 時間戳套用於 asr_wav：分離管線保證 mix 與 original 長度精確對齊
                 return _transcribe_with_diarization(
-                    model, wav_path, config, speaker_segments
+                    model, asr_wav, config, speaker_segments, retry_wav=retry_wav
                 )
             if speaker_segments is not None:
                 logger.warning("語者分離未偵測到任何段落，回退至一般轉錄")
 
         # 回退路徑：語者分離停用或失敗
         if config.enable_vad:
-            return _transcribe_with_vad(model, wav_path, config)
+            return _transcribe_with_vad(model, asr_wav, config, retry_wav=retry_wav)
         else:
-            return _transcribe_direct(model, wav_path, config)
+            return _transcribe_direct(model, asr_wav, config)
 
     finally:
-        if vocals_path:
-            cleanup_temp_files(vocals_path)
+        if temp_audio:
+            cleanup_temp_files(*temp_audio)
         if is_temp:
             cleanup_temp_files(source_wav)
 
@@ -349,6 +416,7 @@ def _transcribe_with_diarization(
     wav_path: str,
     config: AppConfig,
     speaker_segments: list[SpeakerSegment],
+    retry_wav: str | None = None,
 ) -> TranscriptResult:
     """以 pyannote 語者段落為單位，逐段擷取音訊並送 ASR。"""
     logger = get_logger(__name__, config.log_level)
@@ -369,6 +437,7 @@ def _transcribe_with_diarization(
         result = _transcribe_segment_with_retry(
             model, wav_path, config, speaker_segments, i,
             base_pad_sec=0.2, logger=logger, label=f"語者段落 {i + 1}",
+            fallback_wav=retry_wav,
         )
 
         if result is None:
@@ -461,6 +530,7 @@ def _transcribe_with_vad(
     model: ASRModelBase,
     wav_path: str,
     config: AppConfig,
+    retry_wav: str | None = None,
 ) -> TranscriptResult:
     """使用 VAD 前處理後逐段轉錄。"""
     from .vad import detect_speech_segments
@@ -497,6 +567,7 @@ def _transcribe_with_vad(
         result = _transcribe_segment_with_retry(
             model, wav_path, config, segments, i,
             base_pad_sec=0.4, logger=logger, label=f"段落 {i + 1}",
+            fallback_wav=retry_wav,
         )
 
         if result is None:
