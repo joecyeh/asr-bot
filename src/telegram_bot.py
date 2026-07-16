@@ -47,18 +47,22 @@ def _resolve_local_file_path(file_path: str | None) -> str | None:
     """
     自架 local mode：getFile 回傳容器內絕對路徑，轉換為主機側共享目錄路徑。
 
-    回傳可直接讀取的主機路徑；非 local mode 或檔案不存在時回傳 None
-    （呼叫端 fallback 到 HTTP 下載）。
+    回傳可直接讀取的主機路徑；非 local mode（雲端 URL / 相對路徑）回傳 None
+    交給 HTTP 下載。local mode 下映射失敗直接報錯——此時 server 不提供
+    HTTP 檔案下載，fallback 只會再 404 一次，明確的設定錯誤比較好排查。
     """
     if not file_path or not _config or not _config.telegram_local_dir:
         return None
-    if file_path.startswith(_CONTAINER_API_DIR):
-        host_path = _config.telegram_local_dir + file_path[len(_CONTAINER_API_DIR):]
-    elif os.path.isabs(file_path):
-        host_path = file_path
-    else:
+    # 前綴比對需含目錄邊界，避免 /var/lib/telegram-bot-api-evil 之類誤判
+    if not file_path.startswith(_CONTAINER_API_DIR + "/"):
         return None
-    return host_path if os.path.isfile(host_path) else None
+    host_path = _config.telegram_local_dir + file_path[len(_CONTAINER_API_DIR):]
+    if not os.path.isfile(host_path):
+        raise FileNotFoundError(
+            f"自架 local mode 檔案映射失敗：{host_path} 不存在。"
+            "請確認 docker-compose 的掛載目錄與 .env 的 TELEGRAM_LOCAL_DIR 一致。"
+        )
+    return host_path
 
 # 序列化 ASR 推論，避免多使用者同時觸發 GPU OOM
 _transcribe_lock = asyncio.Lock()
@@ -178,7 +182,8 @@ async def _process_audio(
         local_path = _resolve_local_file_path(file.file_path)
         if local_path:
             # 自架 local mode：server 已把檔案寫進共享目錄，直接複製
-            shutil.copyfile(local_path, temp_input)
+            # （丟 worker thread，大檔複製不卡 event loop）
+            await asyncio.to_thread(shutil.copyfile, local_path, temp_input)
         else:
             await file.download_to_drive(temp_input)
         logger.info(f"已下載音訊檔案：{temp_input}（{file_name or 'voice'}）")
