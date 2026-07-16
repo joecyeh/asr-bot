@@ -57,3 +57,23 @@ def test_resolve_local_file_path_none_without_local_dir(monkeypatch):
     config = AppConfig()
     monkeypatch.setattr(tb, "_config", config)
     assert tb._resolve_local_file_path("/var/lib/telegram-bot-api/x/y.m4a") is None
+
+
+def test_cleanup_stale_temp_files(monkeypatch, tmp_path):
+    import time
+
+    monkeypatch.setattr(tb.tempfile, "gettempdir", lambda: str(tmp_path))
+
+    stale = tmp_path / "tg_audio_old.m4a"
+    stale.write_bytes(b"x")
+    os.utime(stale, (time.time() - 90000, time.time() - 90000))  # 25hr ago
+    fresh = tmp_path / "transcript_new.txt"
+    fresh.write_bytes(b"y")
+    other = tmp_path / "unrelated.bin"
+    other.write_bytes(b"z")
+
+    tb._cleanup_stale_temp_files(max_age_hours=24.0)
+
+    assert not stale.exists()
+    assert fresh.exists()
+    assert other.exists()
