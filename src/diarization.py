@@ -37,7 +37,7 @@ def _load_pipeline(device: str, hf_token: str):
     Returns:
         已載入的 diarization pipeline。
     """
-    import inspect
+    import os
 
     import torch
     from pyannote.audio import Pipeline
@@ -49,14 +49,13 @@ def _load_pipeline(device: str, hf_token: str):
     logger = get_logger(__name__)
     logger.info("正在載入語者標籤模型 (pyannote/speaker-diarization-3.1)...")
 
-    # pyannote 3.x 的 token 參數名為 use_auth_token，4.x 改名為 token
-    params = inspect.signature(Pipeline.from_pretrained).parameters
-    token_kwarg = "token" if "token" in params else "use_auth_token"
+    # token 一律走環境變數傳遞：pyannote 3.x 的 use_auth_token kwarg 會轉傳給
+    # 新版 huggingface_hub（已移除該參數）而 TypeError；環境變數則新舊版皆支援
+    if hf_token:
+        os.environ["HF_TOKEN"] = hf_token
+        os.environ["HUGGING_FACE_HUB_TOKEN"] = hf_token
 
-    pipeline = Pipeline.from_pretrained(
-        "pyannote/speaker-diarization-3.1",
-        **{token_kwarg: hf_token},
-    )
+    pipeline = Pipeline.from_pretrained("pyannote/speaker-diarization-3.1")
     if pipeline is None:
         raise ValueError(
             "pyannote pipeline 載入失敗：HF_TOKEN 無效，"
