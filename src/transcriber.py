@@ -113,6 +113,87 @@ def _join_texts(parts: list) -> str:
     return merged
 
 
+# 兩次嘗試皆無結果時，逐字稿保留的標記（不靜默吞掉小聲段）。
+# 短於 _MARK_MIN_DURATION_SEC 的空白段不標記——語者換手縫隙的微段
+# 本來就常無語音，逐一標記只會洗版
+_UNRECOGNIZED_MARK = "[低音量，無法辨識]"
+_MARK_MIN_DURATION_SEC = 1.0
+
+
+def _attempt_segment(
+    model,
+    wav_path: str,
+    config: AppConfig,
+    start_sec: float,
+    end_sec: float,
+    pre_pad_sec: float,
+    post_pad_sec: float,
+    normalize: bool = False,
+):
+    """擷取段落並轉錄一次（暫存檔用完即刪）。回傳 ASRResult 或 None。"""
+    from .vad import extract_segment
+
+    seg_wav = extract_segment(
+        wav_path,
+        start_sec,
+        end_sec,
+        pre_pad_sec=pre_pad_sec,
+        post_pad_sec=post_pad_sec,
+        normalize=normalize,
+    )
+    offset_sec = max(0.0, start_sec - pre_pad_sec)
+    try:
+        return _transcribe_single(model, seg_wav, config, offset_sec=offset_sec)
+    finally:
+        cleanup_temp_files(seg_wav)
+
+
+def _drop_hallucination(result, logger, label: str):
+    """幻覺迴圈段落捨棄並記 log；正常結果原樣返回。"""
+    if result and result.text.strip() and _is_hallucination_loop(result.text):
+        logger.warning(f"{label} 疑似幻覺迴圈，已捨棄：{result.text[:30]}…")
+        return None
+    return result
+
+
+def _transcribe_segment_with_retry(
+    model,
+    wav_path: str,
+    config: AppConfig,
+    segments: list,
+    index: int,
+    base_pad_sec: float,
+    logger,
+    label: str,
+):
+    """
+    轉錄單一段落；空白或幻覺時以「峰值增益 + 加寬 padding」重試一次。
+
+    回傳 ASRResult 或 None（兩次皆無結果，呼叫端應以 _UNRECOGNIZED_MARK 標記）。
+    """
+    seg = segments[index]
+
+    pre_pad, post_pad = _compute_segment_padding(index, segments, base_pad_sec)
+    result = _attempt_segment(
+        model, wav_path, config, seg.start_sec, seg.end_sec, pre_pad, post_pad
+    )
+    result = _drop_hallucination(result, logger, label)
+    if result and result.text.strip():
+        return result
+
+    # 補救：極小聲段落常因絕對音量過低被模型放棄，增益 + 較長上下文重試
+    wide_pre, wide_post = _compute_segment_padding(index, segments, base_pad_sec * 2)
+    result = _attempt_segment(
+        model, wav_path, config,
+        seg.start_sec, seg.end_sec, wide_pre, wide_post, normalize=True,
+    )
+    result = _drop_hallucination(result, logger, f"{label}（增益重試）")
+    if result and result.text.strip():
+        logger.info(f"{label} 增益重試成功")
+        return result
+    return None
+
+
 def _compute_segment_padding(
     index: int,
     segments: list,
@@ -208,10 +289,24 @@ def transcribe_file(
 
     # 1. 轉換音訊格式
     logger.info(f"開始處理音訊檔案：{file_path}")
-    wav_path = convert_to_wav(file_path)
-    is_temp = wav_path != file_path
+    source_wav = convert_to_wav(file_path)
+    is_temp = source_wav != file_path
+    wav_path = source_wav
+    vocals_path = None
 
     try:
+        # 1.5 人聲分離（可選）：抽出人聲 stem 再進 VAD/diarization/ASR，
+        # 失敗時回退原始音訊，不中斷流程
+        if config.enable_vocal_separation:
+            from .audio_utils import separate_vocals
+
+            logger.info("正在執行人聲分離（Demucs）...")
+            try:
+                vocals_path = separate_vocals(wav_path, config.diar_python)
+                wav_path = vocals_path
+            except Exception as e:
+                logger.warning(f"人聲分離失敗，改用原始音訊：{e}")
+
         # 2. 選擇轉錄策略
         if config.enable_speaker_labels:
             # 只把「語者分離」本身包進 try——ASR 階段的錯誤（OOM、磁碟滿等）
@@ -222,6 +317,7 @@ def transcribe_file(
                     wav_path,
                     device=config.device,
                     hf_token=config.hf_token,
+                    diar_python=config.diar_python,
                 )
             except ValueError as e:
                 logger.warning(f"語者標籤功能停用：{e}")
@@ -242,8 +338,10 @@ def transcribe_file(
             return _transcribe_direct(model, wav_path, config)
 
     finally:
+        if vocals_path:
+            cleanup_temp_files(vocals_path)
         if is_temp:
-            cleanup_temp_files(wav_path)
+            cleanup_temp_files(source_wav)
 
 
 def _transcribe_with_diarization(
@@ -253,8 +351,6 @@ def _transcribe_with_diarization(
     speaker_segments: list[SpeakerSegment],
 ) -> TranscriptResult:
     """以 pyannote 語者段落為單位，逐段擷取音訊並送 ASR。"""
-    from .vad import extract_segment
-
     logger = get_logger(__name__, config.log_level)
 
     # 逐段轉錄
@@ -269,30 +365,24 @@ def _transcribe_with_diarization(
             f"長度 {seg.duration_sec:.1f}s)"
         )
 
-        # 擷取該語者段落的音訊（padding 依相鄰段落收斂，避免跨語者重複辨識）
-        pad_sec = 0.2
-        pre_pad_sec, post_pad_sec = _compute_segment_padding(i, speaker_segments, pad_sec)
-        actual_start_sec = max(0.0, seg.start_sec - pre_pad_sec)
-        seg_wav = extract_segment(
-            wav_path,
-            seg.start_sec,
-            seg.end_sec,
-            pad_sec=pad_sec,
-            pre_pad_sec=pre_pad_sec,
-            post_pad_sec=post_pad_sec,
+        # 轉錄（padding 依相鄰段落收斂避免跨語者重複；空白/幻覺自動增益重試）
+        result = _transcribe_segment_with_retry(
+            model, wav_path, config, speaker_segments, i,
+            base_pad_sec=0.2, logger=logger, label=f"語者段落 {i + 1}",
         )
 
-        # ASR 轉錄（段落暫存檔用完即刪，任何一段失敗都不殘留）
-        try:
-            result = _transcribe_single(model, seg_wav, config, offset_sec=actual_start_sec)
-        finally:
-            cleanup_temp_files(seg_wav)
-
-        if result and result.text.strip() and _is_hallucination_loop(result.text):
-            logger.warning(
-                f"語者段落 {i + 1} 疑似幻覺迴圈，已捨棄：{result.text[:30]}…"
-            )
-            result = None
+        if result is None:
+            # 不靜默吞掉：保留時間戳、語者與標記（微段除外）
+            if seg.duration_sec >= _MARK_MIN_DURATION_SEC:
+                all_time_stamps.append(
+                    ASRSegment(
+                        text=_UNRECOGNIZED_MARK,
+                        start_time=seg.start_sec,
+                        end_time=seg.end_sec,
+                        speaker=seg.speaker,
+                    )
+                )
+            continue
 
         if result and result.text.strip():
             all_text_parts.append(result.text)
@@ -373,7 +463,7 @@ def _transcribe_with_vad(
     config: AppConfig,
 ) -> TranscriptResult:
     """使用 VAD 前處理後逐段轉錄。"""
-    from .vad import detect_speech_segments, extract_segment
+    from .vad import detect_speech_segments
 
     logger = get_logger(__name__, config.log_level)
 
@@ -403,30 +493,23 @@ def _transcribe_with_vad(
             f"長度 {seg.duration_sec:.1f}s)"
         )
 
-        # 依相鄰段落間距自動收斂 padding，避免切細後音訊重疊。
-        pad_sec = 0.4
-        pre_pad_sec, post_pad_sec = _compute_segment_padding(i, segments, pad_sec)
-        actual_start_sec = max(0.0, seg.start_sec - pre_pad_sec)
-
-        # 擷取段落音訊（帶前後緩衝；用完即刪，任何一段失敗都不殘留）
-        seg_wav = extract_segment(
-            wav_path,
-            seg.start_sec,
-            seg.end_sec,
-            pad_sec=pad_sec,
-            pre_pad_sec=pre_pad_sec,
-            post_pad_sec=post_pad_sec,
+        # 轉錄（padding 依相鄰段落收斂避免重疊；空白/幻覺自動增益重試）
+        result = _transcribe_segment_with_retry(
+            model, wav_path, config, segments, i,
+            base_pad_sec=0.4, logger=logger, label=f"段落 {i + 1}",
         )
-        try:
-            result = _transcribe_single(model, seg_wav, config, offset_sec=actual_start_sec)
-        finally:
-            cleanup_temp_files(seg_wav)
 
-        if result and result.text.strip() and _is_hallucination_loop(result.text):
-            logger.warning(
-                f"段落 {i + 1} 疑似幻覺迴圈，已捨棄：{result.text[:30]}…"
-            )
-            result = None
+        if result is None:
+            # 不靜默吞掉：保留時間戳與標記（微段除外）
+            if seg.duration_sec >= _MARK_MIN_DURATION_SEC:
+                all_time_stamps.append(
+                    ASRSegment(
+                        text=_UNRECOGNIZED_MARK,
+                        start_time=seg.start_sec,
+                        end_time=seg.end_sec,
+                    )
+                )
+            continue
 
         if result and result.text.strip():
             all_text_parts.append(result.text)

@@ -1,59 +1,27 @@
 # ==========================================
-# Qwen3-ASR 核心與分詞器依賴
+# 主環境依賴（bot 本體）
+#
+# ASR 模型（FireRedASR2-AED）與語者分離/人聲分離工具跑在獨立環境，
+# 不在此清單：見 README「獨立環境」章節與 sidecar/ 目錄。
 # ==========================================
-transformers>=4.48.0
-accelerate
-tiktoken
-sentencepiece
 
-# ==========================================
-# 音訊處理套件 (開會情境必備)
-# ==========================================
-# librosa & soundfile: 讀取與處理各種取樣率的音檔
-librosa
-soundfile
-# pydub: 處理 mp3、m4a 等非標準格式，或是進行音檔裁切超好用
+# --- 音訊處理 ---
+# pydub: 處理 mp3、m4a 等格式轉檔（需系統 ffmpeg）
 pydub
-# ffmpeg-python: 讓你在 Python 裡直接呼叫 ffmpeg 處理複雜的音訊轉檔
-ffmpeg-python
-# torchaudio: Breeze-ASR-25 用來載入與 resample 音訊
+# torch / torchaudio: VAD 與音訊段落處理（建議依 CUDA 版本安裝，見 README）
+torch
 torchaudio
 # silero-vad: 語音活動偵測，過濾靜音段落
 silero-vad
-# pyannote-audio: 語者標籤（Speaker Diarization），辨識不同語者
-pyannote-audio>=3.1
 numpy
-scipy
 
-# ==========================================
-# 後端 API 與進階工具 (為你的 ASR Bot 鋪路)
-# ==========================================
-# FastAPI 家族: 如果你之後想把這個 ASR 包裝成一個 API，讓其他程式 (如龍蝦) 呼叫
-fastapi
-uvicorn
-python-multipart  # 讓 FastAPI 能夠接收上傳的音訊檔案
-
-# ==========================================
-# 其他實用工具
-# ==========================================
-# python-dotenv: 方便你未來管理環境變數或 API Key
-python-dotenv
-
-# ==========================================
-# Telegram Bot
-# ==========================================
-python-telegram-bot>=21.0
-# ==========================================
-# Qwen3-ASR 引擎（選用）
-# ==========================================
-# 使用 ASR_ENGINE=qwen 時需另外安裝：
-#   pip install qwen-asr
-
-# ==========================================
-# SenseVoice-Small 引擎（ASR_ENGINE=sensevoice 時需要）
-# ==========================================
-# funasr: 載入 FunAudioLLM/SenseVoiceSmall（不會動到 torch/transformers 版本）
-funasr
-# opencc-python-reimplemented: 純 Python 實作的 OpenCC（s2twp 簡轉台灣正體），
-# pip 上有 wheel、不需系統函式庫
+# --- 文字處理 ---
+# opencc-python-reimplemented: 純 Python OpenCC（s2twp 簡轉台灣正體），
+# FireRed 輸出為簡體，由 bot 端轉換
 opencc-python-reimplemented
+
+# --- Telegram Bot ---
+python-telegram-bot>=21.0
+
+# --- 工具 ---
+python-dotenv

@@ -41,13 +41,8 @@ RUN uv pip install --no-cache-dir hf-transfer
 COPY requirements.txt /workspace/requirements.txt
 RUN uv pip install --no-cache-dir -r /workspace/requirements.txt
 
-# 7. 安裝 Qwen3-ASR (官方套件) 與 vLLM 選項
-ARG INSTALL_VLLM=0
-RUN if [ "${INSTALL_VLLM}" = "1" ]; then \
-      uv pip install --no-cache-dir -U "qwen-asr[vllm]" ; \
-    else \
-      uv pip install --no-cache-dir -U qwen-asr ; \
-    fi
+# 7. 注意:FireRed sidecar 與語者/人聲分離環境不在本映像內,
+#    容器模式僅支援基本 VAD 流程;完整功能請用主機部署(見 README)。
 
 # 8. 安裝 Flash-Attention
 # ARG FLASH_ATTN_VERSION=2.7.4.post1
