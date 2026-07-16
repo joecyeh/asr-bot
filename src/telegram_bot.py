@@ -5,23 +5,29 @@ Telegram Bot 模組。
 """
 
 import asyncio
+import gc
 import os
 import shutil
+import subprocess
 import tempfile
+import time
 
-from telegram import Update
+import torch
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
     filters,
 )
 
+from .asr_model import load_model
 from .audio_utils import cleanup_temp_files, is_supported_audio
-from .config import AppConfig
+from .config import AppConfig, SUPPORTED_ENGINES
 from .logger import get_logger
-from .transcriber import TranscriptResult, transcribe_file
+from .transcriber import TranscriptResult, _format_time, transcribe_file
 
 
 # 模型實例（由 setup_bot 時注入）
@@ -73,6 +79,48 @@ def _resolve_local_file_path(file_path: str | None) -> str | None:
 _transcribe_lock = asyncio.Lock()
 
 
+def _probe_duration_sec(path: str) -> float | None:
+    """
+    用 ffprobe 取得音檔時長（秒）。
+
+    取不到（無 ffprobe、檔案損壞等）回傳 None，不中斷轉錄流程。
+    """
+    try:
+        proc = subprocess.run(
+            [
+                "ffprobe", "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "csv=p=0",
+                path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        return float(proc.stdout.strip())
+    except Exception:
+        return None
+
+
+def _format_stats_line(
+    duration_sec: float | None,
+    elapsed_sec: float | None,
+) -> str:
+    """
+    組出「🎧 音檔時長：MM:SS｜⏱️ 處理耗時：N 秒」統計列（含結尾換行）。
+
+    缺哪項就略過哪項；兩項都沒有時回傳空字串。
+    """
+    parts = []
+    if duration_sec is not None:
+        parts.append(f"🎧 音檔時長：{_format_time(duration_sec)}")
+    if elapsed_sec is not None:
+        parts.append(f"⏱️ 處理耗時：{round(elapsed_sec)} 秒")
+    if not parts:
+        return ""
+    return "｜".join(parts) + "\n"
+
+
 def _get_logger():
     global _config
     level = _config.log_level if _config else "INFO"
@@ -105,7 +153,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "📎 請傳送語音訊息或上傳音訊檔案，我會幫你轉成文字逐字稿。\n\n"
         "支援格式：m4a、mp3、ogg、flac、wav、opus 等\n"
         "⏱️ 逐字稿會附上時間戳記方便對照。\n"
-        "👥 自動辨識不同語者並標註語者身份。"
+        "👥 可選：啟用語者標籤後會標註說話者。\n"
+        "🔧 /model 可查看或切換語音辨識模型（breeze / qwen / sensevoice）。"
     )
 
 
@@ -116,8 +165,184 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "1️⃣ 直接傳送語音訊息（Voice Message）\n"
         "2️⃣ 或上傳音訊檔案（Audio / Document）\n"
         "3️⃣ 等待幾秒鐘，我會回傳逐字稿\n\n"
-        "💡 若逐字稿太長，會以 .txt 檔案回傳。"
+        "🔧 /model — 查看目前模型，並可用按鈕切換\n"
+        "🔧 /model <名稱> — 直接切換模型（breeze / qwen / sensevoice），"
+        "重啟後回到 .env 設定\n\n"
+        "💡 逐字稿一律以 .txt 檔案回傳，並附上語言、音檔時長與處理耗時。"
     )
+
+
+# /model 指令的按鈕清單（label, engine）
+_MODEL_BUTTONS = [
+    ("🇹🇼 Breeze（台灣中文）", "breeze"),
+    ("🌏 Qwen（多語）", "qwen"),
+    ("⚡ SenseVoice（快速）", "sensevoice"),
+]
+
+# Bot 指令描述（主程式可用 set_my_commands 註冊）
+BOT_COMMANDS = [
+    ("start", "顯示歡迎訊息與功能簡介"),
+    ("help", "顯示使用說明"),
+    ("model", "查看或切換語音辨識模型"),
+]
+
+
+def _model_keyboard() -> InlineKeyboardMarkup:
+    """建立模型切換的 inline keyboard（點按鈕即切換）。"""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(label, callback_data=f"model:{engine}")]
+        for label, engine in _MODEL_BUTTONS
+    ])
+
+
+async def _switch_model(target: str, edit) -> None:
+    """
+    執行模型切換（/model 指令與按鈕 callback 共用）。
+
+    在 _transcribe_lock 內先卸載舊模型、再載入新模型；載入失敗回退原模型。
+    切換為 runtime 狀態，不寫回 .env——重啟後回到 .env 的 ASR_ENGINE。
+
+    Args:
+        target: 目標引擎名稱（已通過白名單與 SUPPORTED_ENGINES 驗證）。
+        edit: async callable(text)，用於更新進度／結果訊息。
+    """
+    global _model, _config
+    logger = _get_logger()
+
+    # 在轉錄鎖內切換，避免轉錄進行到一半時換掉模型
+    async with _transcribe_lock:
+        old_engine = _config.asr_engine
+
+        # 先卸載舊模型釋放記憶體（GPU 可能同時放不下兩個模型）
+        old_model = _model
+        _model = None
+        del old_model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        _config.asr_engine = target
+        try:
+            # 丟 worker thread 載入，避免卡住 event loop
+            _model = await asyncio.to_thread(load_model, _config)
+        except Exception as e:
+            logger.error(f"切換模型至 {target} 失敗：{e}", exc_info=True)
+            # 回退：還原設定並重載原模型
+            _config.asr_engine = old_engine
+            try:
+                _model = await asyncio.to_thread(load_model, _config)
+                await edit(
+                    f"❌ 切換至 {target} 失敗，已回退至 {old_engine} 模型。"
+                )
+            except Exception as e2:
+                logger.error(f"回退模型 {old_engine} 重載失敗：{e2}", exc_info=True)
+                await edit(
+                    f"❌ 切換至 {target} 失敗，且回退 {old_engine} 也失敗，"
+                    "目前無法轉錄，請聯絡管理員重啟 Bot。"
+                )
+            return
+
+    logger.info(f"ASR 模型已切換：{old_engine} → {target}")
+    await edit(
+        f"✅ 已切換至 {target} 模型。\n"
+        "＊重啟後將回到 .env 的 ASR_ENGINE 設定。"
+    )
+
+
+async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    處理 /model 指令：查看或切換語音辨識模型。
+
+    - 無參數：顯示目前模型 + inline keyboard 按鈕（點按鈕即切換）。
+    - /model <名稱>：直接切換（進階用法）。
+    """
+    global _config
+    logger = _get_logger()
+
+    if await _reject_if_unauthorized(update):
+        return
+
+    if _config is None:
+        await update.message.reply_text("❌ 系統尚未就緒，請稍後再試。")
+        return
+
+    engines_text = " / ".join(SUPPORTED_ENGINES)
+
+    # 無參數：顯示目前模型與切換按鈕
+    if not context.args:
+        await update.message.reply_text(
+            f"🔧 目前模型：{_config.asr_engine}\n\n"
+            "點下方按鈕切換模型（或用 /model <名稱>）：\n"
+            "＊切換僅在本次執行期間有效，重啟後回到 .env 的 ASR_ENGINE 設定。",
+            reply_markup=_model_keyboard(),
+        )
+        return
+
+    target = context.args[0].strip().lower()
+    if target not in SUPPORTED_ENGINES:
+        await update.message.reply_text(
+            f"⚠️ 未知的模型：{target}\n可用模型：{engines_text}"
+        )
+        return
+
+    if target == _config.asr_engine.lower():
+        await update.message.reply_text(f"ℹ️ 目前已是 {target} 模型，無需切換。")
+        return
+
+    user = update.effective_user
+    logger.info(
+        f"使用者 {user.id if user else '(unknown)'} 要求切換模型："
+        f"{_config.asr_engine} → {target}"
+    )
+    notice = await update.message.reply_text(
+        f"⏳ 正在切換模型至 {target}，請稍候...\n（首次使用需下載模型權重）"
+    )
+    await _switch_model(target, notice.edit_text)
+
+
+async def handle_model_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """處理 /model inline keyboard 按鈕的 callback（callback data：model:<引擎>）。"""
+    logger = _get_logger()
+    query = update.callback_query
+
+    # 白名單檢查（callback 沒有一般訊息可回覆，改用 answer 彈窗提示）
+    allowed = _config.telegram_allowed_user_ids if _config else frozenset()
+    user = update.effective_user
+    if allowed and (user is None or user.id not in allowed):
+        logger.warning(
+            f"拒絕未授權使用者 {user.id if user else '(unknown)'} 的模型切換請求"
+        )
+        await query.answer("🚫 你沒有使用此 Bot 的權限。", show_alert=True)
+        return
+
+    await query.answer()
+
+    if _config is None:
+        await query.edit_message_text("❌ 系統尚未就緒，請稍後再試。")
+        return
+
+    target = (query.data or "").split(":", 1)[-1].strip().lower()
+    if target not in SUPPORTED_ENGINES:
+        await query.edit_message_text(
+            f"⚠️ 未知的模型：{target}\n可用模型：{' / '.join(SUPPORTED_ENGINES)}"
+        )
+        return
+
+    if target == _config.asr_engine.lower():
+        await query.edit_message_text(f"ℹ️ 目前已是 {target} 模型，無需切換。")
+        return
+
+    logger.info(
+        f"使用者 {user.id if user else '(unknown)'} 透過按鈕要求切換模型："
+        f"{_config.asr_engine} → {target}"
+    )
+    # 把按鈕訊息改為切換中（同時移除按鈕，避免重複點擊）
+    await query.edit_message_text(
+        f"⏳ 正在切換模型至 {target}，請稍候...\n（首次使用需下載模型權重）"
+    )
+    await _switch_model(target, query.edit_message_text)
 
 
 async def _process_audio(
@@ -199,12 +424,17 @@ async def _process_audio(
             await file.download_to_drive(temp_input)
         logger.info(f"已下載音訊檔案：{temp_input}（{file_name or 'voice'}）")
 
+        # 取音檔時長（失敗回 None，只影響統計顯示，不中斷流程）
+        duration_sec = await asyncio.to_thread(_probe_duration_sec, temp_input)
+
         # 2. 轉錄：丟到 worker thread 執行，避免同步推論卡死 bot 的 event loop
         #    （否則轉錄期間 bot 對所有使用者完全無回應）；lock 讓推論一次一件
         async with _transcribe_lock:
+            transcribe_start = time.monotonic()
             result: TranscriptResult = await asyncio.to_thread(
                 transcribe_file, _model, temp_input, _config
             )
+            elapsed_sec = time.monotonic() - transcribe_start
 
         if not result.text.strip():
             await processing_msg.edit_text("🔇 未偵測到語音內容，請確認音訊是否包含人聲。")
@@ -225,8 +455,10 @@ async def _process_audio(
                 f.write("\n")
 
         stem = os.path.splitext(file_name)[0] if file_name else "transcript"
+        stats_line = _format_stats_line(duration_sec, elapsed_sec)
         await processing_msg.edit_text(
-            f"{lang_info}✅ 轉錄完成（{len(output_text)} 字），逐字稿檔案如下。"
+            f"{lang_info}✅ 轉錄完成（{len(output_text)} 字）\n"
+            f"{stats_line}逐字稿檔案如下。"
         )
         with open(temp_output, "rb") as doc_file:
             await update.message.reply_document(
@@ -376,6 +608,8 @@ def create_bot(model, config: AppConfig) -> Application:
     # 註冊指令處理器
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("model", cmd_model))
+    app.add_handler(CallbackQueryHandler(handle_model_callback, pattern=r"^model:"))
 
     # 註冊訊息處理器
     app.add_handler(MessageHandler(filters.VOICE, handle_voice))
