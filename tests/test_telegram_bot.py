@@ -373,3 +373,24 @@ def test_probe_duration_returns_none_on_garbage_output(monkeypatch):
 
     monkeypatch.setattr(tb.subprocess, "run", fake_run)
     assert tb._probe_duration_sec("dummy.wav") is None
+
+
+def test_gpu_status_text_parses_nvidia_smi(monkeypatch):
+    class FakeProc:
+        returncode = 0
+        stdout = "NVIDIA GeForce RTX 4060, 3700, 8188, 42, 55\n"
+
+    monkeypatch.setattr(tb.subprocess, "run", lambda *a, **k: FakeProc())
+    text = tb._gpu_status_text()
+    assert "RTX 4060" in text
+    assert "3.6 / 8.0 GB" in text
+    assert "42%" in text
+    assert "55°C" in text
+
+
+def test_gpu_status_text_handles_missing_nvidia_smi(monkeypatch):
+    def raise_fnf(*a, **k):
+        raise FileNotFoundError
+
+    monkeypatch.setattr(tb.subprocess, "run", raise_fnf)
+    assert "找不到 nvidia-smi" in tb._gpu_status_text()
