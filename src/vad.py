@@ -34,7 +34,8 @@ class SpeechSegment:
 
 def detect_speech_segments(
     wav_path: str,
-    min_speech_duration_ms: int = 500,
+    threshold: float = 0.5,
+    min_speech_duration_ms: int = 250,
     min_silence_duration_ms: int = 250,
     merge_gap_sec: float = 0.35,
     max_segment_duration_sec: float = 20.0,
@@ -44,6 +45,7 @@ def detect_speech_segments(
 
     Args:
         wav_path: WAV 檔案路徑（需為 16kHz mono）。
+        threshold: 語音判定門檻（0~1），人聲偏小的錄音建議調低（如 0.3）。
         min_speech_duration_ms: 最短語音長度（毫秒），短於此的視為噪音。
         min_silence_duration_ms: 最短靜音長度（毫秒），短於此不斷句。
         merge_gap_sec: 合併間距（秒），兩段語音間隔小於此值則合併。
@@ -77,6 +79,7 @@ def detect_speech_segments(
         waveform,
         vad_model,
         sampling_rate=sample_rate,
+        threshold=threshold,
         min_speech_duration_ms=min_speech_duration_ms,
         min_silence_duration_ms=min_silence_duration_ms,
     )

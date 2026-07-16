@@ -34,7 +34,10 @@ class AppConfig:
 
     # VAD（語音活動偵測）
     enable_vad: bool = True
-    vad_min_speech_duration_ms: int = 500
+    # 語音判定門檻（0~1）：人聲偏小的錄音建議調低（如 0.3），避免小聲段落被當靜音
+    vad_threshold: float = 0.5
+    # 對話中的短應答（「嗯」「對啊」）常短於 500ms，故預設 250
+    vad_min_speech_duration_ms: int = 250
     vad_min_silence_duration_ms: int = 250
     vad_merge_gap_sec: float = 0.35
     vad_max_segment_duration_sec: float = 20.0
@@ -88,7 +91,8 @@ def load_config() -> AppConfig:
             "BREEZE_MODEL_NAME", "MediaTek-Research/Breeze-ASR-25"
         ),
         enable_vad=os.getenv("ENABLE_VAD", "true").lower() == "true",
-        vad_min_speech_duration_ms=int(os.getenv("VAD_MIN_SPEECH_DURATION_MS", "500")),
+        vad_threshold=float(os.getenv("VAD_THRESHOLD", "0.5")),
+        vad_min_speech_duration_ms=int(os.getenv("VAD_MIN_SPEECH_DURATION_MS", "250")),
         vad_min_silence_duration_ms=int(os.getenv("VAD_MIN_SILENCE_DURATION_MS", "250")),
         vad_merge_gap_sec=float(os.getenv("VAD_MERGE_GAP_SEC", "0.35")),
         vad_max_segment_duration_sec=float(
