@@ -207,33 +207,25 @@ async def _process_audio(
         # 3. 準備回覆內容
         output_text = result.formatted_text or result.text
         lang_info = f"🌐 語言：{result.language}\n" if result.language else ""
-        header = f"{lang_info}📝 逐字稿：\n\n"
-        full_response = header + output_text
 
-        # 4. 判斷回覆方式
-        if len(full_response) <= _config.max_text_length:
-            await processing_msg.edit_text(full_response)
-            logger.info(f"已回傳文字逐字稿（{len(full_response)} 字）")
-        else:
-            # 超過字數上限，回傳 txt 檔
-            temp_fd, temp_output = tempfile.mkstemp(
-                suffix=".txt", prefix="transcript_"
+        # 4. 不論長短，一律以 txt 檔回傳逐字稿
+        temp_fd, temp_output = tempfile.mkstemp(suffix=".txt", prefix="transcript_")
+        os.close(temp_fd)
+
+        with open(temp_output, "w", encoding="utf-8") as f:
+            f.write(output_text)
+
+        stem = os.path.splitext(file_name)[0] if file_name else "transcript"
+        await processing_msg.edit_text(
+            f"{lang_info}✅ 轉錄完成（{len(output_text)} 字），逐字稿檔案如下。"
+        )
+        with open(temp_output, "rb") as doc_file:
+            await update.message.reply_document(
+                document=doc_file,
+                filename=f"{stem}_逐字稿.txt",
+                caption="📝 完整逐字稿",
             )
-            os.close(temp_fd)
-
-            with open(temp_output, "w", encoding="utf-8") as f:
-                f.write(full_response)
-
-            await processing_msg.edit_text(
-                f"{lang_info}📄 逐字稿過長（{len(full_response)} 字），已轉為檔案回傳。"
-            )
-            with open(temp_output, "rb") as doc_file:
-                await update.message.reply_document(
-                    document=doc_file,
-                    filename="transcript.txt",
-                    caption="📝 完整逐字稿",
-                )
-            logger.info(f"已回傳 txt 檔案（{len(full_response)} 字）")
+        logger.info(f"已回傳逐字稿檔案（{len(output_text)} 字）")
 
     except Exception as e:
         logger.error(f"處理音訊時發生錯誤：{e}", exc_info=True)
