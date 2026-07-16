@@ -12,6 +12,10 @@ import torch
 from dotenv import load_dotenv
 
 
+# 支援的 ASR 引擎（asr_model.py 分派與 telegram_bot.py /engine 指令共用）
+SUPPORTED_ENGINES = ("breeze", "qwen", "sensevoice")
+
+
 @dataclass
 class AppConfig:
     """應用程式設定。"""
@@ -26,7 +30,7 @@ class AppConfig:
     # 自架 server 的共享檔案目錄（主機側路徑，對應容器內 /var/lib/telegram-bot-api）
     telegram_local_dir: str = ""
 
-    # ASR 引擎選擇（qwen / breeze）
+    # ASR 引擎選擇（qwen / breeze / sensevoice）
     asr_engine: str = "breeze"
 
     # Qwen 模型設定
@@ -39,6 +43,9 @@ class AppConfig:
     breeze_model_name: str = "MediaTek-Research/Breeze-ASR-25"
     # Breeze 本地模型路徑（exe 打包用，優先於 model_name）
     breeze_model_path: str = ""
+
+    # SenseVoice 模型設定
+    sensevoice_model_name: str = "FunAudioLLM/SenseVoiceSmall"
 
     # VAD（語音活動偵測）
     enable_vad: bool = True
@@ -107,6 +114,11 @@ def _parse_allowed_user_ids(raw: str) -> frozenset:
 
 def _validate_config(config: "AppConfig") -> None:
     """啟動階段驗證設定值，錯誤的設定立即報錯而非靜默出怪結果。"""
+    if config.asr_engine.lower() not in SUPPORTED_ENGINES:
+        raise ValueError(
+            f"ASR_ENGINE 必須是 {' / '.join(SUPPORTED_ENGINES)} 其中之一，"
+            f"目前為：{config.asr_engine!r}"
+        )
     if not 0.0 <= config.vad_threshold <= 1.0:
         raise ValueError(
             f"VAD_THRESHOLD 必須在 0~1 之間，目前為 {config.vad_threshold}"
@@ -151,6 +163,9 @@ def load_config() -> AppConfig:
         max_new_tokens=_env_int("MAX_NEW_TOKENS", "512"),
         breeze_model_name=os.getenv(
             "BREEZE_MODEL_NAME", "MediaTek-Research/Breeze-ASR-25"
+        ),
+        sensevoice_model_name=os.getenv(
+            "SENSEVOICE_MODEL_NAME", "FunAudioLLM/SenseVoiceSmall"
         ),
         enable_vad=os.getenv("ENABLE_VAD", "true").lower() == "true",
         vad_threshold=_env_float("VAD_THRESHOLD", "0.5"),

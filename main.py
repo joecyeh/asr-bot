@@ -105,6 +105,8 @@ def run_bot():
     logger.info(f"ASR 引擎：{config.asr_engine}")
     if config.asr_engine == "qwen":
         logger.info(f"模型名稱：{config.qwen_model_name}")
+    elif config.asr_engine == "sensevoice":
+        logger.info(f"模型名稱：{config.sensevoice_model_name}")
     else:
         logger.info(f"模型名稱：{config.breeze_model_name}")
     logger.info(f"運算裝置：{config.device}")
@@ -124,6 +126,9 @@ def run_bot():
     # 啟動 Bot
     logger.info("正在啟動 Telegram Bot...")
     app = create_bot(model, config)
+    # 不在本函式保留模型引用：/engine 切換引擎時 telegram_bot 需能
+    # 釋放舊模型記憶體，若這裡還握著引用，del + gc 就收不回來
+    del model
 
     logger.info("✅ ASR Bot 已就緒，等待使用者訊息...")
     app.run_polling(drop_pending_updates=True)
@@ -131,7 +136,7 @@ def run_bot():
 
 def main():
     parser = argparse.ArgumentParser(
-        description="ASR 語音轉文字工具（支援 Qwen3-ASR / Breeze-ASR-25）",
+        description="ASR 語音轉文字工具（支援 Qwen3-ASR / Breeze-ASR-25 / SenseVoice-Small）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 使用範例：
@@ -168,9 +173,9 @@ def main():
     parser.add_argument(
         "--engine", "-e",
         type=str,
-        choices=["qwen", "breeze"],
+        choices=["qwen", "breeze", "sensevoice"],
         default=None,
-        help="ASR 引擎（qwen / breeze，預設讀取 .env）",
+        help="ASR 引擎（qwen / breeze / sensevoice，預設讀取 .env）",
     )
 
     parser.add_argument(

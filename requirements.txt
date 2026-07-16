@@ -48,3 +48,12 @@ python-telegram-bot>=21.0
 # ==========================================
 # 使用 ASR_ENGINE=qwen 時需另外安裝：
 #   pip install qwen-asr
+
+# ==========================================
+# SenseVoice-Small 引擎（ASR_ENGINE=sensevoice 時需要）
+# ==========================================
+# funasr: 載入 FunAudioLLM/SenseVoiceSmall（不會動到 torch/transformers 版本）
+funasr
+# opencc-python-reimplemented: 純 Python 實作的 OpenCC（s2twp 簡轉台灣正體），
+# pip 上有 wheel、不需系統函式庫
+opencc-python-reimplemented

@@ -1,14 +1,15 @@
 # 🎙️ ASR Bot — 語音轉文字工具
 
-支援 **Qwen3-ASR** 與 **Breeze-ASR-25** 雙引擎的語音辨識工具，內建 **Silero VAD** 前處理與 **pyannote 語者標籤**，提供 **CLI**、**Telegram Bot** 與 **GUI 桌面模式**（可打包為 Windows EXE）三種使用方式。
+支援 **Qwen3-ASR**、**Breeze-ASR-25** 與 **SenseVoice-Small** 三引擎的語音辨識工具，內建 **Silero VAD** 前處理與 **pyannote 語者標籤**，提供 **CLI**、**Telegram Bot** 與 **GUI 桌面模式**（可打包為 Windows EXE）三種使用方式。
 
 ---
 
 ## ✨ 特色
 
-- **雙 ASR 引擎**
+- **三 ASR 引擎**
   - **Qwen3-ASR**：多語言支援、ForcedAligner 時間戳記對齊
   - **Breeze-ASR-25**：基於 Whisper-large-v2 微調，專為繁體中文與中英混用情境最佳化
+  - **SenseVoice-Small**：輕量快速（funasr），輸出經 OpenCC s2twp 轉台灣正體
 - **語者標籤**：使用 pyannote/speaker-diarization-3.1 辨識不同語者，以語者段落為單位送 ASR，精確標註每句話的說話者
 - **VAD 前處理**：使用 Silero VAD 自動偵測語音段落，跳過靜音，適合 1 小時以上的長錄音
 - **Telegram Bot**：傳送語音訊息或音訊檔案，即時回傳逐字稿
@@ -83,7 +84,7 @@ cp .env.example .env
 編輯 `.env` 檔案：
 
 ```env
-# ASR 引擎選擇（qwen 或 breeze）
+# ASR 引擎選擇（qwen / breeze / sensevoice）
 ASR_ENGINE=breeze
 
 # Telegram Bot Token（Bot 模式需要）
@@ -97,6 +98,9 @@ MAX_NEW_TOKENS=512
 
 # Breeze 模型設定
 BREEZE_MODEL_NAME=MediaTek-Research/Breeze-ASR-25
+
+# SenseVoice 模型設定
+SENSEVOICE_MODEL_NAME=FunAudioLLM/SenseVoiceSmall
 
 # HuggingFace 模型快取路徑（選用，預設 ~/.cache/huggingface）
 # HF_HOME=/mnt/data/HF_Models
@@ -148,7 +152,7 @@ python3 main.py -i 會議錄音.m4a -e qwen -s -o 逐字稿.txt
 |------|------|------|
 | `--input` | `-i` | 輸入音訊檔案路徑 |
 | `--output` | `-o` | 輸出逐字稿路徑（省略則輸出到終端） |
-| `--engine` | `-e` | ASR 引擎：`qwen` / `breeze`（預設讀 .env） |
+| `--engine` | `-e` | ASR 引擎：`qwen` / `breeze` / `sensevoice`（預設讀 .env） |
 | `--speaker-labels` | `-s` | 啟用語者標籤 |
 | `--bot` | `-b` | 啟動 Telegram Bot 模式 |
 
@@ -167,7 +171,16 @@ python gui.py
 python3 main.py --bot
 ```
 
-啟動後，在 Telegram 中傳送語音訊息或上傳音訊檔案給 Bot，即可收到逐字稿。
+啟動後，在 Telegram 中傳送語音訊息或上傳音訊檔案給 Bot，即可收到逐字稿（.txt 檔，附語言、音檔時長與處理耗時）。
+
+**Bot 指令一覽：**
+
+| 指令 | 說明 |
+|------|------|
+| `/start` | 顯示歡迎訊息與功能簡介 |
+| `/help` | 顯示使用說明 |
+| `/model` | 查看目前語音辨識模型，並附按鈕（🇹🇼 Breeze / 🌏 Qwen / ⚡ SenseVoice），點按鈕即切換 |
+| `/model <名稱>` | 直接切換模型（`breeze` / `qwen` / `sensevoice`，進階用法）。切換為 runtime 狀態，不寫回 .env，重啟後回到 `ASR_ENGINE` 設定 |
 
 ---
 
@@ -223,16 +236,16 @@ dist/ASR-Bot/
 
 ## 🔧 ASR 引擎比較
 
-| 特性 | Qwen3-ASR | Breeze-ASR-25 |
-|------|-----------|---------------|
-| 基礎架構 | Qwen3 | Whisper-large-v2 |
-| 繁體中文 | ✅ | ✅ 強化 |
-| 中英混用 | ✅ | ✅ 強化 |
-| 多語言 | ✅ 多語言 | 主要中英 |
-| 時間戳記 | ✅ ForcedAligner（字元級 → 句子級合併） | ✅ Pipeline 內建（段落級） |
-| 語者標籤相性 | ✅ 佳（句子級細粒度） | 尚可（段落級較粗） |
-| 內部 chunking | energy-based split (≤1200s) | 30s sliding window |
-| 模型大小 | 1.7B | ~1.5B (large-v2) |
+| 特性 | Qwen3-ASR | Breeze-ASR-25 | SenseVoice-Small |
+|------|-----------|---------------|------------------|
+| 基礎架構 | Qwen3 | Whisper-large-v2 | SenseVoice（funasr） |
+| 繁體中文 | ✅ | ✅ 強化 | ✅（輸出經 OpenCC s2twp 轉台灣正體） |
+| 中英混用 | ✅ | ✅ 強化 | ✅ |
+| 多語言 | ✅ 多語言 | 主要中英 | 中英日韓粵（本專案強制 zh） |
+| 時間戳記 | ✅ ForcedAligner（字元級 → 句子級合併） | ✅ Pipeline 內建（段落級） | ❌ 無細粒度時間戳（以 VAD 段落時間補） |
+| 語者標籤相性 | ✅ 佳（句子級細粒度） | 尚可（段落級較粗） | 尚可（段落級） |
+| 內部 chunking | energy-based split (≤1200s) | 30s sliding window | funasr batch_size_s=60 |
+| 模型大小 | 1.7B | ~1.5B (large-v2) | ~234M（輕量、CPU 也快） |
 
 ---
 
@@ -249,6 +262,7 @@ dist/ASR-Bot/
 │   ├── asr_model.py        # 模型載入與引擎分派
 │   ├── qwen_model.py       # Qwen3-ASR 模型（含字元→句子時間戳合併）
 │   ├── breeze_model.py     # Breeze-ASR-25 模型
+│   ├── sensevoice_model.py # SenseVoice-Small 模型（funasr + OpenCC s2twp）
 │   ├── diarization.py      # 語者標籤（pyannote speaker-diarization-3.1）
 │   ├── vad.py              # VAD 語音活動偵測（Silero VAD）
 │   ├── audio_utils.py      # 音訊格式轉換工具

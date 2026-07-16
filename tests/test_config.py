@@ -56,6 +56,19 @@ def test_load_config_normalizes_api_base_url(monkeypatch):
     assert config.telegram_api_base_url == "http://localhost:8081"
 
 
+def test_load_config_accepts_sensevoice_engine(monkeypatch):
+    monkeypatch.setenv("ASR_ENGINE", "sensevoice")
+    config = load_config()
+    assert config.asr_engine == "sensevoice"
+    assert config.sensevoice_model_name == "FunAudioLLM/SenseVoiceSmall"
+
+
+def test_load_config_rejects_unknown_engine(monkeypatch):
+    monkeypatch.setenv("ASR_ENGINE", "whisper")
+    with pytest.raises(ValueError, match="ASR_ENGINE"):
+        load_config()
+
+
 def test_appconfig_uses_float32_on_cpu(monkeypatch):
     import torch
 

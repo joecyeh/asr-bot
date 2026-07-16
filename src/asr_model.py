@@ -5,7 +5,7 @@ ASR 模型載入模組（引擎分派器）。
 """
 
 from .asr_base import ASRModelBase
-from .config import AppConfig
+from .config import AppConfig, SUPPORTED_ENGINES
 
 
 def load_model(config: AppConfig) -> ASRModelBase:
@@ -16,7 +16,7 @@ def load_model(config: AppConfig) -> ASRModelBase:
         config: 應用程式設定。
 
     Returns:
-        ASRModelBase: 已初始化的 ASR 模型（Qwen 或 Breeze）。
+        ASRModelBase: 已初始化的 ASR 模型（Qwen、Breeze 或 SenseVoice）。
     """
     engine = config.asr_engine.lower()
 
@@ -26,7 +26,11 @@ def load_model(config: AppConfig) -> ASRModelBase:
     elif engine == "qwen":
         from .qwen_model import load_qwen_model
         return load_qwen_model(config)
+    elif engine == "sensevoice":
+        from .sensevoice_model import load_sensevoice_model
+        return load_sensevoice_model(config)
     else:
         raise ValueError(
-            f"不支援的 ASR 引擎：{engine}，請選擇 'qwen' 或 'breeze'"
+            f"不支援的 ASR 引擎：{engine}，"
+            f"請選擇 {' / '.join(repr(e) for e in SUPPORTED_ENGINES)}"
         )
