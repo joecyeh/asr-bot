@@ -81,6 +81,23 @@ def _format_transcript_with_timestamps(
     return "\n".join(result_parts)
 
 
+import re
+
+# 幻覺迴圈偵測：Whisper 系模型在小聲/噪音段會輸出「冰冰冰冰…」「笑笑笑…」
+# 這類無限重複。閾值取保守值，避免誤殺真實口語（如「對對對」「哈哈哈」）。
+_HALLUCINATION_PATTERNS = [
+    re.compile(r"(.)\1{9,}"),        # 單字連續 10 次以上
+    re.compile(r"(..)\1{5,}"),       # 雙字詞組連續 6 次以上
+    re.compile(r"(...)\1{4,}"),      # 三字詞組連續 5 次以上
+    re.compile(r"(.{4,6})\1{3,}"),   # 4-6 字詞組連續 4 次以上（如「謝謝觀看」迴圈）
+]
+
+
+def _is_hallucination_loop(text: str) -> bool:
+    """判斷段落文字是否為幻覺重複迴圈。"""
+    return any(p.search(text) for p in _HALLUCINATION_PATTERNS)
+
+
 def _join_texts(parts: list) -> str:
     """串接段落文字；交界兩側若都是英數字，補一個空格避免黏成一個字（如 okay+So）。"""
     merged = ""
@@ -271,6 +288,12 @@ def _transcribe_with_diarization(
         finally:
             cleanup_temp_files(seg_wav)
 
+        if result and result.text.strip() and _is_hallucination_loop(result.text):
+            logger.warning(
+                f"語者段落 {i + 1} 疑似幻覺迴圈，已捨棄：{result.text[:30]}…"
+            )
+            result = None
+
         if result and result.text.strip():
             all_text_parts.append(result.text)
 
@@ -398,6 +421,12 @@ def _transcribe_with_vad(
             result = _transcribe_single(model, seg_wav, config, offset_sec=actual_start_sec)
         finally:
             cleanup_temp_files(seg_wav)
+
+        if result and result.text.strip() and _is_hallucination_loop(result.text):
+            logger.warning(
+                f"段落 {i + 1} 疑似幻覺迴圈，已捨棄：{result.text[:30]}…"
+            )
+            result = None
 
         if result and result.text.strip():
             all_text_parts.append(result.text)

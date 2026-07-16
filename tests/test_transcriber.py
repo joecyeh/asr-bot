@@ -123,3 +123,18 @@ def test_compute_segment_padding_zero_gap_gets_zero_padding():
     pre1, _ = transcriber._compute_segment_padding(1, segments, 0.4)
     assert post0 == 0.0
     assert pre1 == 0.0
+
+
+def test_is_hallucination_loop_detects_repetition():
+    # Breeze 實際輸出過的幻覺型態
+    assert transcriber._is_hallucination_loop("冰淇淋冰淇淋" + "冰" * 100)
+    assert transcriber._is_hallucination_loop("呵呵" + "笑" * 90)
+    assert transcriber._is_hallucination_loop("謝謝觀看" * 8)
+
+
+def test_is_hallucination_loop_keeps_normal_speech():
+    # 台灣口語常見的自然重複不可誤殺
+    assert not transcriber._is_hallucination_loop("對對對就是這樣")
+    assert not transcriber._is_hallucination_loop("哈哈哈哈好好笑")
+    assert not transcriber._is_hallucination_loop("每天要吃兩次藥，吃完要observe一下")
+    assert not transcriber._is_hallucination_loop("好好好，沒問題沒問題")
