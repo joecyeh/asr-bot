@@ -214,6 +214,9 @@ async def _process_audio(
 
         with open(temp_output, "w", encoding="utf-8") as f:
             f.write(output_text)
+            # 檔尾保留換行，維持文字檔好習慣
+            if not output_text.endswith("\n"):
+                f.write("\n")
 
         stem = os.path.splitext(file_name)[0] if file_name else "transcript"
         await processing_msg.edit_text(
