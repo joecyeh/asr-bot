@@ -1,0 +1,41 @@
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import src.telegram_bot as tb
+from src.config import AppConfig
+
+
+def test_resolve_local_file_path_translates_container_prefix(monkeypatch, tmp_path):
+    shared = tmp_path / "tgapi"
+    (shared / "token" / "documents").mkdir(parents=True)
+    f = shared / "token" / "documents" / "file_1.m4a"
+    f.write_bytes(b"audio")
+
+    config = AppConfig()
+    config.telegram_local_dir = str(shared)
+    monkeypatch.setattr(tb, "_config", config)
+
+    got = tb._resolve_local_file_path(
+        "/var/lib/telegram-bot-api/token/documents/file_1.m4a"
+    )
+    assert got == str(f)
+
+
+def test_resolve_local_file_path_returns_none_when_missing(monkeypatch, tmp_path):
+    config = AppConfig()
+    config.telegram_local_dir = str(tmp_path)
+    monkeypatch.setattr(tb, "_config", config)
+
+    assert tb._resolve_local_file_path(
+        "/var/lib/telegram-bot-api/token/documents/nope.m4a"
+    ) is None
+    assert tb._resolve_local_file_path("documents/relative.m4a") is None
+    assert tb._resolve_local_file_path(None) is None
+
+
+def test_resolve_local_file_path_none_without_local_dir(monkeypatch):
+    config = AppConfig()
+    monkeypatch.setattr(tb, "_config", config)
+    assert tb._resolve_local_file_path("/var/lib/telegram-bot-api/x/y.m4a") is None

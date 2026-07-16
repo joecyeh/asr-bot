@@ -20,15 +20,16 @@ services:
       # local 模式：getFile 回傳絕對路徑，bot 直接從共享目錄讀檔
       # （非 local 模式下 PTB 會把絕對路徑拼成 HTTP URL → 404）
       TELEGRAM_LOCAL: 1
-      TELEGRAM_DIR: ${TELEGRAM_LOCAL_DIR}
     ports:
       # 只綁 localhost，不對外網開放
       - "127.0.0.1:8081:8081"
     volumes:
-      # 路徑必須 host/container 完全一致（bot 直接讀 server 回傳的絕對路徑），
-      # 且必須在 WSL 原生 ext4 上——NTFS 掛載（/mnt/*）會讓 tdlib binlog
-      # rename 失敗導致無限 crash。TELEGRAM_LOCAL_DIR 設定於 .env。
-      - ${TELEGRAM_LOCAL_DIR}:${TELEGRAM_LOCAL_DIR}
+      # 此 image 的工作目錄固定為 /var/lib/telegram-bot-api（不支援改路徑），
+      # 掛上主機的 TELEGRAM_LOCAL_DIR；bot 端會把 getFile 回傳的
+      # /var/lib/telegram-bot-api/... 前綴轉換回主機路徑後直接讀檔。
+      # 主機側必須是 WSL 原生 ext4——NTFS 掛載（/mnt/*）會讓 tdlib
+      # binlog rename 失敗導致無限 crash。
+      - ${TELEGRAM_LOCAL_DIR}:/var/lib/telegram-bot-api
     # 硬體用量上限：server 很輕（常駐約 100-200MB），這裡設保險絲
     mem_limit: 512m
     cpus: 1.0

@@ -23,6 +23,8 @@ class AppConfig:
     # 自架 Bot API server 位址（如 http://localhost:8081；空 = 官方雲端 API）
     # 自架可解除 20MB 下載限制（上限 2GB），見 docker-compose.telegram-api.yml
     telegram_api_base_url: str = ""
+    # 自架 server 的共享檔案目錄（主機側路徑，對應容器內 /var/lib/telegram-bot-api）
+    telegram_local_dir: str = ""
 
     # ASR 引擎選擇（qwen / breeze）
     asr_engine: str = "breeze"
@@ -139,6 +141,7 @@ def load_config() -> AppConfig:
             os.getenv("TELEGRAM_ALLOWED_USER_IDS", "")
         ),
         telegram_api_base_url=os.getenv("TELEGRAM_API_BASE_URL", "").strip().rstrip("/"),
+        telegram_local_dir=os.getenv("TELEGRAM_LOCAL_DIR", "").strip().rstrip("/"),
         asr_engine=os.getenv("ASR_ENGINE", "breeze"),
         qwen_model_name=os.getenv("QWEN_MODEL_NAME", "Qwen/Qwen3-ASR-1.7B"),
         qwen_forced_aligner_name=os.getenv(
