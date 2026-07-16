@@ -582,12 +582,22 @@ def create_bot(model, config: AppConfig) -> Application:
     logger.info("正在建立 Telegram Bot...")
     _cleanup_stale_temp_files()
 
+    async def _register_commands(application: Application) -> None:
+        """啟動時註冊 Telegram 指令選單（使用者打 / 時的自動補全提示）。"""
+        from telegram import BotCommand
+
+        await application.bot.set_my_commands(
+            [BotCommand(cmd, desc) for cmd, desc in BOT_COMMANDS]
+        )
+        logger.info(f"已註冊 {len(BOT_COMMANDS)} 個指令選單提示")
+
     # concurrent_updates：讓指令/訊息在轉錄期間仍可即時回應
     # （推論本身由 _transcribe_lock 序列化，不會並發吃 GPU）
     builder = (
         Application.builder()
         .token(config.telegram_bot_token)
         .concurrent_updates(True)
+        .post_init(_register_commands)
     )
 
     # 自架 Bot API server：切換 base_url，解除 20MB 下載限制。
