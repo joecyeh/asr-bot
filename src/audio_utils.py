@@ -82,6 +82,50 @@ def convert_to_wav(input_path: str, output_dir: str | None = None) -> str:
     return output_path
 
 
+def separate_vocals(wav_path: str, tool_python: str, timeout_sec: int = 3600) -> str:
+    """
+    以 Demucs（獨立環境子行程）從錄音中抽出人聲 stem。
+
+    Args:
+        wav_path: 輸入 WAV 路徑。
+        tool_python: venv_diar 的 Python 直譯器（含 demucs 與 torch cu126）。
+        timeout_sec: 子行程逾時秒數。
+
+    Returns:
+        str: 人聲 WAV 暫存檔路徑（16k mono），呼叫端負責清理。
+    """
+    import json
+    import subprocess
+
+    runner = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        "sidecar",
+        "vocal_separate.py",
+    )
+    temp_fd, out_path = tempfile.mkstemp(suffix=".wav", prefix="vocals_")
+    os.close(temp_fd)
+
+    try:
+        proc = subprocess.run(
+            [tool_python, runner, "--wav", os.path.abspath(wav_path), "--out", out_path],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"人聲分離子行程失敗（exit {proc.returncode}）："
+                f"{proc.stderr.strip()[-300:]}"
+            )
+        lines = [ln for ln in proc.stdout.strip().splitlines() if ln.strip()]
+        result_path = json.loads(lines[-1])["vocals"]
+        logger.info(f"人聲分離完成：{result_path}")
+        return result_path
+    except Exception:
+        cleanup_temp_files(out_path)
+        raise
+
+
 def cleanup_temp_files(*paths: str) -> None:
     """
     清除暫存檔案，若父目錄為空的 asr_ 暫存目錄也一併刪除。

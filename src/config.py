@@ -12,8 +12,12 @@ import torch
 from dotenv import load_dotenv
 
 
-# 支援的 ASR 引擎（asr_model.py 分派與 telegram_bot.py /engine 指令共用）
-SUPPORTED_ENGINES = ("breeze", "qwen", "sensevoice")
+# 支援的 ASR 引擎。2026-07 實驗定案只留 FireRedASR2-AED
+# （多引擎版本保留在 git tag multi-engine-final，需要時可還原）
+SUPPORTED_ENGINES = ("firered",)
+
+# FireRed sidecar 預設路徑（實驗建置的獨立 Python 3.11 環境）
+_FIRERED_BASE = "/mnt/data/Projects_D/asr_exp"
 
 
 @dataclass
@@ -30,22 +34,19 @@ class AppConfig:
     # 自架 server 的共享檔案目錄（主機側路徑，對應容器內 /var/lib/telegram-bot-api）
     telegram_local_dir: str = ""
 
-    # ASR 引擎選擇（qwen / breeze / sensevoice）
-    asr_engine: str = "breeze"
-
-    # Qwen 模型設定
-    qwen_model_name: str = "Qwen/Qwen3-ASR-1.7B"
-    qwen_forced_aligner_name: str = "Qwen/Qwen3-ForcedAligner-0.6B"
+    # ASR 引擎（僅 firered；見 SUPPORTED_ENGINES 註解）
+    asr_engine: str = "firered"
     enable_timestamps: bool = True
-    max_new_tokens: int = 512
 
-    # Breeze 模型設定
-    breeze_model_name: str = "MediaTek-Research/Breeze-ASR-25"
-    # Breeze 本地模型路徑（exe 打包用，優先於 model_name）
-    breeze_model_path: str = ""
+    # FireRed sidecar 設定（官方需 Python 3.11+，故跑在獨立環境）
+    firered_python: str = f"{_FIRERED_BASE}/venv_firered/bin/python"
+    firered_code_dir: str = f"{_FIRERED_BASE}/FireRedASR2S/fireredasr2s"
+    firered_model_dir: str = f"{_FIRERED_BASE}/pretrained_models/FireRedASR2-AED"
+    firered_port: int = 8082
 
-    # SenseVoice 模型設定
-    sensevoice_model_name: str = "FunAudioLLM/SenseVoiceSmall"
+    # 人聲分離前處理（Demucs，於 venv_diar 子行程執行）：
+    # 從吵雜背景抽出人聲 stem 再送 VAD/ASR，改善小聲＋噪音情境
+    enable_vocal_separation: bool = False
 
     # VAD（語音活動偵測）
     enable_vad: bool = True
@@ -57,9 +58,10 @@ class AppConfig:
     vad_merge_gap_sec: float = 0.35
     vad_max_segment_duration_sec: float = 20.0
 
-    # 語者標籤（Speaker Diarization）
+    # 語者標籤（Speaker Diarization，pyannote community-1 於獨立環境執行）
     enable_speaker_labels: bool = False
     hf_token: str = ""
+    diar_python: str = f"{_FIRERED_BASE}/venv_diar/bin/python"
 
     # 應用程式
     max_text_length: int = 4000
@@ -129,7 +131,6 @@ def _validate_config(config: "AppConfig") -> None:
         ("VAD_MIN_SILENCE_DURATION_MS", config.vad_min_silence_duration_ms),
         ("VAD_MERGE_GAP_SEC", config.vad_merge_gap_sec),
         ("VAD_MAX_SEGMENT_DURATION_SEC", config.vad_max_segment_duration_sec),
-        ("MAX_NEW_TOKENS", config.max_new_tokens),
     ]:
         if not math.isfinite(value) or value < 0:
             raise ValueError(f"環境變數 {name} 必須是非負的有限數值，目前為 {value}")
@@ -154,19 +155,19 @@ def load_config() -> AppConfig:
         ),
         telegram_api_base_url=os.getenv("TELEGRAM_API_BASE_URL", "").strip().rstrip("/"),
         telegram_local_dir=os.getenv("TELEGRAM_LOCAL_DIR", "").strip().rstrip("/"),
-        asr_engine=os.getenv("ASR_ENGINE", "breeze"),
-        qwen_model_name=os.getenv("QWEN_MODEL_NAME", "Qwen/Qwen3-ASR-1.7B"),
-        qwen_forced_aligner_name=os.getenv(
-            "QWEN_FORCED_ALIGNER_NAME", "Qwen/Qwen3-ForcedAligner-0.6B"
-        ),
+        asr_engine=os.getenv("ASR_ENGINE", "firered"),
         enable_timestamps=os.getenv("ENABLE_TIMESTAMPS", "true").lower() == "true",
-        max_new_tokens=_env_int("MAX_NEW_TOKENS", "512"),
-        breeze_model_name=os.getenv(
-            "BREEZE_MODEL_NAME", "MediaTek-Research/Breeze-ASR-25"
+        firered_python=os.getenv(
+            "FIRERED_PYTHON", f"{_FIRERED_BASE}/venv_firered/bin/python"
         ),
-        sensevoice_model_name=os.getenv(
-            "SENSEVOICE_MODEL_NAME", "FunAudioLLM/SenseVoiceSmall"
+        firered_code_dir=os.getenv(
+            "FIRERED_CODE_DIR", f"{_FIRERED_BASE}/FireRedASR2S/fireredasr2s"
         ),
+        firered_model_dir=os.getenv(
+            "FIRERED_MODEL_DIR", f"{_FIRERED_BASE}/pretrained_models/FireRedASR2-AED"
+        ),
+        firered_port=_env_int("FIRERED_PORT", "8082"),
+        enable_vocal_separation=os.getenv("ENABLE_VOCAL_SEPARATION", "false").lower() == "true",
         enable_vad=os.getenv("ENABLE_VAD", "true").lower() == "true",
         vad_threshold=_env_float("VAD_THRESHOLD", "0.5"),
         vad_min_speech_duration_ms=_env_int("VAD_MIN_SPEECH_DURATION_MS", "250"),
@@ -175,6 +176,9 @@ def load_config() -> AppConfig:
         vad_max_segment_duration_sec=_env_float("VAD_MAX_SEGMENT_DURATION_SEC", "20.0"),
         enable_speaker_labels=os.getenv("ENABLE_SPEAKER_LABELS", "false").lower() == "true",
         hf_token=os.getenv("HF_TOKEN", ""),
+        diar_python=os.getenv(
+            "DIAR_PYTHON", f"{_FIRERED_BASE}/venv_diar/bin/python"
+        ),
         max_text_length=_env_int("MAX_TEXT_LENGTH", "4000"),
         log_level=os.getenv("LOG_LEVEL", "INFO"),
     )
@@ -183,20 +187,3 @@ def load_config() -> AppConfig:
     return config
 
 
-def create_gui_config() -> AppConfig:
-    """
-    建立 GUI 模式專用設定（CPU + Breeze，不讀取 .env）。
-
-    Returns:
-        AppConfig: GUI 模式設定實例。
-    """
-    config = AppConfig(
-        asr_engine="breeze",
-        enable_vad=True,
-        enable_speaker_labels=False,
-        enable_timestamps=True,
-    )
-    # 強制 CPU + float32（CPU 上 bfloat16 很慢或不支援）
-    config.device = "cpu"
-    config.dtype = torch.float32
-    return config

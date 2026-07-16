@@ -200,6 +200,7 @@ def extract_segment(
     pad_sec: float = 0.4,
     pre_pad_sec: float | None = None,
     post_pad_sec: float | None = None,
+    normalize: bool = False,
 ) -> str:
     """
     從 WAV 檔案擷取指定時間範圍的音訊段落，並加上前後緩衝。
@@ -211,6 +212,7 @@ def extract_segment(
         pad_sec: 前後額外保留的緩衝時間（秒），未指定細部 padding 時使用。
         pre_pad_sec: 開始前的緩衝時間（秒）。
         post_pad_sec: 結束後的緩衝時間（秒）。
+        normalize: 是否做峰值增益正規化（小聲段重試用，放大至 0.9 峰值）。
 
     Returns:
         str: 暫存 WAV 檔案路徑。
@@ -234,6 +236,13 @@ def extract_segment(
         frame_offset=start_frame,
         num_frames=max(0, end_frame - start_frame),
     )
+
+    if normalize:
+        # 峰值增益：極小聲段落重試時放大訊號（線性增益不改變訊噪比，
+        # 但可避免模型對過低絕對音量直接放棄）
+        peak = segment.abs().max()
+        if peak > 1e-6:
+            segment = segment * min(0.9 / peak.item(), 50.0)
 
     # 存為暫存檔（失敗時不殘留空檔）
     temp_fd, temp_path = tempfile.mkstemp(suffix=".wav", prefix="vad_seg_")

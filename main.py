@@ -30,8 +30,6 @@ def run_cli(args):
     config = load_config()
 
     # CLI 參數覆蓋 .env 設定
-    if args.engine:
-        config.asr_engine = args.engine
     if args.speaker_labels:
         config.enable_speaker_labels = True
 
@@ -102,19 +100,9 @@ def run_bot():
         sys.exit(1)
 
     # 顯示設定
-    logger.info(f"ASR 引擎：{config.asr_engine}")
-    if config.asr_engine == "qwen":
-        logger.info(f"模型名稱：{config.qwen_model_name}")
-    elif config.asr_engine == "sensevoice":
-        logger.info(f"模型名稱：{config.sensevoice_model_name}")
-    else:
-        logger.info(f"模型名稱：{config.breeze_model_name}")
-    logger.info(f"運算裝置：{config.device}")
-    logger.info(f"資料型態：{config.dtype}")
+    logger.info(f"ASR 引擎：{config.asr_engine}（FireRedASR2-AED sidecar）")
+    logger.info(f"模型權重：{config.firered_model_dir}")
     logger.info(f"啟用時間戳記：{config.enable_timestamps}")
-    if config.enable_timestamps:
-        logger.info(f"ForcedAligner：{config.qwen_forced_aligner_name}")
-    logger.info(f"最大生成 Token 數：{config.max_new_tokens}")
     logger.info(f"啟用 VAD：{config.enable_vad}")
     logger.info(f"啟用語者標籤：{config.enable_speaker_labels}")
     logger.info(f"文字回覆上限：{config.max_text_length} 字")
@@ -126,7 +114,7 @@ def run_bot():
     # 啟動 Bot
     logger.info("正在啟動 Telegram Bot...")
     app = create_bot(model, config)
-    # 不在本函式保留模型引用：/engine 切換引擎時 telegram_bot 需能
+    # 不在本函式保留模型引用，讓 telegram_bot 能完整管理模型生命週期
     # 釋放舊模型記憶體，若這裡還握著引用，del + gc 就收不回來
     del model
 
@@ -136,7 +124,7 @@ def run_bot():
 
 def main():
     parser = argparse.ArgumentParser(
-        description="ASR 語音轉文字工具（支援 Qwen3-ASR / Breeze-ASR-25 / SenseVoice-Small）",
+        description="ASR 語音轉文字工具（FireRedASR2-AED）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 使用範例：
@@ -168,14 +156,6 @@ def main():
         type=str,
         default=None,
         help="輸出逐字稿檔案路徑（僅 CLI 模式，省略則輸出到終端）",
-    )
-
-    parser.add_argument(
-        "--engine", "-e",
-        type=str,
-        choices=["qwen", "breeze", "sensevoice"],
-        default=None,
-        help="ASR 引擎（qwen / breeze / sensevoice，預設讀取 .env）",
     )
 
     parser.add_argument(
