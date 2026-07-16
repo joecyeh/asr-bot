@@ -167,7 +167,8 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "3️⃣ 等待幾秒鐘，我會回傳逐字稿\n\n"
         "🔧 /model — 查看目前模型，並可用按鈕切換\n"
         "🔧 /model <名稱> — 直接切換模型（breeze / qwen / sensevoice），"
-        "重啟後回到 .env 設定\n\n"
+        "重啟後回到 .env 設定\n"
+        "🖥️ /status — 查看伺服器 GPU / RAM 狀態與目前模型\n\n"
         "💡 逐字稿一律以 .txt 檔案回傳，並附上語言、音檔時長與處理耗時。"
     )
 
@@ -184,6 +185,7 @@ BOT_COMMANDS = [
     ("start", "顯示歡迎訊息與功能簡介"),
     ("help", "顯示使用說明"),
     ("model", "查看或切換語音辨識模型"),
+    ("status", "查看伺服器 GPU / RAM 狀態"),
 ]
 
 
@@ -247,6 +249,75 @@ async def _switch_model(target: str, edit) -> None:
         f"✅ 已切換至 {target} 模型。\n"
         "＊重啟後將回到 .env 的 ASR_ENGINE 設定。"
     )
+
+
+def _gpu_status_text() -> str:
+    """
+    以 nvidia-smi 組出 GPU 狀態文字；無 GPU 或查詢失敗時回傳對應說明。
+    """
+    try:
+        proc = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return "🖥️ GPU：查詢失敗（nvidia-smi 無輸出）"
+        lines = []
+        for row in proc.stdout.strip().splitlines():
+            name, used, total, util, temp = [x.strip() for x in row.split(",")]
+            used_gb, total_gb = int(used) / 1024, int(total) / 1024
+            pct = int(used) / int(total) * 100
+            lines.append(
+                f"🖥️ GPU：{name}\n"
+                f"📈 VRAM：{used_gb:.1f} / {total_gb:.1f} GB（{pct:.0f}%）\n"
+                f"⚙️ 使用率：{util}%｜🌡️ 溫度：{temp}°C"
+            )
+        return "\n".join(lines)
+    except FileNotFoundError:
+        return "🖥️ GPU：無（找不到 nvidia-smi）"
+    except Exception as e:
+        return f"🖥️ GPU：查詢失敗（{type(e).__name__}）"
+
+
+def _ram_status_text() -> str:
+    """讀 /proc/meminfo 組出主機 RAM 狀態文字；失敗時回傳空字串。"""
+    try:
+        info = {}
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                key, _, rest = line.partition(":")
+                info[key] = int(rest.strip().split()[0])  # kB
+        total = info["MemTotal"] / 1024 / 1024
+        avail = info["MemAvailable"] / 1024 / 1024
+        used = total - avail
+        return f"💾 RAM：{used:.1f} / {total:.1f} GB（{used / total * 100:.0f}%）"
+    except Exception:
+        return ""
+
+
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """處理 /status 指令：顯示伺服器 GPU / RAM 狀態與目前模型。"""
+    if await _reject_if_unauthorized(update):
+        return
+
+    # 查詢丟 worker thread，不卡 event loop
+    gpu_text = await asyncio.to_thread(_gpu_status_text)
+    ram_text = await asyncio.to_thread(_ram_status_text)
+
+    engine = _config.asr_engine if _config else "(未知)"
+    busy = _transcribe_lock.locked()
+    state = "🔴 轉錄中" if busy else "🟢 閒置"
+
+    parts = [f"🤖 模型：{engine}｜{state}", gpu_text]
+    if ram_text:
+        parts.append(ram_text)
+    await update.message.reply_text("\n".join(parts))
 
 
 async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -619,6 +690,7 @@ def create_bot(model, config: AppConfig) -> Application:
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("model", cmd_model))
+    app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CallbackQueryHandler(handle_model_callback, pattern=r"^model:"))
 
     # 註冊訊息處理器
