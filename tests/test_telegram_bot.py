@@ -22,6 +22,13 @@ def test_resolve_local_file_path_translates_container_prefix(monkeypatch, tmp_pa
     )
     assert got == str(f)
 
+    # PTB get_file() 會把主機上不存在的絕對路徑包成完整 URL，也要能解析
+    wrapped = (
+        "http://localhost:8081/file/bottoken:AAA"
+        "//var/lib/telegram-bot-api/token/documents/file_1.m4a"
+    )
+    assert tb._resolve_local_file_path(wrapped) == str(f)
+
 
 def test_resolve_local_file_path_raises_when_mapping_broken(monkeypatch, tmp_path):
     """local mode 下映射到的檔案不存在 = 設定錯誤，應明確報錯而非 fallback。"""
