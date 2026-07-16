@@ -27,8 +27,15 @@ from .transcriber import TranscriptResult, transcribe_file
 _model = None
 _config = None
 
-# Telegram Bot API 的 getFile 下載硬限制（MB）
+# Telegram Bot API 的 getFile 下載硬限制（MB）：官方雲端 20MB，自架 server 2GB
 _TELEGRAM_MAX_FILE_MB = 20
+_LOCAL_API_MAX_FILE_MB = 2000
+
+
+def _max_file_mb() -> int:
+    if _config and _config.telegram_api_base_url:
+        return _LOCAL_API_MAX_FILE_MB
+    return _TELEGRAM_MAX_FILE_MB
 
 # 序列化 ASR 推論，避免多使用者同時觸發 GPU OOM
 _transcribe_lock = asyncio.Lock()
@@ -108,13 +115,19 @@ async def _process_audio(
     if await _reject_if_unauthorized(update):
         return
 
-    # Bot API 的 getFile 有 20MB 硬限制，先擋下並給出明確指引
-    if file_size and file_size > _TELEGRAM_MAX_FILE_MB * 1024 * 1024:
+    # 下載上限預檢：官方雲端 API 20MB，自架 server 2GB
+    limit_mb = _max_file_mb()
+    if file_size and file_size > limit_mb * 1024 * 1024:
+        hint = (
+            "建議：以較低位元率壓縮後再傳（例如 32-64kbps 的 opus/m4a，"
+            "1 小時錄音約 15-28MB），改用 CLI 模式直接處理原始檔，"
+            "或自架 Bot API server 解除限制（見 docker-compose.telegram-api.yml）。"
+            if limit_mb == _TELEGRAM_MAX_FILE_MB
+            else "請改用 CLI 模式處理此檔案。"
+        )
         await update.message.reply_text(
             f"⚠️ 檔案約 {file_size / 1024 / 1024:.0f}MB，"
-            f"超過 Telegram Bot 的 {_TELEGRAM_MAX_FILE_MB}MB 下載上限。\n\n"
-            "建議：以較低位元率壓縮後再傳（例如 32-64kbps 的 opus/m4a，"
-            "1 小時錄音約 15-28MB），或改用 CLI 模式直接處理原始檔。"
+            f"超過目前 Bot API 的 {limit_mb}MB 下載上限。\n\n{hint}"
         )
         return
 
@@ -279,12 +292,19 @@ def create_bot(model, config: AppConfig) -> Application:
 
     # concurrent_updates：讓指令/訊息在轉錄期間仍可即時回應
     # （推論本身由 _transcribe_lock 序列化，不會並發吃 GPU）
-    app = (
+    builder = (
         Application.builder()
         .token(config.telegram_bot_token)
         .concurrent_updates(True)
-        .build()
     )
+
+    # 自架 Bot API server：切換 base_url，解除 20MB 下載限制
+    if config.telegram_api_base_url:
+        base = config.telegram_api_base_url
+        builder = builder.base_url(f"{base}/bot").base_file_url(f"{base}/file/bot")
+        logger.info(f"使用自架 Bot API server：{base}（檔案上限 {_LOCAL_API_MAX_FILE_MB}MB）")
+
+    app = builder.build()
 
     # 註冊指令處理器
     app.add_handler(CommandHandler("start", cmd_start))

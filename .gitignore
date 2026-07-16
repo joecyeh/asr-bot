@@ -88,3 +88,6 @@ ffmpeg/
 *.sh
 *.bat
 *.ps1
+
+# 自架 Telegram Bot API server 的資料目錄
+tgapi-data/

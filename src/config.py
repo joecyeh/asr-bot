@@ -20,6 +20,9 @@ class AppConfig:
     telegram_bot_token: str = ""
     # 允許使用 Bot 的 Telegram user id 白名單（空 = 不限制）
     telegram_allowed_user_ids: frozenset = frozenset()
+    # 自架 Bot API server 位址（如 http://localhost:8081；空 = 官方雲端 API）
+    # 自架可解除 20MB 下載限制（上限 2GB），見 docker-compose.telegram-api.yml
+    telegram_api_base_url: str = ""
 
     # ASR 引擎選擇（qwen / breeze）
     asr_engine: str = "breeze"
@@ -135,6 +138,7 @@ def load_config() -> AppConfig:
         telegram_allowed_user_ids=_parse_allowed_user_ids(
             os.getenv("TELEGRAM_ALLOWED_USER_IDS", "")
         ),
+        telegram_api_base_url=os.getenv("TELEGRAM_API_BASE_URL", "").strip().rstrip("/"),
         asr_engine=os.getenv("ASR_ENGINE", "breeze"),
         qwen_model_name=os.getenv("QWEN_MODEL_NAME", "Qwen/Qwen3-ASR-1.7B"),
         qwen_forced_aligner_name=os.getenv(

@@ -50,6 +50,12 @@ def test_load_config_parses_allowed_user_ids(monkeypatch):
     assert config.telegram_allowed_user_ids == frozenset({123, 456})
 
 
+def test_load_config_normalizes_api_base_url(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_API_BASE_URL", "http://localhost:8081/ ")
+    config = load_config()
+    assert config.telegram_api_base_url == "http://localhost:8081"
+
+
 def test_appconfig_uses_float32_on_cpu(monkeypatch):
     import torch
 
