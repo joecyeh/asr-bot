@@ -19,6 +19,16 @@ logger = get_logger(__name__)
 # Silero VAD 要求的取樣率
 _VAD_SAMPLE_RATE = 16_000
 
+# 模組層級快取：Bot 模式下每則音訊不必重新載入 VAD 模型
+_vad_model = None
+
+
+def _get_vad_model():
+    global _vad_model
+    if _vad_model is None:
+        _vad_model = load_silero_vad()
+    return _vad_model
+
 
 @dataclass
 class SpeechSegment:
@@ -71,8 +81,8 @@ def detect_speech_segments(
 
     waveform = waveform.squeeze()
 
-    # 載入 Silero VAD 模型
-    vad_model = load_silero_vad()
+    # 載入 Silero VAD 模型（模組層級快取）
+    vad_model = _get_vad_model()
 
     # 偵測語音時間戳。
     # max_speech_duration_s：超過上限的連續語音由 Silero 在上限前「最後一個
@@ -138,12 +148,17 @@ def _merge_speech_segments(
 
     merged = [segments[0]]
 
+    # <=0 一律視為「無長度上限」，與 _split_long_segments 的語意一致
+    no_duration_limit = max_segment_duration_sec <= 0
+
     for seg in segments[1:]:
         prev = merged[-1]
         gap_sec = seg.start_sec - prev.end_sec
         merged_duration = seg.end_sec - prev.start_sec
 
-        if gap_sec <= merge_gap_sec and merged_duration <= max_segment_duration_sec:
+        if gap_sec <= merge_gap_sec and (
+            no_duration_limit or merged_duration <= max_segment_duration_sec
+        ):
             merged[-1] = SpeechSegment(
                 start_sec=prev.start_sec,
                 end_sec=seg.end_sec,

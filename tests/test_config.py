@@ -1,6 +1,8 @@
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.config import AppConfig, load_config
@@ -22,3 +24,38 @@ def test_load_config_reads_vad_min_speech_duration(monkeypatch):
     monkeypatch.setenv("VAD_MIN_SPEECH_DURATION_MS", "300")
     config = load_config()
     assert config.vad_min_speech_duration_ms == 300
+
+
+def test_load_config_rejects_out_of_range_threshold(monkeypatch):
+    monkeypatch.setenv("VAD_THRESHOLD", "1.5")
+    with pytest.raises(ValueError, match="VAD_THRESHOLD"):
+        load_config()
+
+
+def test_load_config_rejects_non_numeric_value(monkeypatch):
+    monkeypatch.setenv("VAD_THRESHOLD", "abc")
+    with pytest.raises(ValueError, match="VAD_THRESHOLD"):
+        load_config()
+
+
+def test_load_config_clamps_max_text_length_to_telegram_limit(monkeypatch):
+    monkeypatch.setenv("MAX_TEXT_LENGTH", "99999")
+    config = load_config()
+    assert config.max_text_length == 4000
+
+
+def test_load_config_parses_allowed_user_ids(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_ALLOWED_USER_IDS", "123, 456,")
+    config = load_config()
+    assert config.telegram_allowed_user_ids == frozenset({123, 456})
+
+
+def test_appconfig_uses_float32_on_cpu(monkeypatch):
+    import torch
+
+    import src.config as config_mod
+
+    monkeypatch.setattr(config_mod.torch.cuda, "is_available", lambda: False)
+    config = AppConfig()
+    assert config.device == "cpu"
+    assert config.dtype == torch.float32

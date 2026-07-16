@@ -39,6 +39,20 @@ def run_cli(args):
 
     logger.info(f"輸入音檔：{args.input}")
 
+    # 轉錄前先驗證輸入輸出路徑，避免長錄音轉完才發現寫不進去
+    if not os.path.isfile(args.input):
+        logger.error(f"找不到輸入音檔：{args.input}")
+        sys.exit(1)
+
+    if args.output:
+        if os.path.abspath(args.output) == os.path.abspath(args.input):
+            logger.error("輸出路徑不可與輸入音檔相同（會覆寫原始錄音）")
+            sys.exit(1)
+        output_dir = os.path.dirname(os.path.abspath(args.output))
+        if not os.path.isdir(output_dir):
+            logger.error(f"輸出目錄不存在：{output_dir}")
+            sys.exit(1)
+
     # 載入模型
     logger.info(f"ASR 引擎：{config.asr_engine}")
     logger.info("正在載入 ASR 模型，首次執行可能需要下載模型權重...")
@@ -56,9 +70,15 @@ def run_cli(args):
 
     # 輸出
     if args.output:
-        with open(args.output, "w", encoding="utf-8") as f:
-            f.write(output_text)
-        logger.info(f"逐字稿已儲存至：{args.output}（{len(output_text)} 字）")
+        try:
+            with open(args.output, "w", encoding="utf-8") as f:
+                f.write(output_text)
+            logger.info(f"逐字稿已儲存至：{args.output}（{len(output_text)} 字）")
+        except OSError as e:
+            # 寫檔失敗時改輸出到終端，保住轉錄結果
+            logger.error(f"寫入 {args.output} 失敗（{e}），改輸出到終端：")
+            write_console_text(output_text)
+            sys.exit(1)
     else:
         write_console_text(output_text)
 

@@ -109,6 +109,13 @@ def test_compute_segment_padding_converges_on_small_gaps():
     assert (pre2, post2) == pytest.approx((0.4, 0.4))   # 末段終點吃滿
 
 
+def test_join_texts_separates_ascii_words_but_not_chinese():
+    assert transcriber._join_texts(["hello", "world"]) == "hello world"
+    assert transcriber._join_texts(["今天天氣很好", "對啊超熱的"]) == "今天天氣很好對啊超熱的"
+    assert transcriber._join_texts(["先用okay", "So然後"]) == "先用okay So然後"
+    assert transcriber._join_texts([]) == ""
+
+
 def test_compute_segment_padding_zero_gap_gets_zero_padding():
     """gap=0（硬切邊界）時 padding 為 0——此行為由 Silero 靜音切點避免觸發。"""
     segments = [SpeechSegment(0.0, 20.0), SpeechSegment(20.0, 25.0)]

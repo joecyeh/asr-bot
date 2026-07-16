@@ -124,6 +124,7 @@ def load_breeze_model(config: AppConfig) -> BreezeASRModel:
         tokenizer=processor.tokenizer,
         feature_extractor=processor.feature_extractor,
         chunk_length_s=30,  # 必須設為 30，開啟 HF Pipeline 對 >30s 長音檔的強力自動分塊能力
+        torch_dtype=config.dtype,  # 明確指定，避免部分 transformers 版本 fp32 特徵餵進 bf16 模型
     )
 
     logger.info("Breeze-ASR-25 模型載入完成 ✓")
