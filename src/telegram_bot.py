@@ -189,6 +189,12 @@ async def _process_audio(
             # 自架 local mode：server 已把檔案寫進共享目錄，直接複製
             # （丟 worker thread，大檔複製不卡 event loop）
             await asyncio.to_thread(shutil.copyfile, local_path, temp_input)
+            # 複製完即刪共享目錄的原始檔，避免大檔累積吃滿磁碟
+            # （同一檔案重傳時 server 會自動重新下載，無副作用）
+            try:
+                os.remove(local_path)
+            except OSError as e:
+                logger.warning(f"清理共享目錄音檔失敗：{local_path}（{e}）")
         else:
             await file.download_to_drive(temp_input)
         logger.info(f"已下載音訊檔案：{temp_input}（{file_name or 'voice'}）")
@@ -305,6 +311,26 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     )
 
 
+def _cleanup_stale_temp_files(max_age_hours: float = 24.0) -> None:
+    """清理 crash 殘留的暫存檔（tg_audio_* / transcript_*，超過 max_age_hours）。"""
+    import glob
+    import time
+
+    cutoff = time.time() - max_age_hours * 3600
+    tmp_dir = tempfile.gettempdir()
+    removed = 0
+    for pattern in ("tg_audio_*", "transcript_*"):
+        for path in glob.glob(os.path.join(tmp_dir, pattern)):
+            try:
+                if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
+                    os.remove(path)
+                    removed += 1
+            except OSError:
+                pass
+    if removed:
+        get_logger(__name__).info(f"已清理 {removed} 個過期暫存檔")
+
+
 def create_bot(model, config: AppConfig) -> Application:
     """
     建立 Telegram Bot Application。
@@ -322,6 +348,7 @@ def create_bot(model, config: AppConfig) -> Application:
 
     logger = get_logger(__name__, config.log_level)
     logger.info("正在建立 Telegram Bot...")
+    _cleanup_stale_temp_files()
 
     # concurrent_updates：讓指令/訊息在轉錄期間仍可即時回應
     # （推論本身由 _transcribe_lock 序列化，不會並發吃 GPU）
