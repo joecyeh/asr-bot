@@ -81,6 +81,34 @@ def _format_transcript_with_timestamps(
     return "\n".join(result_parts)
 
 
+def _compute_segment_padding(
+    index: int,
+    segments: list,
+    pad_sec: float,
+) -> tuple[float, float]:
+    """
+    依相鄰段落間距收斂前後 padding。
+
+    每側 padding 取「與相鄰段落間距的一半」與 pad_sec 的較小值，
+    避免 padding 伸進相鄰段落造成交界處重複辨識（語者路徑還會造成語者錯標）。
+    首段起點與末段終點不受相鄰段落限制，直接使用 pad_sec。
+    """
+    seg = segments[index]
+    prev_gap_sec = (
+        seg.start_sec
+        if index == 0
+        else max(0.0, seg.start_sec - segments[index - 1].end_sec)
+    )
+    next_gap_sec = (
+        max(0.0, segments[index + 1].start_sec - seg.end_sec)
+        if index < len(segments) - 1
+        else pad_sec * 2
+    )
+    pre_pad_sec = min(pad_sec, prev_gap_sec / 2 if index > 0 else pad_sec)
+    post_pad_sec = min(pad_sec, next_gap_sec / 2 if index < len(segments) - 1 else pad_sec)
+    return pre_pad_sec, post_pad_sec
+
+
 def _transcribe_single(
     model: ASRModelBase,
     wav_path: str,
@@ -199,7 +227,6 @@ def _transcribe_with_diarization(
     all_text_parts = []
     all_time_stamps = []
     detected_language = ""
-    temp_files = []
 
     for i, seg in enumerate(speaker_segments):
         logger.info(
@@ -208,14 +235,24 @@ def _transcribe_with_diarization(
             f"長度 {seg.duration_sec:.1f}s)"
         )
 
-        # 擷取該語者段落的音訊
+        # 擷取該語者段落的音訊（padding 依相鄰段落收斂，避免跨語者重複辨識）
         pad_sec = 0.2
-        actual_start_sec = max(0.0, seg.start_sec - pad_sec)
-        seg_wav = extract_segment(wav_path, seg.start_sec, seg.end_sec, pad_sec=pad_sec)
-        temp_files.append(seg_wav)
+        pre_pad_sec, post_pad_sec = _compute_segment_padding(i, speaker_segments, pad_sec)
+        actual_start_sec = max(0.0, seg.start_sec - pre_pad_sec)
+        seg_wav = extract_segment(
+            wav_path,
+            seg.start_sec,
+            seg.end_sec,
+            pad_sec=pad_sec,
+            pre_pad_sec=pre_pad_sec,
+            post_pad_sec=post_pad_sec,
+        )
 
-        # ASR 轉錄
-        result = _transcribe_single(model, seg_wav, config, offset_sec=actual_start_sec)
+        # ASR 轉錄（段落暫存檔用完即刪，任何一段失敗都不殘留）
+        try:
+            result = _transcribe_single(model, seg_wav, config, offset_sec=actual_start_sec)
+        finally:
+            cleanup_temp_files(seg_wav)
 
         if result and result.text.strip():
             all_text_parts.append(result.text)
@@ -244,10 +281,6 @@ def _transcribe_with_diarization(
 
             if not detected_language:
                 detected_language = result.language
-
-    # 清除暫存段落檔案
-    if temp_files:
-        cleanup_temp_files(*temp_files)
 
     if not all_text_parts:
         logger.warning("所有語者段落均無辨識結果")
@@ -322,7 +355,6 @@ def _transcribe_with_vad(
     all_text_parts = []
     all_time_stamps = []
     detected_language = ""
-    temp_files = []
 
     for i, seg in enumerate(segments):
         logger.info(
@@ -333,13 +365,10 @@ def _transcribe_with_vad(
 
         # 依相鄰段落間距自動收斂 padding，避免切細後音訊重疊。
         pad_sec = 0.4
-        prev_gap_sec = seg.start_sec if i == 0 else max(0.0, seg.start_sec - segments[i - 1].end_sec)
-        next_gap_sec = max(0.0, segments[i + 1].start_sec - seg.end_sec) if i < len(segments) - 1 else pad_sec * 2
-        pre_pad_sec = min(pad_sec, prev_gap_sec / 2 if i > 0 else pad_sec)
-        post_pad_sec = min(pad_sec, next_gap_sec / 2 if i < len(segments) - 1 else pad_sec)
+        pre_pad_sec, post_pad_sec = _compute_segment_padding(i, segments, pad_sec)
         actual_start_sec = max(0.0, seg.start_sec - pre_pad_sec)
 
-        # 擷取段落音訊（帶前後緩衝）
+        # 擷取段落音訊（帶前後緩衝；用完即刪，任何一段失敗都不殘留）
         seg_wav = extract_segment(
             wav_path,
             seg.start_sec,
@@ -348,21 +377,27 @@ def _transcribe_with_vad(
             pre_pad_sec=pre_pad_sec,
             post_pad_sec=post_pad_sec,
         )
-        temp_files.append(seg_wav)
-
-        # 轉錄，帶偏移量
-        result = _transcribe_single(model, seg_wav, config, offset_sec=actual_start_sec)
+        try:
+            result = _transcribe_single(model, seg_wav, config, offset_sec=actual_start_sec)
+        finally:
+            cleanup_temp_files(seg_wav)
 
         if result and result.text.strip():
             all_text_parts.append(result.text)
             if result.time_stamps:
                 all_time_stamps.extend(result.time_stamps)
+            elif config.enable_timestamps:
+                # 模型只回文字沒回時間戳時，以整段 VAD 時間補一筆，
+                # 避免這段文字從 formatted_text 中靜默消失
+                all_time_stamps.append(
+                    ASRSegment(
+                        text=result.text,
+                        start_time=seg.start_sec,
+                        end_time=seg.end_sec,
+                    )
+                )
             if not detected_language:
                 detected_language = result.language
-
-    # 清除暫存段落檔案
-    if temp_files:
-        cleanup_temp_files(*temp_files)
 
     if not all_text_parts:
         logger.warning("所有段落均無辨識結果")

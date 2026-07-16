@@ -62,7 +62,30 @@ def test_detect_speech_segments_passes_threshold(monkeypatch, tmp_path):
     monkeypatch.setattr(vad, "load_silero_vad", lambda: None)
     monkeypatch.setattr(vad, "get_speech_timestamps", fake_get_speech_timestamps)
 
-    segments = vad.detect_speech_segments(wav_path, threshold=0.3)
+    segments = vad.detect_speech_segments(
+        wav_path, threshold=0.3, max_segment_duration_sec=20.0
+    )
 
     assert captured["threshold"] == 0.3
+    # 超限段落交給 Silero 在靜音處切開，而非固定秒數硬切
+    assert captured["max_speech_duration_s"] == 20.0
     assert segments == [SpeechSegment(0.0, 1.0)]
+
+
+def test_extract_segment_reads_partial_range(tmp_path):
+    # 3 秒、樣本值遞增的 wav：切出的第一個樣本值即為起始 frame 位置
+    sr = 16_000
+    waveform = torch.arange(3 * sr, dtype=torch.float32).unsqueeze(0) / (3 * sr)
+    wav_path = str(tmp_path / "ramp.wav")
+    torchaudio.save(wav_path, waveform, sr)
+
+    seg_path = vad.extract_segment(wav_path, start_sec=1.0, end_sec=2.0, pad_sec=0.0)
+    try:
+        segment, seg_sr = torchaudio.load(seg_path)
+        assert seg_sr == sr
+        assert segment.shape[1] == sr  # 正好 1 秒
+        # 起點應為 1.0s 處的樣本（允許 wav 量化誤差）
+        expected_first = (1.0 * sr) / (3 * sr)
+        assert abs(segment[0, 0].item() - expected_first) < 1e-3
+    finally:
+        os.remove(seg_path)

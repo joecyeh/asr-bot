@@ -4,6 +4,7 @@ Telegram Bot 模組。
 接收使用者上傳的音訊檔案，進行語音辨識後回傳逐字稿。
 """
 
+import asyncio
 import os
 import tempfile
 
@@ -25,6 +26,12 @@ from .transcriber import TranscriptResult, transcribe_file
 # 模型實例（由 setup_bot 時注入）
 _model = None
 _config = None
+
+# Telegram Bot API 的 getFile 下載硬限制（MB）
+_TELEGRAM_MAX_FILE_MB = 20
+
+# 序列化 ASR 推論，避免多使用者同時觸發 GPU OOM
+_transcribe_lock = asyncio.Lock()
 
 
 def _get_logger():
@@ -64,6 +71,7 @@ async def _process_audio(
     context: ContextTypes.DEFAULT_TYPE,
     file_id: str,
     file_name: str | None = None,
+    file_size: int | None = None,
 ) -> None:
     """
     下載並處理音訊檔案。
@@ -73,12 +81,23 @@ async def _process_audio(
         context: Bot context。
         file_id: Telegram 檔案 ID。
         file_name: 原始檔案名稱。
+        file_size: 檔案大小（bytes），用於預檢 Bot API 下載上限。
     """
     logger = _get_logger()
     global _model, _config
 
     if _model is None or _config is None:
         await update.message.reply_text("❌ 系統尚未就緒，請稍後再試。")
+        return
+
+    # Bot API 的 getFile 有 20MB 硬限制，先擋下並給出明確指引
+    if file_size and file_size > _TELEGRAM_MAX_FILE_MB * 1024 * 1024:
+        await update.message.reply_text(
+            f"⚠️ 檔案約 {file_size / 1024 / 1024:.0f}MB，"
+            f"超過 Telegram Bot 的 {_TELEGRAM_MAX_FILE_MB}MB 下載上限。\n\n"
+            "建議：以較低位元率壓縮後再傳（例如 32-64kbps 的 opus/m4a，"
+            "1 小時錄音約 15-28MB），或改用 CLI 模式直接處理原始檔。"
+        )
         return
 
     # 通知使用者正在處理
@@ -105,8 +124,12 @@ async def _process_audio(
         await file.download_to_drive(temp_input)
         logger.info(f"已下載音訊檔案：{temp_input}（{file_name or 'voice'}）")
 
-        # 2. 轉錄
-        result: TranscriptResult = transcribe_file(_model, temp_input, _config)
+        # 2. 轉錄：丟到 worker thread 執行，避免同步推論卡死 bot 的 event loop
+        #    （否則轉錄期間 bot 對所有使用者完全無回應）；lock 讓推論一次一件
+        async with _transcribe_lock:
+            result: TranscriptResult = await asyncio.to_thread(
+                transcribe_file, _model, temp_input, _config
+            )
 
         if not result.text.strip():
             await processing_msg.edit_text("🔇 未偵測到語音內容，請確認音訊是否包含人聲。")
@@ -135,11 +158,12 @@ async def _process_audio(
             await processing_msg.edit_text(
                 f"{lang_info}📄 逐字稿過長（{len(full_response)} 字），已轉為檔案回傳。"
             )
-            await update.message.reply_document(
-                document=open(temp_output, "rb"),
-                filename="transcript.txt",
-                caption="📝 完整逐字稿",
-            )
+            with open(temp_output, "rb") as doc_file:
+                await update.message.reply_document(
+                    document=doc_file,
+                    filename="transcript.txt",
+                    caption="📝 完整逐字稿",
+                )
             logger.info(f"已回傳 txt 檔案（{len(full_response)} 字）")
 
     except Exception as e:
@@ -163,7 +187,10 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     logger = _get_logger()
     logger.info(f"收到語音訊息，來自使用者 {update.effective_user.id}")
     voice = update.message.voice
-    await _process_audio(update, context, voice.file_id, file_name="voice.ogg")
+    await _process_audio(
+        update, context, voice.file_id,
+        file_name="voice.ogg", file_size=voice.file_size,
+    )
 
 
 async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -174,7 +201,8 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         f"收到音訊檔案：{audio.file_name}，來自使用者 {update.effective_user.id}"
     )
     await _process_audio(
-        update, context, audio.file_id, file_name=audio.file_name
+        update, context, audio.file_id,
+        file_name=audio.file_name, file_size=audio.file_size,
     )
 
 
@@ -197,7 +225,10 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     logger.info(
         f"收到文件上傳：{doc.file_name}，來自使用者 {update.effective_user.id}"
     )
-    await _process_audio(update, context, doc.file_id, file_name=doc.file_name)
+    await _process_audio(
+        update, context, doc.file_id,
+        file_name=doc.file_name, file_size=doc.file_size,
+    )
 
 
 def create_bot(model, config: AppConfig) -> Application:
@@ -218,7 +249,14 @@ def create_bot(model, config: AppConfig) -> Application:
     logger = get_logger(__name__, config.log_level)
     logger.info("正在建立 Telegram Bot...")
 
-    app = Application.builder().token(config.telegram_bot_token).build()
+    # concurrent_updates：讓指令/訊息在轉錄期間仍可即時回應
+    # （推論本身由 _transcribe_lock 序列化，不會並發吃 GPU）
+    app = (
+        Application.builder()
+        .token(config.telegram_bot_token)
+        .concurrent_updates(True)
+        .build()
+    )
 
     # 註冊指令處理器
     app.add_handler(CommandHandler("start", cmd_start))

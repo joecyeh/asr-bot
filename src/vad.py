@@ -74,7 +74,13 @@ def detect_speech_segments(
     # 載入 Silero VAD 模型
     vad_model = load_silero_vad()
 
-    # 偵測語音時間戳
+    # 偵測語音時間戳。
+    # max_speech_duration_s：超過上限的連續語音由 Silero 在上限前「最後一個
+    # >100ms 的靜音」處切開，找不到靜音才在上限前硬切——避免固定秒數盲切
+    # 把字剁在中間（_split_long_segments 僅作為硬切情況的保險絲）。
+    max_speech_duration_s = (
+        max_segment_duration_sec if max_segment_duration_sec > 0 else float("inf")
+    )
     timestamps = get_speech_timestamps(
         waveform,
         vad_model,
@@ -82,6 +88,7 @@ def detect_speech_segments(
         threshold=threshold,
         min_speech_duration_ms=min_speech_duration_ms,
         min_silence_duration_ms=min_silence_duration_ms,
+        max_speech_duration_s=max_speech_duration_s,
     )
 
     if not timestamps:
@@ -193,8 +200,9 @@ def extract_segment(
     Returns:
         str: 暫存 WAV 檔案路徑。
     """
-    waveform, sample_rate = torchaudio.load(wav_path)
-    total_frames = waveform.shape[1]
+    info = torchaudio.info(wav_path)
+    sample_rate = info.sample_rate
+    total_frames = info.num_frames
 
     if pre_pad_sec is None:
         pre_pad_sec = pad_sec
@@ -205,12 +213,21 @@ def extract_segment(
     start_frame = int(max(0, start_sec - pre_pad_sec) * sample_rate)
     end_frame = int(min(total_frames, (end_sec + post_pad_sec) * sample_rate))
 
-    # 裁切
-    segment = waveform[:, start_frame:end_frame]
+    # 只讀取需要的區段，避免長音檔逐段重複全檔解碼
+    segment, _ = torchaudio.load(
+        wav_path,
+        frame_offset=start_frame,
+        num_frames=max(0, end_frame - start_frame),
+    )
 
-    # 存為暫存檔
+    # 存為暫存檔（失敗時不殘留空檔）
     temp_fd, temp_path = tempfile.mkstemp(suffix=".wav", prefix="vad_seg_")
     os.close(temp_fd)
-    torchaudio.save(temp_path, segment, sample_rate)
+    try:
+        torchaudio.save(temp_path, segment, sample_rate)
+    except Exception:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+        raise
 
     return temp_path
