@@ -307,6 +307,7 @@ def _transcribe_with_vad(
     # 1. VAD 偵測語音段落
     segments = detect_speech_segments(
         wav_path,
+        threshold=config.vad_threshold,
         min_speech_duration_ms=config.vad_min_speech_duration_ms,
         min_silence_duration_ms=config.vad_min_silence_duration_ms,
         merge_gap_sec=config.vad_merge_gap_sec,
