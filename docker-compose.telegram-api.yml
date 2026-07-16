@@ -14,6 +14,17 @@ services:
     image: aiogram/telegram-bot-api:latest
     container_name: asr-bot-telegram-api
     restart: unless-stopped
+    # 以主機使用者的 uid 執行（預設 entrypoint 會切到容器內使用者，
+    # 寫出的檔案 600/messagebus，主機端 bot 讀不到共享目錄的音檔）
+    user: "1000:1000"
+    entrypoint: []
+    command:
+      - telegram-bot-api
+      - --dir=/var/lib/telegram-bot-api
+      # 不用 /tmp/telegram-bot-api：image 內該目錄為 101:101/755，uid 1000 不可寫
+      - --temp-dir=/tmp
+      - --http-port=8081
+      - --local
     environment:
       TELEGRAM_API_ID: ${TELEGRAM_API_ID}
       TELEGRAM_API_HASH: ${TELEGRAM_API_HASH}

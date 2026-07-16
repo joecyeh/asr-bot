@@ -23,15 +23,26 @@ def test_resolve_local_file_path_translates_container_prefix(monkeypatch, tmp_pa
     assert got == str(f)
 
 
-def test_resolve_local_file_path_returns_none_when_missing(monkeypatch, tmp_path):
+def test_resolve_local_file_path_raises_when_mapping_broken(monkeypatch, tmp_path):
+    """local mode 下映射到的檔案不存在 = 設定錯誤，應明確報錯而非 fallback。"""
+    import pytest
+
     config = AppConfig()
     config.telegram_local_dir = str(tmp_path)
     monkeypatch.setattr(tb, "_config", config)
 
-    assert tb._resolve_local_file_path(
-        "/var/lib/telegram-bot-api/token/documents/nope.m4a"
-    ) is None
+    with pytest.raises(FileNotFoundError):
+        tb._resolve_local_file_path("/var/lib/telegram-bot-api/token/documents/nope.m4a")
+
+
+def test_resolve_local_file_path_ignores_non_container_paths(monkeypatch, tmp_path):
+    config = AppConfig()
+    config.telegram_local_dir = str(tmp_path)
+    monkeypatch.setattr(tb, "_config", config)
+
     assert tb._resolve_local_file_path("documents/relative.m4a") is None
+    assert tb._resolve_local_file_path("/var/lib/telegram-bot-api-evil/x.m4a") is None
+    assert tb._resolve_local_file_path("/etc/passwd") is None
     assert tb._resolve_local_file_path(None) is None
 
 
