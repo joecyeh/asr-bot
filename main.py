@@ -73,6 +73,8 @@ def run_cli(args):
         try:
             with open(args.output, "w", encoding="utf-8") as f:
                 f.write(output_text)
+                if not output_text.endswith("\n"):
+                    f.write("\n")
             logger.info(f"逐字稿已儲存至：{args.output}（{len(output_text)} 字）")
         except OSError as e:
             # 寫檔失敗時改輸出到終端，保住轉錄結果
