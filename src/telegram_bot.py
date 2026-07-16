@@ -6,6 +6,7 @@ Telegram Bot 模組。
 
 import asyncio
 import os
+import shutil
 import tempfile
 
 from telegram import Update
@@ -36,6 +37,28 @@ def _max_file_mb() -> int:
     if _config and _config.telegram_api_base_url:
         return _LOCAL_API_MAX_FILE_MB
     return _TELEGRAM_MAX_FILE_MB
+
+
+# 自架 server（aiogram image）容器內的固定工作目錄
+_CONTAINER_API_DIR = "/var/lib/telegram-bot-api"
+
+
+def _resolve_local_file_path(file_path: str | None) -> str | None:
+    """
+    自架 local mode：getFile 回傳容器內絕對路徑，轉換為主機側共享目錄路徑。
+
+    回傳可直接讀取的主機路徑；非 local mode 或檔案不存在時回傳 None
+    （呼叫端 fallback 到 HTTP 下載）。
+    """
+    if not file_path or not _config or not _config.telegram_local_dir:
+        return None
+    if file_path.startswith(_CONTAINER_API_DIR):
+        host_path = _config.telegram_local_dir + file_path[len(_CONTAINER_API_DIR):]
+    elif os.path.isabs(file_path):
+        host_path = file_path
+    else:
+        return None
+    return host_path if os.path.isfile(host_path) else None
 
 # 序列化 ASR 推論，避免多使用者同時觸發 GPU OOM
 _transcribe_lock = asyncio.Lock()
@@ -152,7 +175,12 @@ async def _process_audio(
         temp_fd, temp_input = tempfile.mkstemp(suffix=suffix, prefix="tg_audio_")
         os.close(temp_fd)
 
-        await file.download_to_drive(temp_input)
+        local_path = _resolve_local_file_path(file.file_path)
+        if local_path:
+            # 自架 local mode：server 已把檔案寫進共享目錄，直接複製
+            shutil.copyfile(local_path, temp_input)
+        else:
+            await file.download_to_drive(temp_input)
         logger.info(f"已下載音訊檔案：{temp_input}（{file_name or 'voice'}）")
 
         # 2. 轉錄：丟到 worker thread 執行，避免同步推論卡死 bot 的 event loop
