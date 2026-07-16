@@ -1,0 +1,27 @@
+# 自架 Telegram Bot API server — 解除官方雲端 20MB 下載限制（自架上限 2GB）
+#
+# 前置需求：到 https://my.telegram.org → API development tools 建立應用，
+# 取得 api_id / api_hash，填入 .env 的 TELEGRAM_API_ID / TELEGRAM_API_HASH。
+#
+# 啟動：docker compose -f docker-compose.telegram-api.yml up -d
+# 停止：docker compose -f docker-compose.telegram-api.yml down
+#
+# 注意：bot 第一次切到自架 server 前，需先向雲端 API 執行 logOut
+# （切回雲端需等 10 分鐘），詳見 README。
+
+services:
+  telegram-bot-api:
+    image: aiogram/telegram-bot-api:latest
+    container_name: asr-bot-telegram-api
+    restart: unless-stopped
+    environment:
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH}
+    ports:
+      # 只綁 localhost，不對外網開放
+      - "127.0.0.1:8081:8081"
+    volumes:
+      - ./tgapi-data:/var/lib/telegram-bot-api
+    # 硬體用量上限：server 很輕（常駐約 100-200MB），這裡設保險絲
+    mem_limit: 512m
+    cpus: 1.0
