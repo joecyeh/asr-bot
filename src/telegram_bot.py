@@ -53,10 +53,15 @@ def _resolve_local_file_path(file_path: str | None) -> str | None:
     """
     if not file_path or not _config or not _config.telegram_local_dir:
         return None
-    # 前綴比對需含目錄邊界，避免 /var/lib/telegram-bot-api-evil 之類誤判
-    if not file_path.startswith(_CONTAINER_API_DIR + "/"):
+    # PTB 的 get_file() 發現路徑在主機上不存在時，會把它包成
+    # 「<base_file_url>//var/lib/telegram-bot-api/...」的完整 URL，
+    # 所以用搜尋而非開頭比對；帶目錄邊界避免 ...-evil 之類誤判
+    marker = _CONTAINER_API_DIR + "/"
+    idx = file_path.find(marker)
+    if idx == -1:
         return None
-    host_path = _config.telegram_local_dir + file_path[len(_CONTAINER_API_DIR):]
+    container_path = file_path[idx:]
+    host_path = _config.telegram_local_dir + container_path[len(_CONTAINER_API_DIR):]
     if not os.path.isfile(host_path):
         raise FileNotFoundError(
             f"自架 local mode 檔案映射失敗：{host_path} 不存在。"
