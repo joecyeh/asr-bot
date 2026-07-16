@@ -298,10 +298,17 @@ def create_bot(model, config: AppConfig) -> Application:
         .concurrent_updates(True)
     )
 
-    # 自架 Bot API server：切換 base_url，解除 20MB 下載限制
+    # 自架 Bot API server：切換 base_url，解除 20MB 下載限制。
+    # local_mode 需與 server 的 TELEGRAM_LOCAL=1 配對：getFile 回傳共享目錄
+    # 的絕對路徑，PTB 直接從磁碟複製，不走 HTTP 下載。
     if config.telegram_api_base_url:
         base = config.telegram_api_base_url
-        builder = builder.base_url(f"{base}/bot").base_file_url(f"{base}/file/bot")
+        builder = (
+            builder
+            .base_url(f"{base}/bot")
+            .base_file_url(f"{base}/file/bot")
+            .local_mode(True)
+        )
         logger.info(f"使用自架 Bot API server：{base}（檔案上限 {_LOCAL_API_MAX_FILE_MB}MB）")
 
     app = builder.build()
