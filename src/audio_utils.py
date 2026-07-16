@@ -68,8 +68,15 @@ def convert_to_wav(input_path: str, output_dir: str | None = None) -> str:
     stem = Path(input_path).stem
     output_path = os.path.join(output_dir, f"{stem}.wav")
 
-    # 匯出
-    audio.export(output_path, format="wav")
+    # 匯出（失敗時不殘留部分寫入的檔案與空暫存目錄）
+    try:
+        audio.export(output_path, format="wav")
+    except Exception:
+        if os.path.exists(output_path):
+            os.remove(output_path)
+        if os.path.basename(output_dir).startswith("asr_") and not os.listdir(output_dir):
+            os.rmdir(output_dir)
+        raise
 
     logger.info(f"音訊轉換完成：{output_path}")
     return output_path

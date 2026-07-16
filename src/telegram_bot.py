@@ -40,6 +40,21 @@ def _get_logger():
     return get_logger(__name__, level)
 
 
+async def _reject_if_unauthorized(update: Update) -> bool:
+    """白名單檢查：TELEGRAM_ALLOWED_USER_IDS 非空時，不在名單內的使用者一律拒絕。"""
+    allowed = _config.telegram_allowed_user_ids if _config else frozenset()
+    if not allowed:
+        return False
+    user = update.effective_user
+    if user is not None and user.id in allowed:
+        return False
+    _get_logger().warning(
+        f"拒絕未授權使用者 {user.id if user else '(unknown)'} 的音訊請求"
+    )
+    await update.message.reply_text("🚫 你沒有使用此 Bot 的權限。")
+    return True
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """處理 /start 指令。"""
     logger = _get_logger()
@@ -88,6 +103,9 @@ async def _process_audio(
 
     if _model is None or _config is None:
         await update.message.reply_text("❌ 系統尚未就緒，請稍後再試。")
+        return
+
+    if await _reject_if_unauthorized(update):
         return
 
     # Bot API 的 getFile 有 20MB 硬限制，先擋下並給出明確指引
@@ -169,8 +187,10 @@ async def _process_audio(
     except Exception as e:
         logger.error(f"處理音訊時發生錯誤：{e}", exc_info=True)
         try:
+            # 詳細錯誤只留在伺服器日誌，避免內部路徑等資訊外洩給使用者
             await processing_msg.edit_text(
-                f"❌ 處理音訊時發生錯誤：\n{str(e)[:500]}"
+                "❌ 處理音訊時發生錯誤，請稍後再試，"
+                "或確認檔案是否為有效的音訊格式。"
             )
         except Exception:
             pass
@@ -197,6 +217,14 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     """處理音訊檔案。"""
     logger = _get_logger()
     audio = update.message.audio
+
+    if audio.file_name and not is_supported_audio(audio.file_name):
+        await update.message.reply_text(
+            "⚠️ 不支援此檔案格式。\n"
+            "支援格式：m4a、mp3、ogg、flac、wav、opus、aac"
+        )
+        return
+
     logger.info(
         f"收到音訊檔案：{audio.file_name}，來自使用者 {update.effective_user.id}"
     )

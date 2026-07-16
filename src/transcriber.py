@@ -81,6 +81,21 @@ def _format_transcript_with_timestamps(
     return "\n".join(result_parts)
 
 
+def _join_texts(parts: list) -> str:
+    """串接段落文字；交界兩側若都是英數字，補一個空格避免黏成一個字（如 okay+So）。"""
+    merged = ""
+    for part in parts:
+        if (
+            merged
+            and part
+            and merged[-1].isascii() and merged[-1].isalnum()
+            and part[0].isascii() and part[0].isalnum()
+        ):
+            merged += " "
+        merged += part
+    return merged
+
+
 def _compute_segment_padding(
     index: int,
     segments: list,
@@ -182,12 +197,26 @@ def transcribe_file(
     try:
         # 2. 選擇轉錄策略
         if config.enable_speaker_labels:
+            # 只把「語者分離」本身包進 try——ASR 階段的錯誤（OOM、磁碟滿等）
+            # 不應被吞掉誤判成 diarization 失敗，然後整檔用 VAD 重跑一遍
+            speaker_segments = None
             try:
-                return _transcribe_with_diarization(model, wav_path, config)
+                speaker_segments = run_diarization(
+                    wav_path,
+                    device=config.device,
+                    hf_token=config.hf_token,
+                )
             except ValueError as e:
                 logger.warning(f"語者標籤功能停用：{e}")
             except Exception as e:
-                logger.error(f"語者標籤辨識失敗，回退至一般轉錄：{e}")
+                logger.error(f"語者分離失敗，回退至一般轉錄：{e}")
+
+            if speaker_segments:
+                return _transcribe_with_diarization(
+                    model, wav_path, config, speaker_segments
+                )
+            if speaker_segments is not None:
+                logger.warning("語者分離未偵測到任何段落，回退至一般轉錄")
 
         # 回退路徑：語者分離停用或失敗
         if config.enable_vad:
@@ -204,26 +233,14 @@ def _transcribe_with_diarization(
     model: ASRModelBase,
     wav_path: str,
     config: AppConfig,
+    speaker_segments: list[SpeakerSegment],
 ) -> TranscriptResult:
     """以 pyannote 語者段落為單位，逐段擷取音訊並送 ASR。"""
     from .vad import extract_segment
 
     logger = get_logger(__name__, config.log_level)
 
-    # 1. 語者分離
-    speaker_segments = run_diarization(
-        wav_path,
-        device=config.device,
-        hf_token=config.hf_token,
-    )
-
-    if not speaker_segments:
-        logger.warning("語者分離未偵測到任何段落，回退至一般轉錄")
-        if config.enable_vad:
-            return _transcribe_with_vad(model, wav_path, config)
-        return _transcribe_direct(model, wav_path, config)
-
-    # 2. 逐段轉錄
+    # 逐段轉錄
     all_text_parts = []
     all_time_stamps = []
     detected_language = ""
@@ -287,7 +304,7 @@ def _transcribe_with_diarization(
         return TranscriptResult()
 
     # 3. 合併結果
-    merged_text = "".join(all_text_parts)
+    merged_text = _join_texts(all_text_parts)
 
     logger.info(
         f"語音辨識完成，共 {len(speaker_segments)} 個語者段落，"
@@ -404,7 +421,7 @@ def _transcribe_with_vad(
         return TranscriptResult()
 
     # 3. 合併結果
-    merged_text = "".join(all_text_parts)
+    merged_text = _join_texts(all_text_parts)
     merged_result = ASRResult(
         text=merged_text,
         language=detected_language,

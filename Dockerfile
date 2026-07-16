@@ -23,9 +23,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential ninja-build pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-# 3. 安裝 uv
-ADD https://astral.sh/uv/install.sh /uv-installer.sh
-RUN sh /uv-installer.sh && rm /uv-installer.sh
+# 3. 安裝 uv（釘版本 + SHA-256 驗證，避免執行遭竄改的遠端腳本）
+ADD https://astral.sh/uv/0.5.11/install.sh /uv-installer.sh
+RUN echo "505407eb4b5bec00e0b231c8c86e968ee3f5aa0136d49dd8a541179e7f76ce7d  /uv-installer.sh" | sha256sum -c - \
+    && sh /uv-installer.sh && rm /uv-installer.sh
 ENV PATH="/root/.local/bin:$PATH"
 
 # 4. 安裝 PyTorch 2.6.0 (配合 CUDA 12.4)

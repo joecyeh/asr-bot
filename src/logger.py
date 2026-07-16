@@ -57,14 +57,19 @@ def get_logger(name: str, level: str = "INFO") -> logging.Logger:
         logging.Logger: 設定好的 Logger。
     """
     logger = logging.getLogger(name)
+    resolved_level = getattr(logging, level.upper(), logging.INFO)
 
     if logger.handlers:
+        # 已存在的 logger 也要更新等級，LOG_LEVEL 才不會被首次呼叫定終身
+        logger.setLevel(resolved_level)
+        for existing_handler in logger.handlers:
+            existing_handler.setLevel(resolved_level)
         return logger
 
-    logger.setLevel(getattr(logging, level.upper(), logging.INFO))
+    logger.setLevel(resolved_level)
 
     handler = SafeStreamHandler(sys.stdout)
-    handler.setLevel(getattr(logging, level.upper(), logging.INFO))
+    handler.setLevel(resolved_level)
 
     formatter = logging.Formatter(
         fmt="[%(asctime)s] [%(levelname)s] %(message)s",

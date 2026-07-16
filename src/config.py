@@ -4,6 +4,7 @@
 從 .env 檔案讀取環境變數並提供統一的設定存取介面。
 """
 
+import math
 import os
 from dataclasses import dataclass, field
 
@@ -17,6 +18,8 @@ class AppConfig:
 
     # Telegram
     telegram_bot_token: str = ""
+    # 允許使用 Bot 的 Telegram user id 白名單（空 = 不限制）
+    telegram_allowed_user_ids: frozenset = frozenset()
 
     # ASR 引擎選擇（qwen / breeze）
     asr_engine: str = "breeze"
@@ -62,6 +65,60 @@ class AppConfig:
             self.device = "cuda:0"
         else:
             self.device = "cpu"
+            # 多數 CPU 無原生 bfloat16，強制 float32 避免極慢或不支援
+            self.dtype = torch.float32
+
+
+def _env_float(name: str, default: str) -> float:
+    raw = os.getenv(name, default)
+    try:
+        return float(raw)
+    except ValueError as e:
+        raise ValueError(f"環境變數 {name} 必須是數字，目前為：{raw!r}") from e
+
+
+def _env_int(name: str, default: str) -> int:
+    raw = os.getenv(name, default)
+    try:
+        return int(raw)
+    except ValueError as e:
+        raise ValueError(f"環境變數 {name} 必須是整數，目前為：{raw!r}") from e
+
+
+def _parse_allowed_user_ids(raw: str) -> frozenset:
+    ids = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            ids.add(int(part))
+        except ValueError as e:
+            raise ValueError(
+                f"TELEGRAM_ALLOWED_USER_IDS 需為逗號分隔的數字 user id，目前為：{raw!r}"
+            ) from e
+    return frozenset(ids)
+
+
+def _validate_config(config: "AppConfig") -> None:
+    """啟動階段驗證設定值，錯誤的設定立即報錯而非靜默出怪結果。"""
+    if not 0.0 <= config.vad_threshold <= 1.0:
+        raise ValueError(
+            f"VAD_THRESHOLD 必須在 0~1 之間，目前為 {config.vad_threshold}"
+            "（超出範圍會導致完全偵測不到語音或把噪音當語音）"
+        )
+    for name, value in [
+        ("VAD_MIN_SPEECH_DURATION_MS", config.vad_min_speech_duration_ms),
+        ("VAD_MIN_SILENCE_DURATION_MS", config.vad_min_silence_duration_ms),
+        ("VAD_MERGE_GAP_SEC", config.vad_merge_gap_sec),
+        ("VAD_MAX_SEGMENT_DURATION_SEC", config.vad_max_segment_duration_sec),
+        ("MAX_NEW_TOKENS", config.max_new_tokens),
+    ]:
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"環境變數 {name} 必須是非負的有限數值，目前為 {value}")
+
+    # Telegram 單則訊息上限 4096 字，保留 header 空間
+    config.max_text_length = min(config.max_text_length, 4000)
 
 
 def load_config() -> AppConfig:
@@ -73,37 +130,34 @@ def load_config() -> AppConfig:
     """
     load_dotenv()
 
-    # 設定 HuggingFace 模型快取路徑
-    hf_home = os.getenv("HF_HOME")
-    if hf_home:
-        os.environ["HF_HOME"] = hf_home
-
     config = AppConfig(
         telegram_bot_token=os.getenv("TELEGRAM_BOT_TOKEN", ""),
+        telegram_allowed_user_ids=_parse_allowed_user_ids(
+            os.getenv("TELEGRAM_ALLOWED_USER_IDS", "")
+        ),
         asr_engine=os.getenv("ASR_ENGINE", "breeze"),
         qwen_model_name=os.getenv("QWEN_MODEL_NAME", "Qwen/Qwen3-ASR-1.7B"),
         qwen_forced_aligner_name=os.getenv(
             "QWEN_FORCED_ALIGNER_NAME", "Qwen/Qwen3-ForcedAligner-0.6B"
         ),
         enable_timestamps=os.getenv("ENABLE_TIMESTAMPS", "true").lower() == "true",
-        max_new_tokens=int(os.getenv("MAX_NEW_TOKENS", "512")),
+        max_new_tokens=_env_int("MAX_NEW_TOKENS", "512"),
         breeze_model_name=os.getenv(
             "BREEZE_MODEL_NAME", "MediaTek-Research/Breeze-ASR-25"
         ),
         enable_vad=os.getenv("ENABLE_VAD", "true").lower() == "true",
-        vad_threshold=float(os.getenv("VAD_THRESHOLD", "0.5")),
-        vad_min_speech_duration_ms=int(os.getenv("VAD_MIN_SPEECH_DURATION_MS", "250")),
-        vad_min_silence_duration_ms=int(os.getenv("VAD_MIN_SILENCE_DURATION_MS", "250")),
-        vad_merge_gap_sec=float(os.getenv("VAD_MERGE_GAP_SEC", "0.35")),
-        vad_max_segment_duration_sec=float(
-            os.getenv("VAD_MAX_SEGMENT_DURATION_SEC", "20.0")
-        ),
+        vad_threshold=_env_float("VAD_THRESHOLD", "0.5"),
+        vad_min_speech_duration_ms=_env_int("VAD_MIN_SPEECH_DURATION_MS", "250"),
+        vad_min_silence_duration_ms=_env_int("VAD_MIN_SILENCE_DURATION_MS", "250"),
+        vad_merge_gap_sec=_env_float("VAD_MERGE_GAP_SEC", "0.35"),
+        vad_max_segment_duration_sec=_env_float("VAD_MAX_SEGMENT_DURATION_SEC", "20.0"),
         enable_speaker_labels=os.getenv("ENABLE_SPEAKER_LABELS", "false").lower() == "true",
         hf_token=os.getenv("HF_TOKEN", ""),
-        max_text_length=int(os.getenv("MAX_TEXT_LENGTH", "4000")),
+        max_text_length=_env_int("MAX_TEXT_LENGTH", "4000"),
         log_level=os.getenv("LOG_LEVEL", "INFO"),
     )
 
+    _validate_config(config)
     return config
 
 
