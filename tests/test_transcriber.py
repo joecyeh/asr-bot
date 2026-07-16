@@ -138,3 +138,54 @@ def test_is_hallucination_loop_keeps_normal_speech():
     assert not transcriber._is_hallucination_loop("哈哈哈哈好好笑")
     assert not transcriber._is_hallucination_loop("每天要吃兩次藥，吃完要observe一下")
     assert not transcriber._is_hallucination_loop("好好好，沒問題沒問題")
+
+
+def test_separation_catastrophic_gate(monkeypatch):
+    """混音 VAD 覆蓋驟減(<50% 且差 >30s)才回退;正常略縮不觸發。"""
+    import src.vad as vad_mod
+
+    class _L:
+        def info(self, *a): pass
+        def warning(self, *a): pass
+
+    def fake_detect(path, **kw):
+        cov = {"mix_bad.wav": 40.0, "mix_ok.wav": 200.0, "orig.wav": 240.0}[path]
+        return [SpeechSegment(0.0, cov)]
+
+    monkeypatch.setattr(vad_mod, "detect_speech_segments", fake_detect)
+    config = AppConfig()
+    assert transcriber._separation_catastrophic("mix_bad.wav", "orig.wav", config, _L())
+    assert not transcriber._separation_catastrophic("mix_ok.wav", "orig.wav", config, _L())
+
+
+def test_retry_uses_fallback_wav(monkeypatch, tmp_path):
+    """分離開啟時,重試必須改用原音(fallback_wav)而非原本的混音。"""
+    used_paths = []
+
+    def fake_extract(wav_path, *a, **kw):
+        used_paths.append(wav_path)
+        p = tmp_path / f"seg{len(used_paths)}.wav"
+        p.write_bytes(b"x")
+        return str(p)
+
+    import src.vad as vad_mod
+    monkeypatch.setattr(vad_mod, "extract_segment", fake_extract)
+
+    class EmptyThenText:
+        calls = 0
+        def transcribe(self, audio, language=None, return_time_stamps=False):
+            EmptyThenText.calls += 1
+            text = "" if EmptyThenText.calls == 1 else "原音聽到了"
+            return [ASRResult(text=text, language="zh")]
+
+    class _L:
+        def info(self, *a): pass
+        def warning(self, *a): pass
+
+    segs = [SpeechSegment(0.0, 5.0)]
+    result = transcriber._transcribe_segment_with_retry(
+        EmptyThenText(), "mix.wav", AppConfig(), segs, 0,
+        base_pad_sec=0.4, logger=_L(), label="t", fallback_wav="orig.wav",
+    )
+    assert result.text == "原音聽到了"
+    assert used_paths == ["mix.wav", "orig.wav"]

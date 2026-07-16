@@ -47,6 +47,10 @@ class AppConfig:
     # 人聲分離前處理（Demucs，於 venv_diar 子行程執行）：
     # 從吵雜背景抽出人聲 stem 再送 VAD/ASR，改善小聲＋噪音情境
     enable_vocal_separation: bool = False
+    # Demucs 模型：htdemucs_ft 的 vocals specialist（單模型，避開完整 bag 4 倍成本）
+    demucs_model: str = "04573f0d"
+    # ASR 輸入混合比例：ratio*vocals + (1-ratio)*original（observation adding）
+    vocal_mix_ratio: float = 0.8
 
     # VAD（語音活動偵測）
     enable_vad: bool = True
@@ -121,6 +125,10 @@ def _validate_config(config: "AppConfig") -> None:
             f"ASR_ENGINE 必須是 {' / '.join(SUPPORTED_ENGINES)} 其中之一，"
             f"目前為：{config.asr_engine!r}"
         )
+    if not 0.0 <= config.vocal_mix_ratio <= 1.0:
+        raise ValueError(
+            f"VOCAL_MIX_RATIO 必須在 0~1 之間，目前為 {config.vocal_mix_ratio}"
+        )
     if not 0.0 <= config.vad_threshold <= 1.0:
         raise ValueError(
             f"VAD_THRESHOLD 必須在 0~1 之間，目前為 {config.vad_threshold}"
@@ -168,6 +176,8 @@ def load_config() -> AppConfig:
         ),
         firered_port=_env_int("FIRERED_PORT", "8082"),
         enable_vocal_separation=os.getenv("ENABLE_VOCAL_SEPARATION", "false").lower() == "true",
+        demucs_model=os.getenv("DEMUCS_MODEL", "04573f0d"),
+        vocal_mix_ratio=_env_float("VOCAL_MIX_RATIO", "0.8"),
         enable_vad=os.getenv("ENABLE_VAD", "true").lower() == "true",
         vad_threshold=_env_float("VAD_THRESHOLD", "0.5"),
         vad_min_speech_duration_ms=_env_int("VAD_MIN_SPEECH_DURATION_MS", "250"),
