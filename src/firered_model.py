@@ -87,11 +87,13 @@ class FireRedASRModel(ASRModelBase):
         self._logger.info(
             f"正在啟動 FireRed sidecar（port {cfg.firered_port}）..."
         )
-        # sidecar 輸出導到 log 檔（啟動失敗時可追查，不再丟進 DEVNULL）
+        # sidecar 輸出導到 log 檔（啟動失敗時可追查，不再丟進 DEVNULL）；
+        # 每次啟動截斷重寫——人聲分離會反覆重啟 sidecar，append 在常駐
+        # 容器下會無限成長，而除錯要看的就是最後一次啟動
         log_path = os.path.join(tempfile.gettempdir(), "firered_sidecar.log")
         if self._log_handle:
             self._log_handle.close()
-        self._log_handle = open(log_path, "ab")
+        self._log_handle = open(log_path, "wb")
         self._proc = subprocess.Popen(
             [
                 cfg.firered_python,
