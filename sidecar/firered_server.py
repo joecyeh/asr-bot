@@ -74,17 +74,23 @@ def load_aed_low_ram(model_dir: str, use_gpu: bool):
     return FireRedAsr2("aed", feat_extractor, model, tokenizer, None, config)
 
 
-print("[sidecar] 載入 FireRedASR2-AED...", flush=True)
-t0 = time.perf_counter()
-USE_GPU = torch.cuda.is_available()
-try:
-    MODEL = load_aed_low_ram(ARGS.model_dir, use_gpu=USE_GPU)
-except torch.cuda.OutOfMemoryError:
-    print("[sidecar] CUDA OOM，改用 CPU", flush=True)
-    USE_GPU = False
-    MODEL = load_aed_low_ram(ARGS.model_dir, use_gpu=False)
-DEVICE = "cuda:0" if USE_GPU else "cpu"
-print(f"[sidecar] 模型就緒（{DEVICE}，{time.perf_counter() - t0:.1f}s）", flush=True)
+MODEL = None
+DEVICE = "loading"
+
+
+def _load_model() -> None:
+    global MODEL, DEVICE
+    print("[sidecar] 載入 FireRedASR2-AED...", flush=True)
+    t0 = time.perf_counter()
+    use_gpu = torch.cuda.is_available()
+    try:
+        MODEL = load_aed_low_ram(ARGS.model_dir, use_gpu=use_gpu)
+    except torch.cuda.OutOfMemoryError:
+        print("[sidecar] CUDA OOM，改用 CPU", flush=True)
+        use_gpu = False
+        MODEL = load_aed_low_ram(ARGS.model_dir, use_gpu=False)
+    DEVICE = "cuda:0" if use_gpu else "cpu"
+    print(f"[sidecar] 模型就緒（{DEVICE}，{time.perf_counter() - t0:.1f}s）", flush=True)
 
 # 模型推論非執行緒安全，序列化
 _infer_lock = threading.Lock()
@@ -105,8 +111,10 @@ def transcribe_path(wav_path: str) -> str:
         try:
             res = MODEL.transcribe(["utt"], [[SR, chunk]])
         except torch.cuda.OutOfMemoryError:
+            # 清快取重試一次;仍 OOM 則往上拋(回 503),
+            # 不可回空字串——基礎設施故障不能偽裝成「無語音」
             torch.cuda.empty_cache()
-            return ""
+            res = MODEL.transcribe(["utt"], [[SR, chunk]])
     return res[0].get("text", "") if res else ""
 
 
@@ -121,13 +129,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            self._reply(200, {"status": "ok", "device": DEVICE})
+            # pid 供 client 驗證「回應者就是它啟動的行程」,防孤兒 sidecar 假健康
+            self._reply(200, {
+                "status": "ok" if MODEL is not None else "loading",
+                "device": DEVICE,
+                "pid": os.getpid(),
+            })
         else:
             self._reply(404, {"error": "not found"})
 
     def do_POST(self):
         if self.path != "/transcribe":
             self._reply(404, {"error": "not found"})
+            return
+        if MODEL is None:
+            self._reply(503, {"error": "model loading"})
             return
         try:
             length = int(self.headers.get("Content-Length", 0))
@@ -146,6 +162,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    # 先 bind:port 被占(如孤兒 sidecar)時 1 秒內失敗,
+    # 而不是載完 60 秒模型才發現
     server = ThreadingHTTPServer(("127.0.0.1", ARGS.port), Handler)
     print(f"[sidecar] listening on 127.0.0.1:{ARGS.port}", flush=True)
+    _load_model()
     server.serve_forever()

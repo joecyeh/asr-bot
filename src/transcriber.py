@@ -481,7 +481,7 @@ def _transcribe_with_diarization(
             if not detected_language:
                 detected_language = result.language
 
-    if not all_text_parts:
+    if not all_text_parts and not all_time_stamps:
         logger.warning("所有語者段落均無辨識結果")
         return TranscriptResult()
 
@@ -515,6 +515,17 @@ def _transcribe_direct(
     """直接轉錄（不使用 VAD）。"""
     logger = get_logger(__name__, config.log_level)
 
+    try:
+        import torchaudio
+
+        _info = torchaudio.info(wav_path)
+        if _info.num_frames / _info.sample_rate > 120:
+            logger.warning(
+                "ENABLE_VAD=false 的整檔直送不適合長音檔"
+                "（attention 模型 VRAM 隨長度平方成長，可能 OOM 或逾時）"
+            )
+    except Exception:
+        pass
     logger.info("正在執行語音辨識（無 VAD）...")
     result = _transcribe_single(model, wav_path, config)
 
@@ -599,7 +610,7 @@ def _transcribe_with_vad(
             if not detected_language:
                 detected_language = result.language
 
-    if not all_text_parts:
+    if not all_text_parts and not all_time_stamps:
         logger.warning("所有段落均無辨識結果")
         return TranscriptResult()
 
