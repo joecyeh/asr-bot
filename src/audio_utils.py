@@ -151,17 +151,21 @@ def separate_vocals(
         "sidecar",
         "vocal_separate.py",
     )
-    fd, mix_path = tempfile.mkstemp(suffix=".wav", prefix="vocmix_")
-    os.close(fd)
-    fd, orig_path = tempfile.mkstemp(suffix=".wav", prefix="vocorig_")
-    os.close(fd)
-
-    info = torchaudio.info(hq_wav_path)
-    duration_sec = info.num_frames / info.sample_rate
-    # timeout 依音訊長度計算（GPU RTF 遠低於 2x，此為含 CPU fallback 的保守值）
-    timeout_sec = max(3600, int(duration_sec * 2))
-
+    # 兩個輸出路徑先設 None，建立動作放進 try——第二個 mkstemp 或
+    # torchaudio.info 失敗時，已建立的空檔才不會漏在 /tmp
+    mix_path = None
+    orig_path = None
     try:
+        fd, mix_path = tempfile.mkstemp(suffix=".wav", prefix="vocmix_")
+        os.close(fd)
+        fd, orig_path = tempfile.mkstemp(suffix=".wav", prefix="vocorig_")
+        os.close(fd)
+
+        info = torchaudio.info(hq_wav_path)
+        duration_sec = info.num_frames / info.sample_rate
+        # timeout 依音訊長度計算（GPU RTF 遠低於 2x，此為含 CPU fallback 的保守值）
+        timeout_sec = max(3600, int(duration_sec * 2))
+
         proc = subprocess.run(
             [
                 tool_python, runner,
@@ -186,7 +190,7 @@ def separate_vocals(
         logger.info(f"人聲分離完成：mix={mix_path}")
         return mix_path, orig_path
     except Exception:
-        cleanup_temp_files(mix_path, orig_path)
+        cleanup_temp_files(*(p for p in (mix_path, orig_path) if p))
         raise
 
 
@@ -208,3 +212,48 @@ def cleanup_temp_files(*paths: str) -> None:
                     logger.debug(f"已刪除暫存目錄：{parent}")
         except OSError as e:
             logger.warning(f"刪除暫存檔案失敗：{path}，錯誤：{e}")
+
+
+# 本專案所有暫存產物的前綴（新增產物時同步維護，殘檔清理靠這份清單）
+_STALE_FILE_PATTERNS = ("tg_audio_*", "transcript_*", "vocmix_*", "vocorig_*", "vad_seg_*")
+_STALE_DIR_PATTERN = "asr_*"  # 同時涵蓋 asr_ 與 asr_hq_ 暫存目錄
+
+
+def cleanup_stale_temp_files(max_age_hours: float = 24.0) -> None:
+    """
+    清理殘留的暫存產物（crash / SIGKILL 留下的孤兒檔）。
+
+    Args:
+        max_age_hours: 只清超過此時數的檔案。傳 0 表示無條件全清——
+            bot 啟動時用 0：Telegram 輪詢天然互斥（同 token 兩個實例會衝突），
+            啟動當下帶這些前綴的檔案必為上一輪殘留，不清就要等下次重啟。
+    """
+    import glob
+    import shutil
+    import time
+
+    cutoff = time.time() - max_age_hours * 3600
+    tmp_dir = tempfile.gettempdir()
+    removed = 0
+    failed = 0
+    for pattern in _STALE_FILE_PATTERNS:
+        for path in glob.glob(os.path.join(tmp_dir, pattern)):
+            try:
+                if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
+                    os.remove(path)
+                    removed += 1
+            except OSError as e:
+                failed += 1
+                logger.warning(f"清理殘留暫存檔失敗：{path}（{e}）")
+    for path in glob.glob(os.path.join(tmp_dir, _STALE_DIR_PATTERN)):
+        try:
+            if os.path.isdir(path) and os.path.getmtime(path) < cutoff:
+                shutil.rmtree(path)
+                removed += 1
+        except OSError as e:
+            failed += 1
+            logger.warning(f"清理殘留暫存目錄失敗：{path}（{e}）")
+    if removed:
+        logger.info(f"已清理 {removed} 個殘留暫存檔")
+    if failed:
+        logger.warning(f"有 {failed} 個殘留暫存檔清不掉，將於下輪清理重試")

@@ -19,6 +19,7 @@ warnings.filterwarnings("ignore", message=".*pad_token_id.*")
 warnings.filterwarnings("ignore", message=".*TensorFloat-32.*")
 warnings.filterwarnings("ignore", message=".*std\\(\\): degrees of freedom.*")
 
+from src.audio_utils import cleanup_stale_temp_files
 from src.config import load_config
 from src.logger import get_logger, write_console_text
 from src.asr_model import load_model
@@ -34,6 +35,9 @@ def run_cli(args):
         config.enable_speaker_labels = True
 
     logger = get_logger("cli", config.log_level)
+
+    # 回收先前 crash 殘留的暫存檔（24 小時門檻，避免誤刪並行 bot 的處理中檔案）
+    cleanup_stale_temp_files()
 
     logger.info(f"輸入音檔：{args.input}")
 
@@ -66,19 +70,30 @@ def run_cli(args):
     # 準備輸出文字
     output_text = result.formatted_text or result.text
 
-    # 輸出
+    # 輸出：先寫同目錄暫存檔、成功才換名——寫到一半失敗或被殺
+    # 不會留下看似完整的半份逐字稿，既有舊檔也不會被清空
     if args.output:
+        import tempfile
+
+        tmp_out = None
         try:
-            with open(args.output, "w", encoding="utf-8") as f:
+            out_dir = os.path.dirname(os.path.abspath(args.output))
+            fd, tmp_out = tempfile.mkstemp(dir=out_dir, prefix=".transcript_tmp_")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(output_text)
                 if not output_text.endswith("\n"):
                     f.write("\n")
+            os.replace(tmp_out, args.output)
+            tmp_out = None
             logger.info(f"逐字稿已儲存至：{args.output}（{len(output_text)} 字）")
         except OSError as e:
             # 寫檔失敗時改輸出到終端，保住轉錄結果
             logger.error(f"寫入 {args.output} 失敗（{e}），改輸出到終端：")
             write_console_text(output_text)
             sys.exit(1)
+        finally:
+            if tmp_out and os.path.exists(tmp_out):
+                os.remove(tmp_out)
     else:
         write_console_text(output_text)
 

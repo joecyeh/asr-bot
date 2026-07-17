@@ -64,7 +64,9 @@ def test_resolve_local_file_path_none_without_local_dir(monkeypatch):
 def test_cleanup_stale_temp_files(monkeypatch, tmp_path):
     import time
 
-    monkeypatch.setattr(tb.tempfile, "gettempdir", lambda: str(tmp_path))
+    import src.audio_utils as au
+
+    monkeypatch.setattr(au.tempfile, "gettempdir", lambda: str(tmp_path))
 
     stale = tmp_path / "tg_audio_old.m4a"
     stale.write_bytes(b"x")
@@ -74,10 +76,31 @@ def test_cleanup_stale_temp_files(monkeypatch, tmp_path):
     other = tmp_path / "unrelated.bin"
     other.write_bytes(b"z")
 
-    tb._cleanup_stale_temp_files(max_age_hours=24.0)
+    au.cleanup_stale_temp_files(max_age_hours=24.0)
 
     assert not stale.exists()
-    assert fresh.exists()
+    assert fresh.exists()  # 週期清理不動未超齡檔案（可能正在處理中）
+    assert other.exists()
+
+
+def test_cleanup_stale_temp_files_startup_removes_fresh(monkeypatch, tmp_path):
+    """啟動清理（0 小時門檻）：殘檔再新也清——單一實例下必為上一輪殘留。"""
+    import src.audio_utils as au
+
+    monkeypatch.setattr(au.tempfile, "gettempdir", lambda: str(tmp_path))
+
+    fresh_file = tmp_path / "vocmix_fresh.wav"
+    fresh_file.write_bytes(b"x")
+    fresh_dir = tmp_path / "asr_hq_fresh"
+    fresh_dir.mkdir()
+    (fresh_dir / "audio.wav").write_bytes(b"y")
+    other = tmp_path / "unrelated.bin"
+    other.write_bytes(b"z")
+
+    au.cleanup_stale_temp_files(max_age_hours=0.0)
+
+    assert not fresh_file.exists()
+    assert not fresh_dir.exists()
     assert other.exists()
 
 
