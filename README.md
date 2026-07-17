@@ -68,18 +68,18 @@ pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu124
 ### 2. FireRed sidecar 環境
 
 ```bash
-uv venv --python 3.11 /path/to/venv_firered
-uv pip install --python /path/to/venv_firered/bin/python torch==2.7.1 torchaudio==2.7.1 \
+uv venv --python 3.11 <repo>/envs/venv_firered
+uv pip install --python <repo>/envs/venv_firered/bin/python torch==2.7.1 torchaudio==2.7.1 \
     --index-url https://download.pytorch.org/whl/cu126
-git clone https://github.com/FireRedTeam/FireRedASR2S /path/to/FireRedASR2S
+git clone https://github.com/FireRedTeam/FireRedASR2S <repo>/envs/FireRedASR2S
 # 依官方說明安裝其餘依賴,並下載 FireRedASR2-AED 權重
 ```
 
 ### 3. 語者分離 / 人聲分離環境(可選)
 
 ```bash
-uv venv --python 3.11 /path/to/venv_diar
-uv pip install --python /path/to/venv_diar/bin/python "pyannote.audio>=4" demucs python-dotenv \
+uv venv --python 3.11 <repo>/envs/venv_diar
+uv pip install --python <repo>/envs/venv_diar/bin/python "pyannote.audio>=4" demucs python-dotenv \
     torch==2.7.1 torchaudio==2.7.1 --index-url https://download.pytorch.org/whl/cu126
 # 到 HuggingFace 接受 pyannote/speaker-diarization-community-1 條款
 ```

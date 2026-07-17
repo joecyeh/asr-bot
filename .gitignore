@@ -91,3 +91,6 @@ ffmpeg/
 
 # 自架 Telegram Bot API server 的資料目錄
 tgapi-data/
+
+# 獨立環境與模型權重(生產依賴,不進版控)
+envs/
