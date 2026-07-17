@@ -289,8 +289,7 @@ async def _process_audio(
 
     # 通知使用者正在處理
     processing_msg = await update.message.reply_text(
-        "⏳ 正在處理音訊，請稍候...\n"
-        "（較長的音訊可能需要數分鐘）"
+        "⏳ 正在處理音訊，請稍候..."
     )
 
     temp_input = None
