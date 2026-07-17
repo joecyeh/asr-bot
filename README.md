@@ -99,9 +99,16 @@ python3 main.py -i 會議錄音.m4a -o 逐字稿.txt
 # CLI:啟用語者標籤
 python3 main.py -i 會議錄音.m4a -s
 
-# Telegram Bot
+# Telegram Bot(主機直跑)
 python3 main.py --bot
+
+# Telegram Bot(Docker,建議):一次帶起自架 API server + bot,
+# 開機自動重啟;venv 與模型由主機掛載,不打包進映像
+docker compose up -d
+docker compose logs -f asr-bot
 ```
+
+> 注意:Docker 與主機直跑的 bot 不能同時開(兩個輪詢會互搶訊息)。
 
 **CLI 參數:**
 
@@ -122,8 +129,9 @@ python3 main.py --bot
 
 ### 自架 Telegram Bot API server(解除 20MB 限制)
 
-見 `docker-compose.telegram-api.yml` 檔內說明:到 https://my.telegram.org 取得 api_id/api_hash,
-填入 `.env` 後 `docker compose -f docker-compose.telegram-api.yml up -d`。
+見 `docker-compose.yml` 檔內說明:到 https://my.telegram.org 取得 api_id/api_hash,
+填入 `.env` 後 `docker compose up -d`(會連同 bot 一起啟動;只要 API server
+可用 `docker compose up -d telegram-bot-api`)。
 首次切換需對雲端 API 執行 logOut(切回雲端要等 10 分鐘)。
 
 ---
@@ -150,7 +158,8 @@ python3 main.py --bot
 │   └── telegram_bot.py         # Telegram Bot(白名單、/status、自架 API、統計)
 ├── tests/                      # pytest 測試
 ├── docs/                       # 實驗報告(gitignored)
-├── docker-compose.telegram-api.yml
+├── Dockerfile                  # bot 薄運行時映像(系統依賴;環境用掛載)
+├── docker-compose.yml          # 自架 Telegram API + bot 一鍵啟動
 └── requirements.txt            # 主環境依賴
 ```
 

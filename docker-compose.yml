@@ -1,0 +1,90 @@
+# asr_bot 一鍵啟動:自架 Telegram Bot API server + ASR bot 本體
+#
+# 啟動:docker compose up -d
+# 停止:docker compose down
+# 看 log:docker compose logs -f asr-bot
+# 改了 Dockerfile 才需要:docker compose up -d --build
+#
+# 前置需求:
+# - .env 填好(TELEGRAM_BOT_TOKEN、TELEGRAM_API_ID/HASH、TELEGRAM_LOCAL_DIR 等)
+# - Docker Desktop + NVIDIA GPU 支援(WSL2 內 `docker run --gpus all` 可用)
+# - 主機上已建好 envs/ 環境與 .venv(容器直接掛載使用,見 Dockerfile 說明)
+#
+# 注意:asr-bot 容器與主機端 `python main.py --bot` 不能同時跑
+# (兩個 getUpdates 輪詢會互搶)。
+
+services:
+  telegram-bot-api:
+    image: aiogram/telegram-bot-api:latest
+    container_name: asr-bot-telegram-api
+    restart: unless-stopped
+    # 以主機使用者的 uid 執行(預設 entrypoint 會切到容器內使用者,
+    # 寫出的檔案 600/messagebus,bot 讀不到共享目錄的音檔)
+    user: "1000:1000"
+    entrypoint: []
+    command:
+      - telegram-bot-api
+      - --dir=/var/lib/telegram-bot-api
+      # 不用 /tmp/telegram-bot-api:image 內該目錄為 101:101/755,uid 1000 不可寫
+      - --temp-dir=/tmp
+      - --http-port=8081
+      - --local
+    environment:
+      TELEGRAM_API_ID: ${TELEGRAM_API_ID}
+      TELEGRAM_API_HASH: ${TELEGRAM_API_HASH}
+      # local 模式:getFile 回傳絕對路徑,bot 直接從共享目錄讀檔
+      # (非 local 模式下 PTB 會把絕對路徑拼成 HTTP URL → 404)
+      TELEGRAM_LOCAL: 1
+    ports:
+      # 保留 localhost 綁定,主機端 CLI / 除錯仍可直連;不對外網開放
+      - "127.0.0.1:8081:8081"
+    volumes:
+      # 此 image 的工作目錄固定為 /var/lib/telegram-bot-api(不支援改路徑),
+      # 掛上主機的 TELEGRAM_LOCAL_DIR;bot 端會把 getFile 回傳的
+      # /var/lib/telegram-bot-api/... 前綴轉換回主機路徑後直接讀檔。
+      # 主機側必須是 WSL 原生 ext4——NTFS 掛載(/mnt/*)會讓 tdlib
+      # binlog rename 失敗導致無限 crash。
+      - ${TELEGRAM_LOCAL_DIR}:/var/lib/telegram-bot-api
+    # 硬體用量上限:server 很輕(常駐約 100-200MB),這裡設保險絲
+    mem_limit: 512m
+    cpus: 1.0
+
+  asr-bot:
+    build:
+      context: .
+    container_name: asr-bot
+    restart: unless-stopped
+    depends_on:
+      - telegram-bot-api
+    # 轉發 SIGTERM 給 python、回收 sidecar 殭屍行程
+    init: true
+    # sidecar 收尾(terminate→wait→kill)需要一點時間
+    stop_grace_period: 30s
+    user: "1000:1000"
+    environment:
+      # 走 compose 內部網路連 API server,覆蓋 .env 的 localhost:8081
+      # (config.py 的 load_dotenv 不會覆蓋既有環境變數,所以這裡優先)
+      TELEGRAM_API_BASE_URL: http://telegram-bot-api:8081
+      # 容器內沒有真正的 home,指回主機 home 讓 ~/.cache 掛載生效
+      HOME: /home/user
+      # log 時間戳用本地時區(映像內裝了 tzdata)
+      TZ: Asia/Taipei
+    volumes:
+      # 專案本體:程式碼 + .env + envs/(venv_firered、venv_diar、FireRed 權重)
+      - /mnt/data/Projects_D/asr_bot:/mnt/data/Projects_D/asr_bot
+      # venv 的 python 是 uv 管理直譯器的 symlink,必須以相同路徑掛入
+      - /home/user/.local/share/uv:/home/user/.local/share/uv:ro
+      # HF_HOME(.env 指到這裡;pyannote community-1 權重)
+      - /mnt/data/HF_Models:/mnt/data/HF_Models
+      # torch hub 快取(Demucs htdemucs_ft 權重)
+      - /home/user/.cache:/home/user/.cache
+      # 與 telegram-bot-api 的共享下載目錄:路徑轉換後 bot 以主機路徑讀檔,
+      # 容器內必須看到同一路徑
+      - ${TELEGRAM_LOCAL_DIR}:${TELEGRAM_LOCAL_DIR}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

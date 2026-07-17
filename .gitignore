@@ -94,3 +94,6 @@ tgapi-data/
 
 # 獨立環境與模型權重(生產依賴,不進版控)
 envs/
+
+# 主機直跑 bot 的 log(docker 模式用 docker logs)
+bot.log
