@@ -16,8 +16,9 @@ from dotenv import load_dotenv
 # （多引擎版本保留在 git tag multi-engine-final，需要時可還原）
 SUPPORTED_ENGINES = ("firered",)
 
-# FireRed sidecar 預設路徑（實驗建置的獨立 Python 3.11 環境）
-_FIRERED_BASE = "/mnt/data/Projects_D/asr_exp"
+# 獨立環境的基底目錄（FireRed sidecar 與語者/人聲分離的 venv 及權重，
+# 隨專案放在 envs/，gitignored——這是生產依賴，不可刪除）
+_FIRERED_BASE = "/mnt/data/Projects_D/asr_bot/envs"
 
 
 @dataclass
