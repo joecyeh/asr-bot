@@ -8,8 +8,10 @@
   - mix：0.8 * vocals + 0.2 * original（observation adding，
     enhancement artifact 對 ASR 比殘留噪音更有害，混回原音可補救）
   - original：同一管線降頻的原音（餵 diarization 與逐段回退，長度與 mix 完全對齊）
-- 長檔串流：外層 300 秒分塊（帶 7.8 秒 context、0.5 秒 crossfade），
-  完整 waveform 留在 CPU，僅內部 chunk 上 GPU——7GB RAM / 8GB VRAM 可跑 1 小時檔
+- 長檔串流：外層 300 秒分塊（左右各帶 7.8 秒 context 後裁掉），
+  完整 waveform 留在 CPU，僅內部 chunk 上 GPU——7GB RAM / 8GB VRAM 可跑 1 小時檔。
+  分塊 body 在來源時間上不重疊、直接拼接：context 已使邊界不連續性極小，
+  且輸出總長與時間軸嚴格守恆（crossfade 疊合不同時間區間反而會壓縮時間軸）
 
 用法：
   venv_diar/bin/python sidecar/vocal_separate.py \
@@ -26,7 +28,6 @@ import sys
 OUT_SR = 16_000
 CHUNK_SEC = 300.0        # 外層串流分塊
 CONTEXT_SEC = 7.8        # 左右 context（= HT-Demucs 最大 segment）
-CROSSFADE_SEC = 0.5
 
 
 def load_separation_model(name: str):
@@ -79,11 +80,8 @@ def main() -> None:
     if model_sr != OUT_SR:
         resampler = torchaudio.transforms.Resample(model_sr, OUT_SR)
 
-    xfade = int(CROSSFADE_SEC * OUT_SR)
     mix_parts: list = []
     orig_parts: list = []
-    prev_mix_tail = None
-    prev_orig_tail = None
 
     pos = 0
     n_chunk = 0
@@ -130,20 +128,9 @@ def main() -> None:
         vocals, original = vocals[:, :n], original[:, :n]
         mixed = args.mix_ratio * vocals + (1.0 - args.mix_ratio) * original
 
-        # 交界 crossfade，避免分塊邊界的相位跳點
-        if prev_mix_tail is not None and xfade > 0 and mixed.shape[1] > xfade:
-            fade_in = torch.linspace(0.0, 1.0, xfade)
-            mixed[:, :xfade] = mixed[:, :xfade] * fade_in + prev_mix_tail * (1 - fade_in)
-            original[:, :xfade] = (
-                original[:, :xfade] * fade_in + prev_orig_tail * (1 - fade_in)
-            )
-        keep = mixed.shape[1] - (xfade if pos + chunk_frames < total_frames else 0)
-        prev_mix_tail = mixed[:, keep:keep + xfade].clone() if keep < mixed.shape[1] else None
-        prev_orig_tail = (
-            original[:, keep:keep + xfade].clone() if keep < original.shape[1] else None
-        )
-        mix_parts.append(mixed[:, :keep])
-        orig_parts.append(original[:, :keep])
+        # 直接拼接：body 在來源時間上不重疊，時間軸與總長嚴格守恆
+        mix_parts.append(mixed)
+        orig_parts.append(original)
 
         print(
             f"[vocal_separate] chunk {n_chunk}（{pos / in_sr:.0f}s / {total_frames / in_sr:.0f}s）",

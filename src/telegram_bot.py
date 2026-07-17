@@ -335,7 +335,7 @@ async def _process_audio(
             )
             elapsed_sec = time.monotonic() - transcribe_start
 
-        if not result.text.strip():
+        if not result.text.strip() and not (result.formatted_text or "").strip():
             await processing_msg.edit_text("🔇 未偵測到語音內容，請確認音訊是否包含人聲。")
             return
 
@@ -450,7 +450,7 @@ def _cleanup_stale_temp_files(max_age_hours: float = 24.0) -> None:
     cutoff = time.time() - max_age_hours * 3600
     tmp_dir = tempfile.gettempdir()
     removed = 0
-    for pattern in ("tg_audio_*", "transcript_*"):
+    for pattern in ("tg_audio_*", "transcript_*", "vocmix_*", "vocorig_*", "vad_seg_*", "vocals_*"):
         for path in glob.glob(os.path.join(tmp_dir, pattern)):
             try:
                 if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
@@ -458,6 +458,15 @@ def _cleanup_stale_temp_files(max_age_hours: float = 24.0) -> None:
                     removed += 1
             except OSError:
                 pass
+    import shutil
+
+    for path_ in glob.glob(os.path.join(tmp_dir, "asr_*")):
+        try:
+            if os.path.isdir(path_) and os.path.getmtime(path_) < cutoff:
+                shutil.rmtree(path_, ignore_errors=True)
+                removed += 1
+        except OSError:
+            pass
     if removed:
         get_logger(__name__).info(f"已清理 {removed} 個過期暫存檔")
 

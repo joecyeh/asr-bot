@@ -20,8 +20,8 @@ _RUNNER_SCRIPT = os.path.join(
     "diar_runner.py",
 )
 
-# 模型載入 + 5 分鐘音訊推論實測約 1 分鐘內；長音檔按比例放寬
-_TIMEOUT_SEC = 1800
+# 逾時下限（秒）;實際依音檔長度放寬(見 run_diarization)
+_MIN_TIMEOUT_SEC = 1800
 
 
 @dataclass
@@ -77,11 +77,21 @@ def run_diarization(
     env = dict(os.environ)
     env["HF_TOKEN"] = hf_token
 
+    # 逾時依音檔長度放寬(CPU fallback 時長檔可能遠超 30 分鐘)
+    try:
+        import torchaudio
+
+        info = torchaudio.info(wav_path)
+        duration_sec = info.num_frames / info.sample_rate
+    except Exception:
+        duration_sec = 0.0
+    timeout_sec = max(_MIN_TIMEOUT_SEC, int(duration_sec * 3))
+
     proc = subprocess.run(
         [diar_python, _RUNNER_SCRIPT, "--wav", os.path.abspath(wav_path)],
         capture_output=True,
         text=True,
-        timeout=_TIMEOUT_SEC,
+        timeout=timeout_sec,
         env=env,
     )
     if proc.returncode != 0:

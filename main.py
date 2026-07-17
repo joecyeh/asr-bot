@@ -59,7 +59,7 @@ def run_cli(args):
     # 轉錄
     result = transcribe_file(model, args.input, config)
 
-    if not result.text.strip():
+    if not result.text.strip() and not (result.formatted_text or "").strip():
         logger.warning("未偵測到語音內容")
         sys.exit(1)
 

@@ -4,12 +4,21 @@ FireRedASR2-AED 模型模組（sidecar client）。
 FireRed 官方要求 Python ≥3.11 / 較新 torch，與本專案環境（3.10）不相容，
 故模型跑在獨立環境的 sidecar 行程（sidecar/firered_server.py），
 本模組負責：啟動/監控 sidecar、透過 localhost HTTP 轉錄、簡轉繁。
+
+生命週期安全設計（2026-07 雙 review 後強化）：
+- 啟動前預檢 port：已有人回應 /health 即拒絕啟動（防與孤兒 sidecar 共用）
+- /health 回傳 PID，client 核對是否為自己啟動的行程（防假健康）
+- 啟動失敗路徑一律回收子行程；kill 後必 wait 收屍
+- 錯誤分類：HTTP 4xx/5xx 不重送（讀取錯誤內容直接拋出）；
+  timeout/斷線先重啟自己的 sidecar 再重試一次
 """
 
 import atexit
 import json
 import os
+import socket
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -28,6 +37,7 @@ _SIDECAR_SCRIPT = os.path.join(
 
 # 模型載入（mmap+bf16）實測約 15-60s，冷快取上限放寬
 _STARTUP_TIMEOUT_SEC = 180
+_REQUEST_TIMEOUT_SEC = 300
 
 
 class FireRedASRModel(ASRModelBase):
@@ -39,10 +49,21 @@ class FireRedASRModel(ASRModelBase):
         self._base_url = f"http://127.0.0.1:{config.firered_port}"
         self._cc = OpenCC("s2twp")
         self._proc: subprocess.Popen | None = None
+        self._log_handle = None
         self._start_sidecar()
         atexit.register(self.close)
 
     # ---- sidecar 生命週期 ----
+
+    def _probe_health(self, timeout: float = 3.0) -> dict | None:
+        """探測 /health；無人回應回 None。"""
+        try:
+            with urllib.request.urlopen(
+                f"{self._base_url}/health", timeout=timeout
+            ) as r:
+                return json.load(r)
+        except (urllib.error.URLError, OSError, ValueError):
+            return None
 
     def _start_sidecar(self) -> None:
         cfg = self._config
@@ -54,9 +75,23 @@ class FireRedASRModel(ASRModelBase):
             if not os.path.exists(path):
                 raise FileNotFoundError(f"{desc} 不存在：{path}")
 
+        # port 預檢：已有人回應代表殘留的孤兒 sidecar 或另一個 bot/CLI 實例
+        existing = self._probe_health()
+        if existing is not None:
+            raise RuntimeError(
+                f"port {cfg.firered_port} 已有 sidecar 在運作"
+                f"（pid={existing.get('pid', '?')}）。"
+                "請先終止殘留行程，或以 FIRERED_PORT 指定其他 port。"
+            )
+
         self._logger.info(
             f"正在啟動 FireRed sidecar（port {cfg.firered_port}）..."
         )
+        # sidecar 輸出導到 log 檔（啟動失敗時可追查，不再丟進 DEVNULL）
+        log_path = os.path.join(tempfile.gettempdir(), "firered_sidecar.log")
+        if self._log_handle:
+            self._log_handle.close()
+        self._log_handle = open(log_path, "ab")
         self._proc = subprocess.Popen(
             [
                 cfg.firered_python,
@@ -65,51 +100,87 @@ class FireRedASRModel(ASRModelBase):
                 "--code-dir", cfg.firered_code_dir,
                 "--model-dir", cfg.firered_model_dir,
             ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=self._log_handle,
+            stderr=self._log_handle,
         )
-        self._wait_healthy()
+        try:
+            self._wait_healthy()
+        except Exception:
+            # 啟動失敗路徑一律回收子行程，不留孤兒
+            self._terminate_proc()
+            raise
 
     def _wait_healthy(self) -> None:
         deadline = time.monotonic() + _STARTUP_TIMEOUT_SEC
+        log_hint = os.path.join(tempfile.gettempdir(), "firered_sidecar.log")
         while time.monotonic() < deadline:
             if self._proc and self._proc.poll() is not None:
                 raise RuntimeError(
                     f"FireRed sidecar 啟動失敗（exit code {self._proc.returncode}），"
-                    "請直接執行 sidecar/firered_server.py 檢查錯誤"
+                    f"詳見 {log_hint}"
                 )
-            try:
-                with urllib.request.urlopen(
-                    f"{self._base_url}/health", timeout=5
-                ) as r:
-                    info = json.load(r)
+            info = self._probe_health(timeout=5)
+            if info is not None:
+                # 核對 PID：回應者必須是我們啟動的行程（防孤兒假健康）
+                if info.get("pid") != (self._proc.pid if self._proc else None):
+                    raise RuntimeError(
+                        f"port {self._config.firered_port} 被其他 sidecar 佔用"
+                        f"（回應者 pid={info.get('pid')}，"
+                        f"本行程 pid={self._proc.pid if self._proc else '?'}）"
+                    )
+                if info.get("status") == "ok":
                     self._logger.info(
                         f"FireRed sidecar 就緒（device={info.get('device')}）✓"
                     )
                     return
-            except (urllib.error.URLError, OSError):
-                time.sleep(2)
+            time.sleep(2)
         raise TimeoutError(
-            f"FireRed sidecar {_STARTUP_TIMEOUT_SEC}s 內未就緒"
+            f"FireRed sidecar {_STARTUP_TIMEOUT_SEC}s 內未就緒，詳見 {log_hint}"
         )
 
-    def _ensure_alive(self) -> None:
-        """sidecar 死掉時自動重啟一次（如被 OOM-kill）。"""
-        if self._proc and self._proc.poll() is None:
-            return
-        self._logger.warning("FireRed sidecar 已終止，嘗試重新啟動...")
-        self._start_sidecar()
-
-    def close(self) -> None:
+    def _terminate_proc(self) -> None:
+        """終止子行程並確實收屍（kill 後必 wait，不留殭屍）。"""
         if self._proc and self._proc.poll() is None:
             self._proc.terminate()
             try:
                 self._proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 self._proc.kill()
+                try:
+                    self._proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
         self._proc = None
 
+    def _restart(self) -> None:
+        self._logger.warning("重啟 FireRed sidecar...")
+        self._terminate_proc()
+        self._start_sidecar()
+
+    def _ensure_alive(self) -> bool:
+        """sidecar 死掉時重啟。回傳是否執行了重啟。"""
+        if self._proc and self._proc.poll() is None:
+            return False
+        self._logger.warning("FireRed sidecar 已終止，嘗試重新啟動...")
+        self._start_sidecar()
+        return True
+
+    def close(self) -> None:
+        self._terminate_proc()
+        if self._log_handle:
+            self._log_handle.close()
+            self._log_handle = None
+
     # ---- ASRModelBase ----
+
+    def _post_transcribe(self, payload: bytes) -> str:
+        req = urllib.request.Request(
+            f"{self._base_url}/transcribe",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=_REQUEST_TIMEOUT_SEC) as r:
+            return json.load(r).get("text", "")
 
     def transcribe(
         self,
@@ -124,19 +195,25 @@ class FireRedASRModel(ASRModelBase):
         """
         self._ensure_alive()
         payload = json.dumps({"path": os.path.abspath(audio)}).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self._base_url}/transcribe",
-            data=payload,
-            headers={"Content-Type": "application/json"},
-        )
+
         try:
-            with urllib.request.urlopen(req, timeout=300) as r:
-                raw = json.load(r).get("text", "")
-        except (urllib.error.URLError, OSError):
-            # sidecar 可能在請求間死亡：重啟一次再試，仍失敗則往上拋
-            self._ensure_alive()
-            with urllib.request.urlopen(req, timeout=300) as r:
-                raw = json.load(r).get("text", "")
+            raw = self._post_transcribe(payload)
+        except urllib.error.HTTPError as e:
+            # 確定性的 4xx/5xx（含 OOM 的 503）：重送必然同樣失敗，
+            # 讀取 sidecar 回報的錯誤內容直接拋出
+            try:
+                detail = json.loads(e.read()).get("error", "")
+            except Exception:
+                detail = ""
+            raise RuntimeError(
+                f"FireRed sidecar 轉錄失敗（HTTP {e.code}）：{detail or e.reason}"
+            ) from e
+        except (urllib.error.URLError, OSError, socket.timeout) as e:
+            # timeout / 斷線：sidecar 可能卡死或死亡——重啟「自己的」行程再試一次
+            reason = getattr(e, "reason", e)
+            self._logger.warning(f"sidecar 連線異常（{reason}），重啟後重試一次")
+            self._restart()
+            raw = self._post_transcribe(payload)
 
         text = self._cc.convert(raw).strip() if raw else ""
         return [ASRResult(text=text, language="zh", time_stamps=None)]
