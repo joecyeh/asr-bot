@@ -105,7 +105,6 @@ def run_bot():
     logger.info(f"啟用時間戳記：{config.enable_timestamps}")
     logger.info(f"啟用 VAD：{config.enable_vad}")
     logger.info(f"啟用語者標籤：{config.enable_speaker_labels}")
-    logger.info(f"文字回覆上限：{config.max_text_length} 字")
 
     # 載入模型
     logger.info("正在載入 ASR 模型，首次執行可能需要下載模型權重...")

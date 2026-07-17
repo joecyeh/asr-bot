@@ -68,9 +68,6 @@ class AppConfig:
     hf_token: str = ""
     diar_python: str = f"{_FIRERED_BASE}/venv_diar/bin/python"
 
-    # 應用程式
-    max_text_length: int = 4000
-
     # 日誌
     log_level: str = "INFO"
 
@@ -144,9 +141,6 @@ def _validate_config(config: "AppConfig") -> None:
         if not math.isfinite(value) or value < 0:
             raise ValueError(f"環境變數 {name} 必須是非負的有限數值，目前為 {value}")
 
-    # Telegram 單則訊息上限 4096 字，保留 header 空間
-    config.max_text_length = min(config.max_text_length, 4000)
-
 
 def load_config() -> AppConfig:
     """
@@ -190,7 +184,6 @@ def load_config() -> AppConfig:
         diar_python=os.getenv(
             "DIAR_PYTHON", f"{_FIRERED_BASE}/venv_diar/bin/python"
         ),
-        max_text_length=_env_int("MAX_TEXT_LENGTH", "4000"),
         log_level=os.getenv("LOG_LEVEL", "INFO"),
     )
 

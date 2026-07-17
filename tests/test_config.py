@@ -38,12 +38,6 @@ def test_load_config_rejects_non_numeric_value(monkeypatch):
         load_config()
 
 
-def test_load_config_clamps_max_text_length_to_telegram_limit(monkeypatch):
-    monkeypatch.setenv("MAX_TEXT_LENGTH", "99999")
-    config = load_config()
-    assert config.max_text_length == 4000
-
-
 def test_load_config_parses_allowed_user_ids(monkeypatch):
     monkeypatch.setenv("TELEGRAM_ALLOWED_USER_IDS", "123, 456,")
     config = load_config()
