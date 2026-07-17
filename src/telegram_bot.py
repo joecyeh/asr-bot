@@ -340,7 +340,9 @@ async def _process_audio(
 
         # 3. 準備回覆內容
         output_text = result.formatted_text or result.text
-        lang_info = f"🌐 語言：{result.language}\n" if result.language else ""
+        # 語言代碼轉成使用者看得懂的名稱(輸出經 OpenCC 轉繁,zh 即繁體中文)
+        lang_display = {"zh": "繁體中文"}.get(result.language, result.language)
+        lang_info = f"🌐 語言：{lang_display}\n" if lang_display else ""
 
         # 4. 不論長短，一律以 txt 檔回傳逐字稿
         temp_fd, temp_output = tempfile.mkstemp(suffix=".txt", prefix="transcript_")
