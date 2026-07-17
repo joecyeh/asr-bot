@@ -159,9 +159,9 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """處理 /help 指令。"""
     await update.message.reply_text(
         "📖 使用說明：\n\n"
-        "1️⃣ 直接傳送語音訊息（Voice Message）\n"
-        "2️⃣ 或上傳音訊檔案（Audio / Document）\n"
-        "3️⃣ 等待幾秒鐘，我會回傳逐字稿\n\n"
+        "1️⃣ 按住聊天室的 🎤 麥克風即時錄音，放開送出；\n"
+        "2️⃣ 或按 📎 迴紋針上傳現成的音檔（m4a / mp3 / wav…）\n"
+        "3️⃣ 稍等片刻，我會回傳逐字稿\n\n"
         "🖥️ /status — 查看伺服器 GPU / RAM 狀態與目前模型\n\n"
         "💡 逐字稿一律以 .txt 檔案回傳，並附上語言、音檔時長與處理耗時。"
     )
