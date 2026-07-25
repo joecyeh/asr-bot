@@ -18,7 +18,7 @@ SUPPORTED_ENGINES = ("firered",)
 
 # 獨立環境的基底目錄（FireRed sidecar 與語者/人聲分離的 venv 及權重，
 # 隨專案放在 envs/，gitignored——這是生產依賴，不可刪除）
-_FIRERED_BASE = "/mnt/data/Projects_D/asr_bot/envs"
+_FIRERED_BASE = "/home/user/Projects/asr_bot/envs"
 
 
 @dataclass
