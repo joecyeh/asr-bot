@@ -71,7 +71,7 @@ services:
       TZ: Asia/Taipei
     volumes:
       # 專案本體:程式碼 + .env + envs/(venv_firered、venv_diar、FireRed 權重)
-      - /mnt/data/Projects_D/asr_bot:/mnt/data/Projects_D/asr_bot
+      - /home/user/Projects/asr_bot:/home/user/Projects/asr_bot
       # venv 的 python 是 uv 管理直譯器的 symlink,必須以相同路徑掛入
       - /home/user/.local/share/uv:/home/user/.local/share/uv:ro
       # HF_HOME(.env 指到這裡;pyannote community-1 權重)

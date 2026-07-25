@@ -20,5 +20,5 @@ RUN apt-get update \
 
 ENV PYTHONUNBUFFERED=1
 
-WORKDIR /mnt/data/Projects_D/asr_bot
-CMD ["/mnt/data/Projects_D/asr_bot/.venv/bin/python", "main.py", "--bot"]
+WORKDIR /home/user/Projects/asr_bot
+CMD ["/home/user/Projects/asr_bot/.venv/bin/python", "main.py", "--bot"]
