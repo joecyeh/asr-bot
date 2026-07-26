@@ -39,6 +39,10 @@ class AppConfig:
     asr_engine: str = "firered"
     enable_timestamps: bool = True
 
+    # 音檔時長上限（秒）。整檔解碼進 RAM，超長檔會壓垮 WSL2 記憶體，
+    # bot 在進轉錄佇列前即拒絕；CLI 模式不受此限（本機刻意操作）
+    max_audio_duration_sec: float = 14400.0
+
     # FireRed sidecar 設定（官方需 Python 3.11+，故跑在獨立環境）
     firered_python: str = f"{_FIRERED_BASE}/venv_firered/bin/python"
     firered_code_dir: str = f"{_FIRERED_BASE}/FireRedASR2S/fireredasr2s"
@@ -140,6 +144,14 @@ def _validate_config(config: "AppConfig") -> None:
     ]:
         if not math.isfinite(value) or value < 0:
             raise ValueError(f"環境變數 {name} 必須是非負的有限數值，目前為 {value}")
+    if (
+        not math.isfinite(config.max_audio_duration_sec)
+        or config.max_audio_duration_sec <= 0
+    ):
+        raise ValueError(
+            f"環境變數 MAX_AUDIO_DURATION_SEC 必須是正數，"
+            f"目前為 {config.max_audio_duration_sec}"
+        )
 
 
 def load_config() -> AppConfig:
@@ -160,6 +172,7 @@ def load_config() -> AppConfig:
         telegram_local_dir=os.getenv("TELEGRAM_LOCAL_DIR", "").strip().rstrip("/"),
         asr_engine=os.getenv("ASR_ENGINE", "firered"),
         enable_timestamps=os.getenv("ENABLE_TIMESTAMPS", "true").lower() == "true",
+        max_audio_duration_sec=_env_float("MAX_AUDIO_DURATION_SEC", "14400"),
         firered_python=os.getenv(
             "FIRERED_PYTHON", f"{_FIRERED_BASE}/venv_firered/bin/python"
         ),

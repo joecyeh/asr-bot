@@ -96,6 +96,10 @@ def _load_model() -> None:
 _infer_lock = threading.Lock()
 
 
+class TranscribeInfraError(RuntimeError):
+    """推論基礎設施故障（非「音訊無語音」）。"""
+
+
 def transcribe_path(wav_path: str) -> str:
     """轉錄單一 wav 檔（任意取樣率，內部轉 16k mono int16）。"""
     wave, sr = torchaudio.load(wav_path)
@@ -115,7 +119,14 @@ def transcribe_path(wav_path: str) -> str:
             # 不可回空字串——基礎設施故障不能偽裝成「無語音」
             torch.cuda.empty_cache()
             res = MODEL.transcribe(["utt"], [[SR, chunk]])
-    return res[0].get("text", "") if res else ""
+    if not res:
+        # FireRed runtime 把推論例外（含 OOM 與位置編碼溢位,實測 210s
+        # 音訊即觸發）一律吞成空列表;正常推論含靜音每個 utterance 必有
+        # 一筆結果 → 空列表必為基礎設施故障,不可偽裝成「無語音」
+        raise TranscribeInfraError(
+            "模型回傳空結果列表（推論例外被 runtime 吞掉,詳見 sidecar log）"
+        )
+    return res[0].get("text", "")
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -153,6 +164,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._reply(400, {"error": f"file not found: {path}"})
                 return
             self._reply(200, {"text": transcribe_path(path)})
+        except TranscribeInfraError as e:
+            print(f"[sidecar] 基礎設施故障：{e}", flush=True)
+            self._reply(503, {"error": str(e)})
         except Exception as e:  # 單一請求失敗不拖垮 server
             print(f"[sidecar] transcribe 錯誤：{type(e).__name__}: {e}", flush=True)
             self._reply(500, {"error": f"{type(e).__name__}: {e}"})

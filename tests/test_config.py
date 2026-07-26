@@ -78,3 +78,19 @@ def test_appconfig_uses_float32_on_cpu(monkeypatch):
     config = AppConfig()
     assert config.device == "cpu"
     assert config.dtype == torch.float32
+
+
+def test_appconfig_max_audio_duration_default():
+    assert AppConfig().max_audio_duration_sec == 14400.0
+
+
+def test_load_config_reads_max_audio_duration(monkeypatch):
+    monkeypatch.setenv("MAX_AUDIO_DURATION_SEC", "7200")
+    assert load_config().max_audio_duration_sec == 7200.0
+
+
+def test_load_config_rejects_non_positive_max_duration(monkeypatch):
+    for bad in ("0", "-100", "abc"):
+        monkeypatch.setenv("MAX_AUDIO_DURATION_SEC", bad)
+        with pytest.raises(ValueError, match="MAX_AUDIO_DURATION_SEC"):
+            load_config()
