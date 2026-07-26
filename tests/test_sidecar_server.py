@@ -123,3 +123,31 @@ def test_post_normal_result_is_200(server, tiny_wav):
     out = _run_post(server, {"path": tiny_wav})
     assert out["code"] == 200
     assert out["payload"] == {"text": "你好"}
+
+
+def test_gpu_oom_fallback_cleans_up_before_cpu_load(server, monkeypatch):
+    """GPU 載入 OOM → 先離開例外情境清理(gc+empty_cache),再載 CPU 模型。"""
+    import torch
+
+    order = []
+
+    def fake_load(model_dir, use_gpu):
+        order.append(f"load(gpu={use_gpu})")
+        if use_gpu:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+        return "cpu-model"
+
+    monkeypatch.setattr(server, "load_aed_low_ram", fake_load)
+    monkeypatch.setattr(server.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(server.gc, "collect", lambda: order.append("gc"))
+    monkeypatch.setattr(
+        server.torch.cuda, "empty_cache", lambda: order.append("empty_cache")
+    )
+
+    server._load_model()
+
+    assert server.MODEL == "cpu-model"
+    assert server.DEVICE == "cpu"
+    # 清理必須發生在 CPU 載入之前
+    assert order.index("gc") < order.index("load(gpu=False)")
+    assert order.index("empty_cache") < order.index("load(gpu=False)")

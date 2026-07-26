@@ -15,6 +15,7 @@ bot 主行程（Python 3.10）透過 localhost HTTP 呼叫轉錄。
 """
 
 import argparse
+import gc
 import json
 import os
 import sys
@@ -83,11 +84,22 @@ def _load_model() -> None:
     print("[sidecar] 載入 FireRedASR2-AED...", flush=True)
     t0 = time.perf_counter()
     use_gpu = torch.cuda.is_available()
-    try:
-        MODEL = load_aed_low_ram(ARGS.model_dir, use_gpu=use_gpu)
-    except torch.cuda.OutOfMemoryError:
-        print("[sidecar] CUDA OOM，改用 CPU", flush=True)
-        use_gpu = False
+    if use_gpu:
+        try:
+            MODEL = load_aed_low_ram(ARGS.model_dir, use_gpu=True)
+        except torch.cuda.OutOfMemoryError:
+            # 不在 except 內直接載 CPU 模型:此時 traceback 仍握著載到一半
+            # 的 GPU 模型,兩份權重同時佔記憶體,7GB WSL RAM 會被 OOM-kill
+            print(
+                "[sidecar] CUDA OOM，清理後改用 CPU（推論將大幅變慢，"
+                "請檢查 VRAM 佔用）",
+                flush=True,
+            )
+            use_gpu = False
+    if not use_gpu:
+        gc.collect()  # 先讓失敗載入的殘骸離開 traceback 並回收
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         MODEL = load_aed_low_ram(ARGS.model_dir, use_gpu=False)
     DEVICE = "cuda:0" if use_gpu else "cpu"
     print(f"[sidecar] 模型就緒（{DEVICE}，{time.perf_counter() - t0:.1f}s）", flush=True)

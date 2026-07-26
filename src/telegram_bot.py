@@ -300,16 +300,18 @@ async def _process_audio(
         )
         return
 
-    # 通知使用者正在處理
-    processing_msg = await update.message.reply_text(
-        "⏳ 正在處理音訊，請稍候..."
-    )
-
+    processing_msg = None
     temp_input = None
     temp_output = None
     shared_src = None  # 自架 local mode 下 server 寫進共享目錄的原始檔
 
     try:
+        # 通知使用者正在處理（放 try 內：限流/網路抖動時走統一錯誤回報,
+        # 不會靜默失敗讓使用者以為 bot 沒反應）
+        processing_msg = await update.message.reply_text(
+            "⏳ 正在處理音訊，請稍候..."
+        )
+
         # 1. 下載檔案
         file = await context.bot.get_file(file_id)
         suffix = ".ogg"  # 預設（Telegram voice 通常是 ogg）
@@ -391,10 +393,15 @@ async def _process_audio(
         logger.error(f"處理音訊時發生錯誤：{e}", exc_info=True)
         try:
             # 詳細錯誤只留在伺服器日誌，避免內部路徑等資訊外洩給使用者
-            await processing_msg.edit_text(
+            user_msg = (
                 "❌ 處理音訊時發生錯誤，請稍後再試，"
                 "或確認檔案是否為有效的音訊格式。"
             )
+            if processing_msg:
+                await processing_msg.edit_text(user_msg)
+            else:
+                # 「處理中」提示本身發送失敗:改直接回覆
+                await update.message.reply_text(user_msg)
         except Exception:
             pass
 
@@ -415,6 +422,8 @@ async def _process_audio(
 
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """處理語音訊息。"""
+    if update.message is None or update.effective_user is None:
+        return  # channel_post 等非私訊 update:無授權主體,直接忽略
     logger = _get_logger()
     logger.info(f"收到語音訊息，來自使用者 {update.effective_user.id}")
     voice = update.message.voice
@@ -426,6 +435,8 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """處理音訊檔案。"""
+    if update.message is None or update.effective_user is None:
+        return  # channel_post 等非私訊 update:無授權主體,直接忽略
     logger = _get_logger()
     audio = update.message.audio
 
@@ -447,6 +458,8 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """處理文件上傳（音訊格式）。"""
+    if update.message is None or update.effective_user is None:
+        return  # channel_post 等非私訊 update:無授權主體,直接忽略
     logger = _get_logger()
     doc = update.message.document
 
@@ -467,6 +480,13 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     await _process_audio(
         update, context, doc.file_id,
         file_name=doc.file_name, file_size=doc.file_size,
+    )
+
+
+async def handle_error(update, context) -> None:
+    """全域 error handler:漏出 handler 的例外進自家日誌,而非只進 PTB 內部 logger。"""
+    _get_logger().error(
+        f"未攔截的 handler 例外：{context.error}", exc_info=context.error
     )
 
 
@@ -541,6 +561,9 @@ def create_bot(model, config: AppConfig) -> Application:
         logger.info(f"使用自架 Bot API server：{base}（檔案上限 {_LOCAL_API_MAX_FILE_MB}MB）")
 
     app = builder.build()
+
+    # 漏出個別 handler 的例外(如「處理中」訊息發送失敗)進自家日誌
+    app.add_error_handler(handle_error)
 
     # 註冊指令處理器
     app.add_handler(CommandHandler("start", cmd_start))

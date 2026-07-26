@@ -52,6 +52,7 @@ def _format_transcript_with_timestamps(
     text: str,
     time_stamps: list,
     include_speakers: bool = False,
+    include_timestamps: bool = True,
 ) -> str:
     """
     將轉錄文字與時間戳記合併為格式化文字。
@@ -60,23 +61,28 @@ def _format_transcript_with_timestamps(
         text: 原始轉錄文字。
         time_stamps: 時間戳記列表（ASRSegment）。
         include_speakers: 是否在輸出中包含語者標籤。
+        include_timestamps: 是否在輸出中包含時間區間
+            （語者路徑在 ENABLE_TIMESTAMPS=false 時仍需語者標籤與標記行）。
 
     Returns:
-        str: 帶時間戳的格式化文字。
+        str: 格式化文字。
     """
     if not time_stamps:
         return text
 
     result_parts = []
     for ts in time_stamps:
-        start = _format_time(ts.start_time)
-        end = _format_time(ts.end_time)
-        time_range = f"[{start} - {end}]"
-
+        prefix_parts = []
         if include_speakers and ts.speaker:
-            result_parts.append(f"[{ts.speaker}] {time_range}  {ts.text}")
+            prefix_parts.append(f"[{ts.speaker}]")
+        if include_timestamps:
+            start = _format_time(ts.start_time)
+            end = _format_time(ts.end_time)
+            prefix_parts.append(f"[{start} - {end}]")
+        if prefix_parts:
+            result_parts.append(f"{' '.join(prefix_parts)}  {ts.text}")
         else:
-            result_parts.append(f"{time_range}  {ts.text}")
+            result_parts.append(ts.text)
 
     return "\n".join(result_parts)
 
@@ -499,9 +505,10 @@ def _transcribe_with_diarization(
         f"偵測語言：{detected_language}"
     )
 
-    # 格式化（含語者標籤）
+    # 格式化（含語者標籤；時間區間依 ENABLE_TIMESTAMPS）
     formatted_text = _format_transcript_with_timestamps(
-        merged_text, all_time_stamps, include_speakers=True
+        merged_text, all_time_stamps, include_speakers=True,
+        include_timestamps=config.enable_timestamps,
     )
     logger.info(f"已產生帶語者標籤的逐字稿，共 {len(all_time_stamps)} 個標記")
 
@@ -594,8 +601,11 @@ def _transcribe_with_vad(
         )
 
         if result is None:
-            # 不靜默吞掉：保留時間戳與標記（微段除外）
+            # 不靜默吞掉：保留時間戳與標記（微段除外）。
+            # 標記也要進純文字——關閉時間戳時輸出走 result.text,
+            # 只進 time_stamps 的標記會無聲蒸發
             if seg.duration_sec >= _MARK_MIN_DURATION_SEC:
+                all_text_parts.append(_UNRECOGNIZED_MARK)
                 all_time_stamps.append(
                     ASRSegment(
                         text=_UNRECOGNIZED_MARK,

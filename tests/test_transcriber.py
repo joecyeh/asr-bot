@@ -283,3 +283,57 @@ def test_vad_empty_both_reports_no_speech(monkeypatch):
     )
     assert result.text == ""
     assert not result.time_stamps
+
+
+def test_unrecognized_marker_survives_without_timestamps(monkeypatch, tmp_path):
+    """關閉時間戳時,「無法辨識」標記仍須出現在輸出文字,不得無聲蒸發。"""
+    import src.vad as vad_mod
+
+    monkeypatch.setattr(
+        vad_mod, "detect_speech_segments",
+        lambda *a, **k: [SpeechSegment(0.0, 5.0), SpeechSegment(6.0, 9.0)],
+    )
+    seg_file = tmp_path / "s.wav"
+    seg_file.write_bytes(b"x")
+    monkeypatch.setattr(vad_mod, "extract_segment", lambda *a, **k: str(seg_file))
+
+    class SeqModel:
+        def __init__(self):
+            self.calls = 0
+
+        def transcribe(self, *a, **k):
+            self.calls += 1
+            # 第一段成功;第二段(含增益重試)一律空白 → 失敗標記
+            text = "你好" if self.calls == 1 else ""
+            return [ASRResult(text=text, language="zh")]
+
+    config = AppConfig(enable_timestamps=False)
+    result = transcriber._transcribe_with_vad(SeqModel(), "x.wav", config)
+    out = result.formatted_text or result.text
+    assert "你好" in out
+    assert "無法辨識" in out
+
+
+def test_diarization_respects_timestamps_flag(monkeypatch, tmp_path):
+    """語者路徑在 enable_timestamps=False 時不得印時間區間,語者標籤保留。"""
+    import src.vad as vad_mod
+
+    seg_file = tmp_path / "s.wav"
+    seg_file.write_bytes(b"x")
+    monkeypatch.setattr(vad_mod, "extract_segment", lambda *a, **k: str(seg_file))
+
+    speaker_segs = [transcriber.SpeakerSegment("Speaker 1", 0.0, 5.0)]
+    model = FakeModel(results=[ASRResult(text="哈囉", language="zh")])
+
+    off = transcriber._transcribe_with_diarization(
+        model, "x.wav", AppConfig(enable_timestamps=False), speaker_segs
+    )
+    assert "Speaker 1" in off.formatted_text
+    assert "哈囉" in off.formatted_text
+    assert "[00:" not in off.formatted_text  # 不得出現時間區間
+
+    on = transcriber._transcribe_with_diarization(
+        FakeModel(results=[ASRResult(text="哈囉", language="zh")]),
+        "x.wav", AppConfig(enable_timestamps=True), speaker_segs,
+    )
+    assert "[00:00" in on.formatted_text  # 開啟時維持原行為
