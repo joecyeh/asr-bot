@@ -25,6 +25,10 @@
   - [x] 紅:config 預設 14400/覆蓋/非正數報錯;5 小時檔被拒且訊息含上限;
         None 放行
   - [x] 綠:`src/config.py` + `src/telegram_bot.py`
+- [x] 2.7 轉檔改 ffmpeg 串流（specs/transcription D5,2026-07-26 實測後追加）
+  - [x] 紅:4 小時檔轉檔被 OOM 擊殺（實測 exit 137,峰值 4.8GB）
+  - [x] 綠:convert_to_wav / convert_to_wav_hq 直呼 ffmpeg 串流;
+        格式等價測試 + 4 小時重測峰值常數級
 
 ## 批次一:純缺陷（TDD,無 spec）
 

@@ -22,7 +22,8 @@
 
 ## What Changes（行為變更）
 
-- **transcription**：語者段落送辨識前強制長度上限（沿用
+- **transcription**：轉檔改 ffmpeg 串流（RAM 峰值與檔長脫鉤;整檔載入
+  實測 4 小時檔在 7.6GB WSL2 被 OOM 擊殺）;語者段落送辨識前強制長度上限（沿用
   `vad_max_segment_duration_sec`，超長段均分拆分、繼承語者）；
   災難門檻改用「絕對值與比例取小」；混音 VAD 全空且有原音時無條件回退原音。
 - **sidecar**：空結果列表視為基礎設施故障回 503，不再偽裝成「無語音」的
