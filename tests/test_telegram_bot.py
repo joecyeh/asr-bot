@@ -233,3 +233,55 @@ def test_duration_limit_message_respects_config(monkeypatch):
     config = AppConfig(max_audio_duration_sec=60.0)
     assert tb._duration_limit_message(61.0, config) is not None
     assert tb._duration_limit_message(59.0, config) is None
+
+
+def test_handlers_ignore_updates_without_message_or_user():
+    """channel_post 等非私訊 update(message/effective_user 為 None)不得炸例外。"""
+    import src.telegram_bot as tb
+
+    class _Upd:
+        message = None
+        effective_user = None
+
+    for handler in (tb.handle_voice, tb.handle_audio, tb.handle_document):
+        asyncio.run(handler(_Upd(), None))  # 不得拋 AttributeError
+
+
+def test_process_audio_reports_error_when_processing_msg_fails(monkeypatch):
+    """「處理中」提示發送失敗(限流/網路抖動)時不得靜默,要回報錯誤訊息。"""
+    import src.telegram_bot as tb
+    from src.config import AppConfig
+
+    monkeypatch.setattr(tb, "_model", object())
+    monkeypatch.setattr(tb, "_config", AppConfig())
+
+    class _Msg:
+        def __init__(self):
+            self.replies = []
+
+        async def reply_text(self, text, **kw):
+            if not self.replies:
+                self.replies.append("<failed>")
+                raise RuntimeError("flood control")
+            self.replies.append(text)
+
+    class _User:
+        id = 1
+
+    class _Upd:
+        message = _Msg()
+        effective_user = _User()
+
+    upd = _Upd()
+    asyncio.run(tb._process_audio(upd, None, "fid"))  # 不得往外拋
+    assert any("❌" in r for r in upd.message.replies)
+
+
+def test_create_bot_registers_global_error_handler(monkeypatch):
+    """create_bot 必須註冊全域 error handler,漏網例外才會進自家日誌。"""
+    import src.telegram_bot as tb
+    from src.config import AppConfig
+
+    monkeypatch.setattr(tb, "cleanup_stale_temp_files", lambda **k: None)
+    app = tb.create_bot(model=object(), config=AppConfig(telegram_bot_token="123:abc"))
+    assert len(app.error_handlers) >= 1

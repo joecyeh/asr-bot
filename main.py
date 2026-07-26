@@ -26,6 +26,24 @@ from src.asr_model import load_model
 from src.transcriber import transcribe_file
 
 
+def _cleanup_stale_cli_tmp(out_dir: str, max_age_hours: float = 24.0) -> None:
+    """
+    清輸出目錄裡殘留的 .transcript_tmp_*（SIGKILL/斷電時 finally 沒機會跑）。
+
+    cleanup_stale_temp_files 只掃系統暫存目錄,涵蓋不到使用者指定的輸出目錄。
+    """
+    import glob
+    import time
+
+    cutoff = time.time() - max_age_hours * 3600
+    for path in glob.glob(os.path.join(out_dir, ".transcript_tmp_*")):
+        try:
+            if os.path.getmtime(path) < cutoff:
+                os.remove(path)
+        except OSError:
+            pass
+
+
 def run_cli(args):
     """CLI 模式：直接轉錄音檔。"""
     config = load_config()
@@ -54,6 +72,8 @@ def run_cli(args):
         if not os.path.isdir(output_dir):
             logger.error(f"輸出目錄不存在：{output_dir}")
             sys.exit(1)
+        # 上次 CLI 被硬殺時留在輸出目錄的原子寫入暫存檔
+        _cleanup_stale_cli_tmp(output_dir)
 
     # 載入模型
     logger.info(f"ASR 引擎：{config.asr_engine}")

@@ -151,7 +151,14 @@ class FireRedASRModel(ASRModelBase):
                 try:
                     self._proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    pass
+                    # SIGKILL 後仍收不到屍(常見於卡在 GPU 驅動的不可中斷
+                    # 睡眠):行程可能仍佔著 port 與 VRAM。不可靜默——記下
+                    # PID 供人工介入;下次啟動的 port 預檢會擋住共用
+                    self._logger.error(
+                        f"FireRed sidecar(PID {self._proc.pid})SIGKILL 後 "
+                        f"5 秒內未回收,可能仍佔用 port/VRAM;"
+                        f"若後續啟動失敗請手動 kill -9 {self._proc.pid}"
+                    )
         self._proc = None
 
     def _restart(self) -> None:
