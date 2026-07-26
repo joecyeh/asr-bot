@@ -202,3 +202,34 @@ def test_gpu_status_text_handles_missing_nvidia_smi(monkeypatch):
 
     monkeypatch.setattr(tb.subprocess, "run", raise_fnf)
     assert "找不到 nvidia-smi" in tb._gpu_status_text()
+
+
+def test_duration_limit_message_rejects_overlong():
+    """5 小時檔要被擋,訊息含實際時長與上限。"""
+    from src.config import AppConfig
+    import src.telegram_bot as tb
+
+    msg = tb._duration_limit_message(5 * 3600.0, AppConfig())
+    assert msg is not None
+    assert "5.0 小時" in msg
+    assert "4.0 小時" in msg
+
+
+def test_duration_limit_message_passes_normal_and_unknown():
+    """1 小時放行;探測不到時長(None)也放行。"""
+    from src.config import AppConfig
+    import src.telegram_bot as tb
+
+    config = AppConfig()
+    assert tb._duration_limit_message(3600.0, config) is None
+    assert tb._duration_limit_message(None, config) is None
+    assert tb._duration_limit_message(14400.0, config) is None  # 剛好等於上限
+
+
+def test_duration_limit_message_respects_config(monkeypatch):
+    from src.config import AppConfig
+    import src.telegram_bot as tb
+
+    config = AppConfig(max_audio_duration_sec=60.0)
+    assert tb._duration_limit_message(61.0, config) is not None
+    assert tb._duration_limit_message(59.0, config) is None

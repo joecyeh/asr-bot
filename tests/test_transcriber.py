@@ -189,3 +189,97 @@ def test_retry_uses_fallback_wav(monkeypatch, tmp_path):
     )
     assert result.text == "原音聽到了"
     assert used_paths == ["mix.wav", "orig.wav"]
+
+
+def test_transcribe_file_passes_segment_params_to_diarization(monkeypatch):
+    """語者路徑要把 config 的 merge gap / 段長上限傳給 run_diarization。"""
+    captured = {}
+
+    def fake_diar(wav_path, **kwargs):
+        captured.update(kwargs)
+        return [transcriber.SpeakerSegment("Speaker 1", 0.0, 3.0)]
+
+    monkeypatch.setattr(transcriber, "convert_to_wav", lambda p: p)
+    monkeypatch.setattr(transcriber, "run_diarization", fake_diar)
+    monkeypatch.setattr(
+        transcriber,
+        "_transcribe_with_diarization",
+        lambda *a, **k: transcriber.TranscriptResult(text="ok"),
+    )
+
+    config = AppConfig(
+        enable_speaker_labels=True,
+        enable_vocal_separation=False,
+        vad_merge_gap_sec=0.4,
+        vad_max_segment_duration_sec=15.0,
+    )
+    result = transcriber.transcribe_file(FakeModel(), "dummy.wav", config)
+
+    assert result.text == "ok"
+    assert captured["merge_gap_sec"] == 0.4
+    assert captured["max_duration_sec"] == 15.0
+
+
+def test_separation_catastrophic_short_file_total_loss(monkeypatch):
+    """短檔整段被錯殺:損失 20s 雖 <30s 絕對值,仍須按比例觸發回退。"""
+    import src.vad as vad_mod
+
+    class _L:
+        def info(self, *a): pass
+        def warning(self, *a): pass
+
+    def fake_detect(path, **kw):
+        cov = {"mix0.wav": 0.0, "orig20.wav": 20.0}[path]
+        return [SpeechSegment(0.0, cov)] if cov > 0 else []
+
+    monkeypatch.setattr(vad_mod, "detect_speech_segments", fake_detect)
+    assert transcriber._separation_catastrophic("mix0.wav", "orig20.wav", AppConfig(), _L())
+
+
+def test_separation_catastrophic_long_file_unchanged(monkeypatch):
+    """長檔小幅縮減不觸發(維持原行為:損失 20s < 30s)。"""
+    import src.vad as vad_mod
+
+    class _L:
+        def info(self, *a): pass
+        def warning(self, *a): pass
+
+    def fake_detect(path, **kw):
+        cov = {"mix1380.wav": 1380.0, "orig1400.wav": 1400.0}[path]
+        return [SpeechSegment(0.0, cov)]
+
+    monkeypatch.setattr(vad_mod, "detect_speech_segments", fake_detect)
+    assert not transcriber._separation_catastrophic(
+        "mix1380.wav", "orig1400.wav", AppConfig(), _L()
+    )
+
+
+def test_vad_empty_mix_falls_back_to_original(monkeypatch, tmp_path):
+    """混音 VAD 全空且原音在手 → 用原音重跑,不回報「未偵測到語音」。"""
+    import src.vad as vad_mod
+
+    def fake_detect(path, **kw):
+        return [] if path == "mix.wav" else [SpeechSegment(1.0, 3.0)]
+
+    seg_file = tmp_path / "seg.wav"
+    seg_file.write_bytes(b"x")
+    monkeypatch.setattr(vad_mod, "detect_speech_segments", fake_detect)
+    monkeypatch.setattr(vad_mod, "extract_segment", lambda *a, **k: str(seg_file))
+
+    model = FakeModel(results=[ASRResult(text="原音有話", language="zh")])
+    result = transcriber._transcribe_with_vad(
+        model, "mix.wav", AppConfig(), retry_wav="orig.wav"
+    )
+    assert result.text == "原音有話"
+
+
+def test_vad_empty_both_reports_no_speech(monkeypatch):
+    """混音與原音都無語音 → 回空結果(維持原行為)。"""
+    import src.vad as vad_mod
+
+    monkeypatch.setattr(vad_mod, "detect_speech_segments", lambda *a, **k: [])
+    result = transcriber._transcribe_with_vad(
+        FakeModel(), "mix.wav", AppConfig(), retry_wav="orig.wav"
+    )
+    assert result.text == ""
+    assert not result.time_stamps

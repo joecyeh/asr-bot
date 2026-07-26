@@ -144,7 +144,11 @@ def _separation_catastrophic(mix_path: str, orig_path: str, config, logger) -> b
 
     if orig_cov <= 0:
         return False
-    catastrophic = mix_cov < 0.5 * orig_cov and (orig_cov - mix_cov) > 30.0
+    # 絕對門檻與「原音一半」取小:短檔整段被錯殺(如 20s 全滅)也要觸發,
+    # 長檔維持原本 30 秒門檻不變
+    catastrophic = mix_cov < 0.5 * orig_cov and (
+        (orig_cov - mix_cov) > min(30.0, 0.5 * orig_cov)
+    )
     logger.info(
         f"分離品質檢查：VAD 覆蓋 原音 {orig_cov:.0f}s → 混音 {mix_cov:.0f}s"
         f"（{'災難，回退' if catastrophic else '通過'}）"
@@ -384,6 +388,8 @@ def transcribe_file(
                     device=config.device,
                     hf_token=config.hf_token,
                     diar_python=config.diar_python,
+                    merge_gap_sec=config.vad_merge_gap_sec,
+                    max_duration_sec=config.vad_max_segment_duration_sec,
                 )
             except ValueError as e:
                 logger.warning(f"語者標籤功能停用：{e}")
@@ -557,6 +563,12 @@ def _transcribe_with_vad(
         merge_gap_sec=config.vad_merge_gap_sec,
         max_segment_duration_sec=config.vad_max_segment_duration_sec,
     )
+
+    if not segments and retry_wav:
+        # 保險絲:混音 VAD 全空但原音在手 → 整檔改用原音重來。
+        # 無論災難門檻怎麼失誤,「手上有原音卻回報無語音」都不該發生
+        logger.warning("混音 VAD 未偵測到語音，整檔改用原音重跑")
+        return _transcribe_with_vad(model, retry_wav, config, retry_wav=None)
 
     if not segments:
         logger.warning("VAD 未偵測到語音，跳過轉錄")

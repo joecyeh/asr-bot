@@ -118,6 +118,19 @@ def _format_stats_line(
     return "｜".join(parts) + "\n"
 
 
+def _duration_limit_message(duration_sec: float | None, config) -> str | None:
+    """超過時長上限時回拒絕訊息；未超限或探測不到時長（None）回 None。"""
+    limit = config.max_audio_duration_sec if config else 14400.0
+    if duration_sec is None or duration_sec <= limit:
+        return None
+    return (
+        f"⚠️ 音檔長度 {_format_time(duration_sec)}"
+        f"（約 {duration_sec / 3600:.1f} 小時），"
+        f"超過上限 {limit / 3600:.1f} 小時。\n\n"
+        "建議：切成較短的檔案分次上傳，或在主機上以 CLI 模式處理。"
+    )
+
+
 def _get_logger():
     global _config
     level = _config.log_level if _config else "INFO"
@@ -319,8 +332,17 @@ async def _process_audio(
             await file.download_to_drive(temp_input)
         logger.info(f"已下載音訊檔案：{temp_input}（{file_name or 'voice'}）")
 
-        # 取音檔時長（失敗回 None，只影響統計顯示，不中斷流程）
+        # 取音檔時長（失敗回 None，只影響統計顯示與上限檢查，不中斷流程）
         duration_sec = await asyncio.to_thread(_probe_duration_sec, temp_input)
+
+        # 時長上限：整檔解碼進 RAM，超長檔會壓垮記憶體，進轉錄佇列前先擋
+        limit_msg = _duration_limit_message(duration_sec, _config)
+        if limit_msg:
+            logger.warning(
+                f"音檔時長 {duration_sec:.0f}s 超過上限，拒絕轉錄：{file_name or 'voice'}"
+            )
+            await processing_msg.edit_text(limit_msg)
+            return
 
         # 2. 轉錄：丟到 worker thread 執行，避免同步推論卡死 bot 的 event loop
         #    （否則轉錄期間 bot 對所有使用者完全無回應）；lock 讓推論一次一件
