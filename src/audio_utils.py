@@ -5,16 +5,15 @@
 """
 
 import os
+import subprocess
 import tempfile
 from pathlib import Path
-
-from pydub import AudioSegment
 
 from .logger import get_logger
 
 logger = get_logger(__name__)
 
-# 支援的音訊格式（pydub 可處理）
+# 支援的音訊格式（ffmpeg 可處理）
 SUPPORTED_EXTENSIONS = {".m4a", ".mp3", ".ogg", ".oga", ".flac", ".wav", ".wma", ".aac", ".opus"}
 
 
@@ -37,7 +36,7 @@ def convert_to_wav(input_path: str, output_dir: str | None = None) -> str:
     將音訊檔案轉換為 WAV 格式。
 
     如果輸入已是 WAV 格式，直接回傳原路徑。
-    否則使用 pydub（ffmpeg）轉換並存到暫存目錄。
+    否則以 ffmpeg 串流轉換並存到暫存目錄。
 
     Args:
         input_path: 輸入音訊檔案路徑。
@@ -55,12 +54,6 @@ def convert_to_wav(input_path: str, output_dir: str | None = None) -> str:
 
     logger.info(f"正在將音訊轉換為 WAV 格式：{input_path} ({ext})")
 
-    # 讀取音訊
-    audio = AudioSegment.from_file(input_path)
-
-    # 轉換為 mono, 16kHz
-    audio = audio.set_channels(1).set_frame_rate(16000)
-
     # 決定輸出路徑
     if output_dir is None:
         output_dir = tempfile.mkdtemp(prefix="asr_")
@@ -68,9 +61,11 @@ def convert_to_wav(input_path: str, output_dir: str | None = None) -> str:
     stem = Path(input_path).stem
     output_path = os.path.join(output_dir, f"{stem}.wav")
 
-    # 匯出（失敗時不殘留部分寫入的檔案與空暫存目錄）
+    # ffmpeg 串流轉檔（失敗時不殘留部分寫入的檔案與空暫存目錄）。
+    # 不經 pydub:整檔 PCM 進 RAM 的峰值與檔長成正比,
+    # 4 小時 44.1kHz 立體聲實測 4.8GB → WSL2 被 OOM 擊殺
     try:
-        audio.export(output_path, format="wav")
+        _ffmpeg_convert(input_path, output_path, channels=1, rate=16000)
     except Exception:
         if os.path.exists(output_path):
             os.remove(output_path)
@@ -90,13 +85,10 @@ def convert_to_wav_hq(input_path: str) -> str:
     故另走高品質中繼檔。回傳暫存檔路徑，呼叫端負責清理。
     """
     logger.info(f"正在產生高品質中繼 WAV（44.1kHz stereo）：{input_path}")
-    audio = AudioSegment.from_file(input_path)
-    audio = audio.set_channels(2).set_frame_rate(44100)
-
     output_dir = tempfile.mkdtemp(prefix="asr_hq_")
     output_path = os.path.join(output_dir, Path(input_path).stem + "_hq.wav")
     try:
-        audio.export(output_path, format="wav")
+        _ffmpeg_convert(input_path, output_path, channels=2, rate=44100)
     except Exception:
         if os.path.exists(output_path):
             os.remove(output_path)
@@ -104,6 +96,26 @@ def convert_to_wav_hq(input_path: str) -> str:
             os.rmdir(output_dir)
         raise
     return output_path
+
+
+def _ffmpeg_convert(input_path: str, output_path: str, channels: int, rate: int) -> None:
+    """以 ffmpeg 子行程串流轉出 PCM WAV,RAM 用量為常數級、與檔長無關。"""
+    proc = subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-y",
+            "-i", input_path,
+            "-ac", str(channels), "-ar", str(rate),
+            "-c:a", "pcm_s16le",
+            output_path,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"ffmpeg 轉檔失敗（exit {proc.returncode}）："
+            f"{proc.stderr.strip()[-300:]}"
+        )
 
 
 def _validate_wav_output(path: str, expect_duration_sec: float) -> None:
