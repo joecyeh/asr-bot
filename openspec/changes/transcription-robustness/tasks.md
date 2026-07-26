@@ -1,0 +1,49 @@
+# 實作清單（transcription-robustness）
+
+規則:每項先寫測試看它紅、再實作到綠（TDD）。批次二對應 spec 差異;
+批次一為純缺陷修復,正確行為無爭議,不進 spec。
+
+## 批次二:spec 對應項（故障鏈根治）
+
+- [ ] 2.1 語者段落長度上限（specs/transcription D1）
+  - [ ] 紅:單段 600s → 30 段 × 20s、繼承語者、時間連續;21s → 2×10.5s;
+        8s/19.9s 原樣通過
+  - [ ] 綠:`src/diarization.py` 拆分實作（`run_diarization` 回傳前）
+- [ ] 2.2 語者合併參數接上 config（同檔順修,批次一 #8）
+  - [ ] 紅:`VAD_MERGE_GAP_SEC=0.35` 時合併用 0.35 而非預設 0.6
+  - [ ] 綠:把 config 值傳入 `_merge_adjacent_same_speaker`
+- [ ] 2.3 sidecar 空結果 → 503（specs/sidecar D3）
+  - [ ] 紅:`res == []` → 503 + error JSON;`[{"text": ""}]` → 200
+  - [ ] 綠:`sidecar/firered_server.py` transcribe 端點
+- [ ] 2.4 災難門檻比例化（specs/transcription D4-1）
+  - [ ] 紅:orig 20s/mix 0s → 災難;orig 1400s/mix 1380s → 通過
+  - [ ] 綠:`_separation_catastrophic` 公式
+- [ ] 2.5 混音 VAD 全空回退原音（specs/transcription D4-2）
+  - [ ] 紅:mix VAD 空 + retry_wav 有語音 → 用原音出稿;兩邊都空 → 空結果
+  - [ ] 綠:`_transcribe_with_vad` 開頭回退分支
+- [ ] 2.6 時長上限 4 小時（specs/telegram-bot D2）
+  - [ ] 紅:config 預設 14400/覆蓋/非正數報錯;5 小時檔被拒且訊息含上限;
+        None 放行
+  - [ ] 綠:`src/config.py` + `src/telegram_bot.py`
+
+## 批次一:純缺陷（TDD,無 spec）
+
+- [ ] 1.1 「無法辨識」標記在 `enable_timestamps=false` 時仍出現在純文字輸出
+- [ ] 1.2 語者路徑遵守 `enable_timestamps`（false 時不印時間區間）
+- [ ] 1.3 三個 handler 入口先做 None/授權守衛（channel_post 不炸）
+- [ ] 1.4 「處理中」訊息移入 try + `create_bot` 註冊全域 error handler
+- [ ] 1.5 `_terminate_proc` 第二次逾時:記 error log（含 PID）,不靜默
+- [ ] 1.6 sidecar GPU OOM 退 CPU:先離開 except、`gc.collect()` +
+      `empty_cache()` 再載 CPU 模型,並印明確警告
+- [ ] 1.7 CLI 暫存檔命名改為清理樣式可涵蓋（或啟動清理涵蓋輸出目錄）
+- [ ] 1.8 （併入 2.2）
+- [ ] 1.9 假整合測試處置:`test_30s.py`/`test_transcribe.py` 改為
+      pytest 整合測試(音檔路徑走環境變數、無檔案時 skip、斷言文字非空
+      與時間戳單調)
+
+## 收尾
+
+- [ ] 全部測試綠 + 既有 47 測試不退步
+- [ ] 實機驗證:210s 密集語音經 bot 全流程 → 正常逐字稿(不再是低音量標記)
+- [ ] 5 小時假 metadata 檔 → 拒絕訊息
+- [ ] openspec archive(合併後歸檔 change)
