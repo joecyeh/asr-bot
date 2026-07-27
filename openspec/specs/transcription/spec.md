@@ -1,7 +1,8 @@
-# 轉錄管線（transcription）— 差異
+# transcription Specification
 
-## ADDED Requirements
-
+## Purpose
+TBD - created by archiving change transcription-robustness. Update Purpose after archive.
+## Requirements
 ### Requirement: 語者段落長度上限
 
 送入辨識引擎的每一個語者段落長度 SHALL 不超過
@@ -57,13 +58,12 @@
 - WHEN 混音與原音的 VAD 均回傳 0 段
 - THEN 回報「未偵測到語音」（維持現行為）
 
-## MODIFIED Requirements
-
 ### Requirement: 人聲分離品質災難門檻
 
 分離品質災難判定 SHALL 使用
 `mix_cov < 0.5 * orig_cov AND (orig_cov - mix_cov) > min(30.0, 0.5 * orig_cov)`；
-觸發時整檔回退原始音訊。（原絕對值條件 `> 30.0` 使短檔永不觸發。）
+觸發時整檔回退原始音訊。（取代程式碼中原有的絕對值條件 `> 30.0`——
+它使短檔永不觸發;本 change 前無 spec 基線,故以 ADDED 記錄。）
 
 #### Scenario: 短檔整段被錯殺觸發回退
 
@@ -74,3 +74,4 @@
 
 - WHEN 原音 VAD 覆蓋 1400 秒、混音 VAD 覆蓋 1380 秒
 - THEN 不觸發回退（損失 20 < min(30, 700) = 30，與修改前行為一致）
+
