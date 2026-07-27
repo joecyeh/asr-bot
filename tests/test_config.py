@@ -94,3 +94,24 @@ def test_load_config_rejects_non_positive_max_duration(monkeypatch):
         monkeypatch.setenv("MAX_AUDIO_DURATION_SEC", bad)
         with pytest.raises(ValueError, match="MAX_AUDIO_DURATION_SEC"):
             load_config()
+
+
+def test_firered_idle_timeout_defaults_to_twenty_minutes():
+    assert AppConfig().firered_idle_timeout_sec == 1200.0
+
+
+def test_load_config_reads_firered_idle_timeout(monkeypatch):
+    monkeypatch.setenv("FIRERED_IDLE_TIMEOUT_SEC", "600")
+    assert load_config().firered_idle_timeout_sec == 600.0
+
+
+def test_load_config_allows_disabling_firered_idle_timeout(monkeypatch):
+    monkeypatch.setenv("FIRERED_IDLE_TIMEOUT_SEC", "0")
+    assert load_config().firered_idle_timeout_sec == 0.0
+
+
+def test_load_config_rejects_invalid_firered_idle_timeout(monkeypatch):
+    for bad in ("-1", "nan", "abc"):
+        monkeypatch.setenv("FIRERED_IDLE_TIMEOUT_SEC", bad)
+        with pytest.raises(ValueError, match="FIRERED_IDLE_TIMEOUT_SEC"):
+            load_config()
