@@ -26,22 +26,34 @@ from src.asr_model import load_model
 from src.transcriber import transcribe_file
 
 
+# CLI 原子寫入的專屬子目錄:App 自有命名空間 = 所有權明確,
+# 清理絕不觸碰使用者輸出目錄裡任何長得像的檔案
+_CLI_TMP_DIRNAME = ".asr_bot_tmp"
+
+
 def _cleanup_stale_cli_tmp(out_dir: str, max_age_hours: float = 24.0) -> None:
     """
-    清輸出目錄裡殘留的 .transcript_tmp_*（SIGKILL/斷電時 finally 沒機會跑）。
+    清輸出目錄下 App 專屬子目錄裡的超齡殘檔（SIGKILL/斷電時 finally 沒機會跑）。
 
     cleanup_stale_temp_files 只掃系統暫存目錄,涵蓋不到使用者指定的輸出目錄。
     """
     import glob
     import time
 
+    tmp_dir = os.path.join(out_dir, _CLI_TMP_DIRNAME)
+    if not os.path.isdir(tmp_dir):
+        return
     cutoff = time.time() - max_age_hours * 3600
-    for path in glob.glob(os.path.join(out_dir, ".transcript_tmp_*")):
+    for path in glob.glob(os.path.join(tmp_dir, "*")):
         try:
             if os.path.getmtime(path) < cutoff:
                 os.remove(path)
         except OSError:
             pass
+    try:
+        os.rmdir(tmp_dir)  # 空了就收;還有活檔會 OSError,保留
+    except OSError:
+        pass
 
 
 def run_cli(args):
@@ -96,9 +108,12 @@ def run_cli(args):
         import tempfile
 
         tmp_out = None
+        tmp_dir = None
         try:
             out_dir = os.path.dirname(os.path.abspath(args.output))
-            fd, tmp_out = tempfile.mkstemp(dir=out_dir, prefix=".transcript_tmp_")
+            tmp_dir = os.path.join(out_dir, _CLI_TMP_DIRNAME)
+            os.makedirs(tmp_dir, exist_ok=True)
+            fd, tmp_out = tempfile.mkstemp(dir=tmp_dir, prefix="transcript_")
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(output_text)
                 if not output_text.endswith("\n"):
@@ -114,6 +129,11 @@ def run_cli(args):
         finally:
             if tmp_out and os.path.exists(tmp_out):
                 os.remove(tmp_out)
+            if tmp_dir:
+                try:
+                    os.rmdir(tmp_dir)  # 空了就收
+                except OSError:
+                    pass
     else:
         write_console_text(output_text)
 

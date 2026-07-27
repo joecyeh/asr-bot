@@ -127,16 +127,22 @@ def transcribe_path(wav_path: str) -> str:
         try:
             res = MODEL.transcribe(["utt"], [[SR, chunk]])
         except torch.cuda.OutOfMemoryError:
-            # 清快取重試一次;仍 OOM 則往上拋(回 503),
-            # 不可回空字串——基礎設施故障不能偽裝成「無語音」
+            # 特徵抽取階段的 OOM(decode 階段的會被 runtime 吞掉,走下面空列表路徑)
             torch.cuda.empty_cache()
             res = MODEL.transcribe(["utt"], [[SR, chunk]])
+        if not res:
+            # FireRed runtime 把 decode 階段所有例外(含暫態 OOM 與位置編碼
+            # 溢位,實測 210s 觸發)吞成空列表——例外接不到,空列表是唯一症狀。
+            # 清快取重試一次:暫態 OOM 可救回;確定性故障重試仍空 → 503
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            res = MODEL.transcribe(["utt"], [[SR, chunk]])
     if not res:
-        # FireRed runtime 把推論例外（含 OOM 與位置編碼溢位,實測 210s
-        # 音訊即觸發）一律吞成空列表;正常推論含靜音每個 utterance 必有
-        # 一筆結果 → 空列表必為基礎設施故障,不可偽裝成「無語音」
+        # 正常推論含靜音每個 utterance 必有一筆結果 → 重試後仍空
+        # 必為基礎設施故障,不可偽裝成「無語音」的 200 空字串
         raise TranscribeInfraError(
-            "模型回傳空結果列表（推論例外被 runtime 吞掉,詳見 sidecar log）"
+            "模型連續兩次回傳空結果列表（推論例外被 runtime 吞掉,詳見 sidecar log）"
         )
     return res[0].get("text", "")
 

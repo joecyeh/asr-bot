@@ -53,11 +53,16 @@ def server(tmp_path, monkeypatch):
         sys, "argv",
         ["firered_server.py", "--code-dir", str(stub_dir), "--model-dir", str(tmp_path)],
     )
+    # server 模組 import 時會 sys.path.insert(code_dir) 並 import fireredasr2 stub;
+    # teardown 還原兩者,避免 stub 洩漏到其他測試(sys.modules 順序相依陷阱)
+    path_snapshot = list(sys.path)
     spec = importlib.util.spec_from_file_location("firered_server_under_test", _SERVER)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     yield mod
-    sys.modules.pop("firered_server_under_test", None)
+    sys.path[:] = path_snapshot
+    for name in [n for n in sys.modules if n == "fireredasr2" or n.startswith("fireredasr2.")]:
+        sys.modules.pop(name, None)
 
 
 @pytest.fixture
@@ -151,3 +156,28 @@ def test_gpu_oom_fallback_cleans_up_before_cpu_load(server, monkeypatch):
     # 清理必須發生在 CPU 載入之前
     assert order.index("gc") < order.index("load(gpu=False)")
     assert order.index("empty_cache") < order.index("load(gpu=False)")
+
+
+def test_empty_result_retries_with_cache_clear_before_503(server, tiny_wav, monkeypatch):
+    """暫態 OOM 被 runtime 吞成空列表 → 清快取重試一次可救回;不可一次就 503。"""
+    order = []
+
+    class _FlakyModel:
+        calls = 0
+
+        def transcribe(self, uttids, batches):
+            _FlakyModel.calls += 1
+            order.append(f"call{_FlakyModel.calls}")
+            return [] if _FlakyModel.calls == 1 else [{"text": "救回"}]
+
+    monkeypatch.setattr(server.gc, "collect", lambda: order.append("gc"))
+    monkeypatch.setattr(
+        server.torch.cuda, "empty_cache", lambda: order.append("empty_cache")
+    )
+    monkeypatch.setattr(server.torch.cuda, "is_available", lambda: True)
+
+    server.MODEL = _FlakyModel()
+    assert server.transcribe_path(tiny_wav) == "救回"
+    assert _FlakyModel.calls == 2
+    assert order.index("gc") > order.index("call1")
+    assert order.index("gc") < order.index("call2")  # 清理要在兩次呼叫之間

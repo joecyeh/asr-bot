@@ -177,6 +177,11 @@ def _split_overlong(
     炸掉且被上游 runtime 吞成空結果（實測 210s 即觸發）。均分而非固定
     長度切，避免留下畸形微段尾巴。
     """
+    if max_duration_sec <= 0:
+        # 與 vad.py 的 _split_long_segments 語意一致:<=0 = 無上限。
+        # 注意:不拆段會失去 FireRed 200 秒位置編碼上限的保護
+        return segments
+
     out: list[SpeakerSegment] = []
     for seg in segments:
         n = math.ceil(seg.duration_sec / max_duration_sec)

@@ -6,8 +6,7 @@
 # ==========================================
 
 # --- 音訊處理 ---
-# pydub: 處理 mp3、m4a 等格式轉檔（需系統 ffmpeg）
-pydub
+# 格式轉檔直呼系統 ffmpeg/ffprobe(src/audio_utils.py 串流子行程),無 Python 套件
 # torch / torchaudio: VAD 與音訊段落處理（建議依 CUDA 版本安裝，見 README）
 torch
 torchaudio

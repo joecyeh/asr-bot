@@ -36,7 +36,7 @@ def test_real_transcription_end_to_end():
 
     from src.asr_model import load_model
     from src.config import load_config
-    from src.transcriber import transcribe_file
+    from src.transcriber import _UNRECOGNIZED_MARK, transcribe_file
 
     config = load_config()
     model = load_model(config)
@@ -46,9 +46,11 @@ def test_real_transcription_end_to_end():
         if hasattr(model, "close"):
             model.close()
 
-    # 內容:不得空白,不得整份都是失敗標記
+    # 內容:剝掉所有失敗標記後仍須有實質文字——多段全滅
+    # (每段都變標記)也要被抓到,不只擋單一標記
     assert result.text.strip(), "逐字稿不得為空"
-    assert result.text.strip() != "[低音量，無法辨識]"
+    assert result.text.replace(_UNRECOGNIZED_MARK, "").strip(), \
+        "逐字稿不得整份都是失敗標記"
 
     # 時間戳:單調遞增、每段不超過段長上限(+padding 餘裕)
     stamps = result.time_stamps or []
