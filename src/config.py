@@ -48,6 +48,8 @@ class AppConfig:
     firered_code_dir: str = f"{_FIRERED_BASE}/FireRedASR2S/fireredasr2s"
     firered_model_dir: str = f"{_FIRERED_BASE}/pretrained_models/FireRedASR2-AED"
     firered_port: int = 8082
+    # Bot 閒置多久後關閉 sidecar 釋放 VRAM；0 = 永不自動釋放
+    firered_idle_timeout_sec: float = 1200.0
 
     # 人聲分離前處理（Demucs，於 venv_diar 子行程執行）：
     # 從吵雜背景抽出人聲 stem 再送 VAD/ASR，改善小聲＋噪音情境
@@ -152,6 +154,14 @@ def _validate_config(config: "AppConfig") -> None:
             f"環境變數 MAX_AUDIO_DURATION_SEC 必須是正數，"
             f"目前為 {config.max_audio_duration_sec}"
         )
+    if (
+        not math.isfinite(config.firered_idle_timeout_sec)
+        or config.firered_idle_timeout_sec < 0
+    ):
+        raise ValueError(
+            "環境變數 FIRERED_IDLE_TIMEOUT_SEC 必須是非負的有限數值，"
+            f"目前為 {config.firered_idle_timeout_sec}"
+        )
 
 
 def load_config() -> AppConfig:
@@ -183,6 +193,7 @@ def load_config() -> AppConfig:
             "FIRERED_MODEL_DIR", f"{_FIRERED_BASE}/pretrained_models/FireRedASR2-AED"
         ),
         firered_port=_env_int("FIRERED_PORT", "8082"),
+        firered_idle_timeout_sec=_env_float("FIRERED_IDLE_TIMEOUT_SEC", "1200"),
         enable_vocal_separation=os.getenv("ENABLE_VOCAL_SEPARATION", "false").lower() == "true",
         demucs_model=os.getenv("DEMUCS_MODEL", "04573f0d"),
         vocal_mix_ratio=_env_float("VOCAL_MIX_RATIO", "0.8"),
@@ -202,5 +213,4 @@ def load_config() -> AppConfig:
 
     _validate_config(config)
     return config
-
 

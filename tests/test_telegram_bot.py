@@ -687,6 +687,118 @@ def test_cmd_status_shows_head_file_during_download(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_idle_release_closes_model_only_while_holding_transcription_lock(monkeypatch):
+    """逾時且完全無工作時才關 sidecar，close 全程必須受 GPU lock 保護。"""
+
+    class _Model:
+        def __init__(self):
+            self.close_calls = 0
+
+        def close(self):
+            assert tb._transcribe_lock.locked()
+            self.close_calls += 1
+
+    async def immediate_to_thread(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    async def scenario():
+        model = _Model()
+        monkeypatch.setattr(
+            tb, "_config", AppConfig(firered_idle_timeout_sec=1200.0)
+        )
+        monkeypatch.setattr(tb, "_model", model)
+        monkeypatch.setattr(tb, "_transcribe_lock", asyncio.Lock())
+        monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
+        monkeypatch.setattr(tb, "_processing_audio_count", 0)
+        monkeypatch.setattr(tb, "_last_audio_activity_at", 100.0)
+        monkeypatch.setattr(tb, "_model_released_for_idle", False)
+        monkeypatch.setattr(tb, "monotonic", lambda: 1301.0)
+        monkeypatch.setattr(tb.asyncio, "to_thread", immediate_to_thread)
+
+        assert await tb._release_model_if_idle()
+        assert model.close_calls == 1
+        assert tb._model_released_for_idle
+        assert not tb._transcribe_lock.locked()
+
+        # 已釋放後不可每次巡檢都重複 close。
+        assert not await tb._release_model_if_idle()
+        assert model.close_calls == 1
+
+    asyncio.run(scenario())
+
+
+def test_idle_release_skips_any_processing_or_queued_audio(monkeypatch):
+    """下載、前處理、排隊、轉錄或回傳中的任何音檔都必須阻止 idle 釋放。"""
+
+    class _Model:
+        def __init__(self):
+            self.close_calls = 0
+
+        def close(self):
+            self.close_calls += 1
+
+    async def scenario():
+        model = _Model()
+        monkeypatch.setattr(
+            tb, "_config", AppConfig(firered_idle_timeout_sec=1200.0)
+        )
+        monkeypatch.setattr(tb, "_model", model)
+        monkeypatch.setattr(tb, "_transcribe_lock", asyncio.Lock())
+        monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
+        monkeypatch.setattr(tb, "_processing_audio_count", 1)
+        monkeypatch.setattr(tb, "_last_audio_activity_at", 0.0)
+        monkeypatch.setattr(tb, "_model_released_for_idle", False)
+        monkeypatch.setattr(tb, "monotonic", lambda: 9999.0)
+
+        assert not await tb._release_model_if_idle()
+
+        monkeypatch.setattr(tb, "_processing_audio_count", 0)
+        tb._transcription_queue.append(tb._QueuedTranscription("queued.m4a"))
+        assert not await tb._release_model_if_idle()
+        assert model.close_calls == 0
+
+    asyncio.run(scenario())
+
+
+def test_idle_release_rechecks_for_new_audio_after_waiting_for_lock(monkeypatch):
+    """巡檢等 lock 時若有新音檔進來，拿到 lock 後不得依舊關閉模型。"""
+
+    class _Model:
+        def __init__(self):
+            self.close_calls = 0
+
+        def close(self):
+            self.close_calls += 1
+
+    async def scenario():
+        model = _Model()
+        lock = asyncio.Lock()
+        await lock.acquire()
+        monkeypatch.setattr(
+            tb, "_config", AppConfig(firered_idle_timeout_sec=1200.0)
+        )
+        monkeypatch.setattr(tb, "_model", model)
+        monkeypatch.setattr(tb, "_transcribe_lock", lock)
+        monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
+        monkeypatch.setattr(tb, "_processing_audio_count", 0)
+        monkeypatch.setattr(tb, "_last_audio_activity_at", 0.0)
+        monkeypatch.setattr(tb, "_model_released_for_idle", False)
+        monkeypatch.setattr(tb, "monotonic", lambda: 9999.0)
+
+        release_task = asyncio.create_task(tb._release_model_if_idle())
+        await asyncio.sleep(0)
+        assert not release_task.done()
+
+        # 模擬巡檢等待期間，新 handler 已收到並開始處理音檔。
+        monkeypatch.setattr(tb, "_processing_audio_count", 1)
+        lock.release()
+        assert not await release_task
+        assert model.close_calls == 0
+        assert not lock.locked()
+
+    asyncio.run(scenario())
+
+
 def test_duration_limit_message_rejects_overlong():
     """5 小時檔要被擋,訊息含實際時長與上限。"""
     from src.config import AppConfig

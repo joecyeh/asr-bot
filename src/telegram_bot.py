@@ -94,6 +94,10 @@ class _QueuedTranscription:
 # 因此下載可並行，但較晚收到的檔案不會因下載較快而超車。
 _transcription_queue: deque[_QueuedTranscription] = deque()
 _active_transcription_name: str | None = None
+# 從收到音檔到回傳/失敗清理完成都計入，idle 釋放不得只看 GPU lock。
+_processing_audio_count = 0
+_last_audio_activity_at = monotonic()
+_model_released_for_idle = False
 
 
 def _probe_duration_sec(path: str) -> float | None:
@@ -225,6 +229,9 @@ async def _run_transcription_worker(temp_input: str) -> TranscriptResult:
     若取消後立刻離開 `_transcription_slot`，下一件會在前一件仍使用 GPU 時進場。
     因此以 shield 保住 worker，直到它完成後才把取消傳回呼叫端並釋放鎖。
     """
+    global _model_released_for_idle
+    # idle 關閉後，FireRedASRModel.transcribe() 會在 worker 內自動重啟 sidecar。
+    _model_released_for_idle = False
     worker_task = asyncio.create_task(
         asyncio.to_thread(transcribe_file, _model, temp_input, _config)
     )
@@ -411,6 +418,65 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await update.message.reply_text("\n".join(parts))
 
 
+async def _release_model_if_idle() -> bool:
+    """
+    已達 idle timeout 且完全沒有音檔工作時，安全關閉 sidecar 釋放 VRAM。
+
+    先做快速檢查，再取得和推論相同的 lock 後重查一次，避免檢查結束到
+    close 之間剛好有音檔開始。回傳這次是否真的執行了釋放。
+    """
+    global _model_released_for_idle
+
+    config = _config
+    model = _model
+    timeout = config.firered_idle_timeout_sec if config else 0.0
+    if (
+        timeout <= 0
+        or model is None
+        or _model_released_for_idle
+        or _processing_audio_count
+        or _transcription_queue
+        or monotonic() - _last_audio_activity_at < timeout
+    ):
+        return False
+
+    async with _transcribe_lock:
+        # 等 lock 期間可能有新 update 入列；關閉前必須以最新狀態再判斷。
+        if (
+            _model_released_for_idle
+            or _processing_audio_count
+            or _transcription_queue
+            or monotonic() - _last_audio_activity_at < timeout
+        ):
+            return False
+
+        close = getattr(model, "close", None)
+        if not callable(close):
+            return False
+        await asyncio.to_thread(close)
+        _model_released_for_idle = True
+        _get_logger().info(
+            f"Bot 已閒置 {timeout / 60:g} 分鐘，已關閉 FireRed sidecar 釋放 VRAM"
+        )
+        return True
+
+
+async def _model_idle_release_loop() -> None:
+    """定期檢查 FireRed sidecar 是否已符合閒置釋放條件。"""
+    timeout = _config.firered_idle_timeout_sec if _config else 0.0
+    if timeout <= 0:
+        return
+    check_interval = min(60.0, max(1.0, timeout))
+    while True:
+        await asyncio.sleep(check_interval)
+        try:
+            await _release_model_if_idle()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _get_logger().error("閒置釋放 FireRed sidecar 失敗", exc_info=True)
+
+
 async def _process_audio(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -429,7 +495,7 @@ async def _process_audio(
         file_size: 檔案大小（bytes），用於預檢 Bot API 下載上限。
     """
     logger = _get_logger()
-    global _model, _config
+    global _model, _config, _processing_audio_count, _last_audio_activity_at
 
     if _model is None or _config is None:
         await update.message.reply_text("❌ 系統尚未就緒，請稍後再試。")
@@ -462,6 +528,8 @@ async def _process_audio(
     display_name = _display_file_name(file_name)
     queue_entry, ahead = _enqueue_transcription(display_name)
     logger.info(f"加入轉錄佇列：{display_name}（前面 {ahead} 件）")
+    _processing_audio_count += 1
+    _last_audio_activity_at = monotonic()
 
     try:
         # 收件通知依 FIFO 順序逐一送出，避免並發 API 延遲顛倒 2、3 的顯示順序。
@@ -573,6 +641,8 @@ async def _process_audio(
         paths_to_clean = [p for p in [temp_input, temp_output] if p]
         if paths_to_clean:
             cleanup_temp_files(*paths_to_clean)
+        _processing_audio_count -= 1
+        _last_audio_activity_at = monotonic()
 
 
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -664,10 +734,15 @@ def create_bot(model, config: AppConfig) -> Application:
         Application: Telegram Bot Application。
     """
     global _model, _config, _active_transcription_name
+    global _processing_audio_count, _last_audio_activity_at
+    global _model_released_for_idle
     _model = model
     _config = config
     _transcription_queue.clear()
     _active_transcription_name = None
+    _processing_audio_count = 0
+    _last_audio_activity_at = monotonic()
+    _model_released_for_idle = False
 
     logger = get_logger(__name__, config.log_level)
     logger.info("正在建立 Telegram Bot...")
@@ -688,11 +763,16 @@ def create_bot(model, config: AppConfig) -> Application:
         application.bot_data["cleanup_task"] = asyncio.create_task(
             _daily_cleanup_loop()
         )
+        if config.firered_idle_timeout_sec > 0:
+            application.bot_data["model_idle_task"] = asyncio.create_task(
+                _model_idle_release_loop()
+            )
 
-    async def _cancel_daily_cleanup(application: Application) -> None:
-        task = application.bot_data.get("cleanup_task")
-        if task:
-            task.cancel()
+    async def _cancel_background_tasks(application: Application) -> None:
+        for key in ("cleanup_task", "model_idle_task"):
+            task = application.bot_data.get(key)
+            if task:
+                task.cancel()
 
     # concurrent_updates：讓指令/訊息在轉錄期間仍可即時回應
     # （推論本身由 _transcribe_lock 序列化，不會並發吃 GPU）
@@ -701,7 +781,7 @@ def create_bot(model, config: AppConfig) -> Application:
         .token(config.telegram_bot_token)
         .concurrent_updates(True)
         .post_init(_register_commands)
-        .post_shutdown(_cancel_daily_cleanup)
+        .post_shutdown(_cancel_background_tasks)
     )
 
     # 自架 Bot API server：切換 base_url，解除 20MB 下載限制。
