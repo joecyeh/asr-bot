@@ -51,3 +51,16 @@
 - [ ] 實機驗證:210s 密集語音經 bot 全流程 → 正常逐字稿(不再是低音量標記)
 - [ ] 5 小時假 metadata 檔 → 拒絕訊息
 - [ ] openspec archive(合併後歸檔 change)
+
+## 批次三:對抗審查修復(2026-07-27,Fable 4 視角×3 反駁者 + codex xhigh 交叉)
+
+- [x] 3.1 _split_overlong 對 max_duration_sec<=0 加無上限守衛(除以零回歸,雙方命中)
+- [x] 3.2 _ffmpeg_convert 補 timeout 3600s(掛住的 ffmpeg 不再永久佔轉錄鎖)
+- [x] 3.3 轉檔清理改 except BaseException(Ctrl-C 不留部分寫入大檔)
+- [x] 3.4 sidecar 空結果先清快取重試一次再 503(暫態 decode OOM 自癒,雙方命中;
+      spec/design 同步)
+- [x] 3.5 CLI 原子寫入移入 .asr_bot_tmp 專屬子目錄,清理以目錄為所有權邊界
+      (不再可能誤刪使用者同前綴檔案)
+- [x] 3.6 requirements.txt 移除孤兒依賴 pydub
+- [x] 3.7 整合測試斷言改「剝掉標記後仍須有實質文字」+ import 常數(全滅輸出可抓)
+- [x] 3.8 sidecar 測試 fixture 還原 sys.path 並清 fireredasr2 stub 模組

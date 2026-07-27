@@ -74,3 +74,49 @@ def test_convert_to_wav_raises_on_garbage(tmp_path):
     p.write_bytes(b"not audio at all")
     with pytest.raises(Exception):
         convert_to_wav(str(p))
+
+
+def test_ffmpeg_convert_has_timeout(monkeypatch, tmp_path):
+    """轉檔子行程必須帶 timeout,掛住的 ffmpeg 不得永久佔住轉錄鎖。"""
+    import src.audio_utils as au
+
+    captured = {}
+
+    class _P:
+        returncode = 0
+        stderr = ""
+
+    def fake_run(cmd, **kw):
+        captured.update(kw)
+        return _P()
+
+    monkeypatch.setattr(au.subprocess, "run", fake_run)
+    au._ffmpeg_convert("in.m4a", str(tmp_path / "out.wav"), channels=1, rate=16000)
+    assert captured.get("timeout") and captured["timeout"] > 0
+
+
+def test_convert_cleans_partial_output_on_keyboard_interrupt(monkeypatch, tmp_path):
+    """Ctrl-C(KeyboardInterrupt)也要清掉部分寫入的 wav 與空暫存目錄。"""
+    import src.audio_utils as au
+
+    created = {}
+    real_mkdtemp = au.tempfile.mkdtemp
+
+    def spy_mkdtemp(**kw):
+        d = real_mkdtemp(**kw)
+        created["dir"] = d
+        return d
+
+    def fake_convert(inp, outp, channels, rate):
+        with open(outp, "w") as f:
+            f.write("partial")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(au.tempfile, "mkdtemp", spy_mkdtemp)
+    monkeypatch.setattr(au, "_ffmpeg_convert", fake_convert)
+
+    src_file = tmp_path / "a.m4a"
+    src_file.write_bytes(b"x")
+    with pytest.raises(KeyboardInterrupt):
+        au.convert_to_wav(str(src_file))
+    assert not os.path.exists(created["dir"])  # 部分輸出與空目錄都要收掉

@@ -145,3 +145,10 @@ def test_run_diarization_raises_on_runner_failure(monkeypatch, tmp_path):
     monkeypatch.setattr(diar.subprocess, "run", lambda *a, **k: FakeProc())
     with pytest.raises(RuntimeError, match="語者分離子行程失敗"):
         run_diarization("x.wav", hf_token="tok", diar_python=str(fake_python))
+
+
+def test_split_overlong_zero_means_no_split():
+    """max_duration_sec<=0 = 無上限(與 vad.py 語意一致),不得除以零。"""
+    segs = [SpeakerSegment("Speaker 1", 0.0, 600.0)]
+    assert _split_overlong(segs, 0.0) == segs
+    assert _split_overlong(segs, -1.0) == segs

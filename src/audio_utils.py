@@ -66,7 +66,7 @@ def convert_to_wav(input_path: str, output_dir: str | None = None) -> str:
     # 4 小時 44.1kHz 立體聲實測 4.8GB → WSL2 被 OOM 擊殺
     try:
         _ffmpeg_convert(input_path, output_path, channels=1, rate=16000)
-    except Exception:
+    except BaseException:  # 含 KeyboardInterrupt:Ctrl-C 也不留部分寫入的大檔
         if os.path.exists(output_path):
             os.remove(output_path)
         if os.path.basename(output_dir).startswith("asr_") and not os.listdir(output_dir):
@@ -89,13 +89,18 @@ def convert_to_wav_hq(input_path: str) -> str:
     output_path = os.path.join(output_dir, Path(input_path).stem + "_hq.wav")
     try:
         _ffmpeg_convert(input_path, output_path, channels=2, rate=44100)
-    except Exception:
+    except BaseException:  # 含 KeyboardInterrupt:Ctrl-C 也不留部分寫入的大檔
         if os.path.exists(output_path):
             os.remove(output_path)
         if not os.listdir(output_dir):
             os.rmdir(output_dir)
         raise
     return output_path
+
+
+# 轉檔逾時:轉 PCM 遠快於即時(4 小時實測 35 秒),1 小時是超保守上限。
+# 掛住的 ffmpeg(畸形/截斷串流)不得永久佔住轉錄鎖;逾時由 subprocess 收屍
+_FFMPEG_TIMEOUT_SEC = 3600
 
 
 def _ffmpeg_convert(input_path: str, output_path: str, channels: int, rate: int) -> None:
@@ -110,6 +115,7 @@ def _ffmpeg_convert(input_path: str, output_path: str, channels: int, rate: int)
         ],
         capture_output=True,
         text=True,
+        timeout=_FFMPEG_TIMEOUT_SEC,
     )
     if proc.returncode != 0:
         raise RuntimeError(
