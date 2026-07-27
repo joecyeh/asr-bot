@@ -159,197 +159,206 @@ def test_format_stats_line_empty_when_nothing():
     assert tb._format_stats_line(None, None) == ""
 
 
-def test_transcription_slot_reports_queue_position_and_runs_fifo(monkeypatch):
-    """三件同時抵達時要顯示正確前件數，並依序取得轉錄席位。"""
+def test_display_file_name_strips_paths_controls_and_truncates():
+    assert tb._display_file_name(r"C:\audio\meeting.m4a") == "meeting.m4a"
+    assert tb._display_file_name("folder/a\n  b.mp3") == "a b.mp3"
+    assert tb._display_file_name(None) == "voice.ogg"
+    assert tb._display_file_name("x" * 121).endswith("...")
+    assert len(tb._display_file_name("x" * 121)) == 120
+
+
+def test_queue_notices_are_sent_in_fifo_position_order(monkeypatch):
+    """第一則 Telegram API 回覆很慢時，後面的 2/3 也不得搶先顯示。"""
+
+    async def scenario():
+        monkeypatch.setattr(tb, "_queue_notice_lock", asyncio.Lock())
+        monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
+
+        entries = [
+            tb._enqueue_transcription(name)[0]
+            for name in ("A.m4a", "B.m4a", "C.m4a")
+        ]
+        calls = []
+        texts = {}
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+
+        class _Message:
+            def __init__(self, name):
+                self.name = name
+
+            async def reply_text(self, text):
+                calls.append(self.name)
+                texts[self.name] = text
+                if self.name == "A":
+                    first_started.set()
+                    await release_first.wait()
+                return SimpleNamespace(edit_text=None)
+
+        updates = [
+            SimpleNamespace(message=_Message(name))
+            for name in ("A", "B", "C")
+        ]
+
+        first = asyncio.create_task(tb._send_queue_notice(updates[0], entries[0]))
+        await first_started.wait()
+        second = asyncio.create_task(tb._send_queue_notice(updates[1], entries[1]))
+        third = asyncio.create_task(tb._send_queue_notice(updates[2], entries[2]))
+        await asyncio.sleep(0)
+        assert calls == ["A"]
+
+        release_first.set()
+        await asyncio.gather(first, second, third)
+        assert calls == ["A", "B", "C"]
+        assert "正在接收並檢查：A.m4a" in texts["A"]
+        assert "前面還有 1 件" in texts["B"]
+        assert "前面還有 2 件" in texts["C"]
+
+    asyncio.run(scenario())
+
+
+def test_transcription_queue_uses_receive_order_not_ready_order(monkeypatch):
+    """B/C 即使比 A 先完成下載，也必須按收到 update 的 A/B/C 順序轉錄。"""
 
     class _StatusMessage:
         def __init__(self):
             self.edits = []
-            self.edited = asyncio.Event()
 
         async def edit_text(self, text):
             self.edits.append(text)
-            self.edited.set()
 
     async def scenario():
         monkeypatch.setattr(tb, "_transcribe_lock", asyncio.Lock())
-        monkeypatch.setattr(tb, "_transcribe_waiter_count", 0)
+        monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
+        monkeypatch.setattr(tb, "_active_transcription_name", None)
 
+        entries = []
+        ahead_values = []
+        for name in ("A.m4a", "B.m4a", "C.m4a"):
+            entry, ahead = tb._enqueue_transcription(name)
+            entries.append(entry)
+            ahead_values.append(ahead)
+        assert ahead_values == [0, 1, 2]
+        assert entries[0].turn.is_set()
+        assert not entries[1].turn.is_set()
+        assert not entries[2].turn.is_set()
+
+        order = []
         messages = [_StatusMessage() for _ in range(3)]
         entered = [asyncio.Event() for _ in range(3)]
         release = [asyncio.Event() for _ in range(3)]
 
         async def run_one(index):
-            async with tb._transcription_slot(messages[index]):
+            async with tb._transcription_slot(messages[index], entries[index]):
+                order.append(index)
                 entered[index].set()
                 await release[index].wait()
 
-        tasks = [asyncio.create_task(run_one(0))]
+        # 模擬 B/C 小檔先下載好、先抵達 slot。
+        tasks = [
+            asyncio.create_task(run_one(1)),
+            asyncio.create_task(run_one(2)),
+        ]
+        await asyncio.sleep(0)
+        assert not entered[1].is_set()
+        assert not entered[2].is_set()
+
+        tasks.append(asyncio.create_task(run_one(0)))
         await entered[0].wait()
-
-        tasks.append(asyncio.create_task(run_one(1)))
-        await messages[1].edited.wait()
-        tasks.append(asyncio.create_task(run_one(2)))
-        await messages[2].edited.wait()
-
-        assert messages[0].edits == ["🎙️ 正在轉錄音訊，請稍候..."]
-        assert "前面還有 1 件" in messages[1].edits[0]
-        assert "前面還有 2 件" in messages[2].edits[0]
+        assert tb._active_transcription_name == "A.m4a"
+        assert messages[0].edits == ["🎙️ 正在轉錄：A.m4a\n請稍候..."]
 
         release[0].set()
         await entered[1].wait()
-        assert messages[1].edits[-1] == "🎙️ 正在轉錄音訊，請稍候..."
+        assert tb._active_transcription_name == "B.m4a"
+        assert messages[1].edits == ["🎙️ 正在轉錄：B.m4a\n請稍候..."]
 
         release[1].set()
         await entered[2].wait()
-        assert messages[2].edits[-1] == "🎙️ 正在轉錄音訊，請稍候..."
+        assert tb._active_transcription_name == "C.m4a"
+        assert messages[2].edits == ["🎙️ 正在轉錄：C.m4a\n請稍候..."]
 
         release[2].set()
         await asyncio.gather(*tasks)
-        assert tb._transcribe_waiter_count == 0
+        assert order == [0, 1, 2]
+        assert not tb._transcription_queue
+        assert tb._active_transcription_name is None
         assert not tb._transcribe_lock.locked()
 
     asyncio.run(scenario())
 
 
 def test_transcription_slot_notice_failure_still_processes_audio(monkeypatch):
-    """排隊提示送失敗是非核心 UI 錯誤，不得丟棄已下載的音檔。"""
+    """轉錄狀態 edit 失敗是非核心 UI 錯誤，不得丟棄已下載的音檔。"""
 
     class _StatusMessage:
-        def __init__(self, fail=False):
-            self.fail = fail
-            self.attempted = asyncio.Event()
-
         async def edit_text(self, text):
-            self.attempted.set()
-            if self.fail:
-                raise RuntimeError("telegram unavailable")
+            raise RuntimeError("telegram unavailable")
 
     async def scenario():
         monkeypatch.setattr(tb, "_transcribe_lock", asyncio.Lock())
-        monkeypatch.setattr(tb, "_transcribe_waiter_count", 0)
+        monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
+        monkeypatch.setattr(tb, "_active_transcription_name", None)
+        entry, _ = tb._enqueue_transcription("meeting.m4a")
 
-        failed_msg = _StatusMessage(fail=True)
-        entered = asyncio.Event()
-
-        async def queued_job():
-            async with tb._transcription_slot(failed_msg):
-                entered.set()
-
-        async with tb._transcription_slot(_StatusMessage()):
-            task = asyncio.create_task(queued_job())
-            await failed_msg.attempted.wait()
-            assert tb._transcribe_waiter_count == 1
+        entered = False
+        async with tb._transcription_slot(_StatusMessage(), entry):
+            entered = True
             assert tb._transcribe_lock.locked()
 
-        await task
-        assert entered.is_set()
-        assert tb._transcribe_waiter_count == 0
+        assert entered
+        assert not tb._transcription_queue
+        assert tb._active_transcription_name is None
         assert not tb._transcribe_lock.locked()
 
     asyncio.run(scenario())
 
 
-def test_transcription_slot_does_not_double_count_acquired_slow_notice(monkeypatch):
-    """等待者已拿到鎖但排隊提示仍在傳送時，不得同時算成持鎖者和等待者。"""
+def test_failed_head_before_transcription_wakes_next_entry(monkeypatch):
+    """下載/格式檢查失敗的隊首移除後，後一件不可永久卡住。"""
+    async def scenario():
+        monkeypatch.setattr(tb, "_transcribe_lock", asyncio.Lock())
+        monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
+        monkeypatch.setattr(tb, "_active_transcription_name", None)
+        first, _ = tb._enqueue_transcription("bad.m4a")
+        second, _ = tb._enqueue_transcription("good.m4a")
+        assert not second.turn.is_set()
+
+        tb._finish_queue_entry(first)
+        assert second.turn.is_set()
+        assert list(tb._transcription_queue) == [second]
+
+    asyncio.run(scenario())
+
+
+def test_transcription_slot_cancelled_while_waiting_removes_entry(monkeypatch):
+    """等待 FIFO 輪次時取消 handler，必須移除自己且不可阻塞後續。"""
 
     class _StatusMessage:
-        def __init__(self, block_first=False):
-            self.block_first = block_first
-            self.edits = []
-            self.first_edit_started = asyncio.Event()
-            self.allow_first_edit = asyncio.Event()
-
         async def edit_text(self, text):
-            self.edits.append(text)
-            self.first_edit_started.set()
-            if self.block_first and len(self.edits) == 1:
-                await self.allow_first_edit.wait()
+            pass
 
     async def scenario():
         monkeypatch.setattr(tb, "_transcribe_lock", asyncio.Lock())
-        monkeypatch.setattr(tb, "_transcribe_waiter_count", 0)
-
-        # 模擬目前正在轉錄的 A。
-        await tb._transcribe_lock.acquire()
-
-        b_msg = _StatusMessage(block_first=True)
-        b_entered = asyncio.Event()
-        b_release = asyncio.Event()
-
-        async def run_b():
-            async with tb._transcription_slot(b_msg):
-                b_entered.set()
-                await b_release.wait()
-
-        b_task = asyncio.create_task(run_b())
-        await b_msg.first_edit_started.wait()
-        assert tb._transcribe_waiter_count == 1
-
-        # A 完成；B 的 acquire task 先拿到鎖，但它的 Telegram 排隊提示仍卡住。
-        tb._transcribe_lock.release()
-        while tb._transcribe_waiter_count:
-            await asyncio.sleep(0)
-        assert tb._transcribe_lock.locked()
-
-        c_msg = _StatusMessage()
-        c_entered = asyncio.Event()
-
-        async def run_c():
-            async with tb._transcription_slot(c_msg):
-                c_entered.set()
-
-        c_task = asyncio.create_task(run_c())
-        await c_msg.first_edit_started.wait()
-        assert "前面還有 1 件" in c_msg.edits[0]
-
-        b_msg.allow_first_edit.set()
-        await b_entered.wait()
-        b_release.set()
-        await asyncio.gather(b_task, c_task)
-        assert c_entered.is_set()
-        assert tb._transcribe_waiter_count == 0
-        assert not tb._transcribe_lock.locked()
-
-    asyncio.run(scenario())
-
-
-def test_transcription_slot_cancelled_after_acquire_releases_lock(monkeypatch):
-    """背景 waiter 已拿到鎖但狀態更新仍卡住時，取消 handler 也必須釋放鎖。"""
-
-    class _BlockingMessage:
-        def __init__(self):
-            self.started = asyncio.Event()
-            self.release = asyncio.Event()
-
-        async def edit_text(self, text):
-            self.started.set()
-            await self.release.wait()
-
-    async def scenario():
-        monkeypatch.setattr(tb, "_transcribe_lock", asyncio.Lock())
-        monkeypatch.setattr(tb, "_transcribe_waiter_count", 0)
-
-        await tb._transcribe_lock.acquire()  # 模擬 A 正在轉錄
-        message = _BlockingMessage()
+        monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
+        monkeypatch.setattr(tb, "_active_transcription_name", None)
+        first, _ = tb._enqueue_transcription("first.m4a")
+        second, _ = tb._enqueue_transcription("second.m4a")
 
         async def queued_job():
-            async with tb._transcription_slot(message):
+            async with tb._transcription_slot(_StatusMessage(), second):
                 raise AssertionError("取消後不得進入轉錄")
 
         task = asyncio.create_task(queued_job())
-        await message.started.wait()
-        tb._transcribe_lock.release()  # 背景 acquire task 取得鎖
-        while tb._transcribe_waiter_count:
-            await asyncio.sleep(0)
-        assert tb._transcribe_lock.locked()
-
+        await asyncio.sleep(0)
         task.cancel()
         import pytest
 
         with pytest.raises(asyncio.CancelledError):
             await task
-        assert tb._transcribe_waiter_count == 0
+        assert list(tb._transcription_queue) == [first]
+        tb._finish_queue_entry(first)
+        assert not tb._transcription_queue
         assert not tb._transcribe_lock.locked()
 
     asyncio.run(scenario())
@@ -374,8 +383,10 @@ def test_process_audio_total_elapsed_includes_download_and_queue(monkeypatch):
         def __init__(self):
             self.sent = _FakeSentMessage()
             self.documents = []
+            self.replies = []
 
         async def reply_text(self, text, **kwargs):
+            self.replies.append(text)
             return self.sent
 
         async def reply_document(self, document, filename, caption):
@@ -391,7 +402,9 @@ def test_process_audio_total_elapsed_includes_download_and_queue(monkeypatch):
         monkeypatch.setattr(tb, "_model", object())
         monkeypatch.setattr(tb, "_config", AppConfig())
         monkeypatch.setattr(tb, "_transcribe_lock", asyncio.Lock())
-        monkeypatch.setattr(tb, "_transcribe_waiter_count", 0)
+        monkeypatch.setattr(tb, "_queue_notice_lock", asyncio.Lock())
+        monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
+        monkeypatch.setattr(tb, "_active_transcription_name", None)
         monkeypatch.setattr(tb.asyncio, "to_thread", immediate_to_thread)
         monkeypatch.setattr(tb, "_probe_duration_sec", lambda path: 12.0)
         monkeypatch.setattr(
@@ -416,7 +429,8 @@ def test_process_audio_total_elapsed_includes_download_and_queue(monkeypatch):
             effective_user=SimpleNamespace(id=42),
         )
         context = SimpleNamespace(bot=_Bot())
-        await tb._transcribe_lock.acquire()  # 模擬前面已有一件正在轉錄
+        first_entry, _ = tb._enqueue_transcription("first.m4a")
+        await tb._transcribe_lock.acquire()  # 模擬 first_entry 正在轉錄
         process_task = asyncio.create_task(
             tb._process_audio(
                 update,
@@ -426,17 +440,19 @@ def test_process_audio_total_elapsed_includes_download_and_queue(monkeypatch):
                 file_size=5,
             )
         )
-        while not update.message.sent.edits:
+        while clock[0] < 150.0:
             await asyncio.sleep(0)
 
-        assert "前面還有 1 件" in update.message.sent.edits[0]
+        assert "前面還有 1 件" in update.message.replies[0]
         clock[0] = 200.0  # 排隊等待 50 秒後才輪到
         tb._transcribe_lock.release()
+        tb._finish_queue_entry(first_entry)
         await process_task
 
         assert update.message.documents == ["meeting_逐字稿.txt"]
-        assert update.message.sent.edits[1] == "🎙️ 正在轉錄音訊，請稍候..."
+        assert update.message.sent.edits[0] == "🎙️ 正在轉錄：meeting.m4a\n請稍候..."
         assert "⏱️ 總處理耗時：125 秒" in update.message.sent.edits[-1]
+        assert not tb._transcription_queue
 
     asyncio.run(scenario())
 
@@ -451,7 +467,8 @@ def test_cancelled_handler_keeps_gpu_slot_until_worker_finishes(monkeypatch):
 
     async def scenario():
         monkeypatch.setattr(tb, "_transcribe_lock", asyncio.Lock())
-        monkeypatch.setattr(tb, "_transcribe_waiter_count", 0)
+        monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
+        monkeypatch.setattr(tb, "_active_transcription_name", None)
         monkeypatch.setattr(tb, "_model", object())
         monkeypatch.setattr(tb, "_config", AppConfig())
 
@@ -470,12 +487,16 @@ def test_cancelled_handler_keeps_gpu_slot_until_worker_finishes(monkeypatch):
 
         monkeypatch.setattr(tb.asyncio, "to_thread", blocking_to_thread)
 
+        first_entry, _ = tb._enqueue_transcription("first.m4a")
+
         async def first_job():
-            async with tb._transcription_slot(_StatusMessage()):
+            async with tb._transcription_slot(_StatusMessage(), first_entry):
                 await tb._run_transcription_worker("first.m4a")
 
+        second_entry = None
+
         async def second_job():
-            async with tb._transcription_slot(_StatusMessage()):
+            async with tb._transcription_slot(_StatusMessage(), second_entry):
                 order.append("second-entered")
                 second_entered.set()
 
@@ -485,6 +506,7 @@ def test_cancelled_handler_keeps_gpu_slot_until_worker_finishes(monkeypatch):
         await asyncio.sleep(0)
         first.cancel()  # 模擬 shutdown 的重複 cancellation
 
+        second_entry, _ = tb._enqueue_transcription("second.m4a")
         second = asyncio.create_task(second_job())
         await asyncio.sleep(0)
         assert not first.done()
@@ -500,7 +522,8 @@ def test_cancelled_handler_keeps_gpu_slot_until_worker_finishes(monkeypatch):
 
         assert worker_finished.is_set()
         assert order == ["worker-finished", "second-entered"]
-        assert tb._transcribe_waiter_count == 0
+        assert not tb._transcription_queue
+        assert tb._active_transcription_name is None
         assert not tb._transcribe_lock.locked()
 
     asyncio.run(scenario())
@@ -604,6 +627,66 @@ def test_gpu_status_text_handles_missing_nvidia_smi(monkeypatch):
     assert "找不到 nvidia-smi" in tb._gpu_status_text()
 
 
+def test_cmd_status_shows_active_file_and_waiting_count(monkeypatch):
+    """轉錄中要顯示目前檔名，並只把其餘 entry 算成等待件數。"""
+
+    async def immediate_to_thread(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    async def scenario():
+        queue = tb.deque()
+        for name in ("active.m4a", "next.mp3", "last.wav"):
+            queue.append(tb._QueuedTranscription(name))
+
+        monkeypatch.setattr(tb, "_config", AppConfig())
+        monkeypatch.setattr(tb, "_transcription_queue", queue)
+        monkeypatch.setattr(tb, "_active_transcription_name", "active.m4a")
+        monkeypatch.setattr(tb.asyncio, "to_thread", immediate_to_thread)
+        monkeypatch.setattr(tb, "_gpu_status_text", lambda: "GPU OK")
+        monkeypatch.setattr(tb, "_ram_status_text", lambda: "RAM OK")
+
+        update = _fake_update()
+        await tb.cmd_status(update, None)
+        text = update.message.replies[-1]
+        assert "🔴 轉錄中" in text
+        assert "🎧 目前檔案：active.m4a" in text
+        assert "📚 等待中：2 件" in text
+        assert "GPU OK" in text
+        assert "RAM OK" in text
+
+    asyncio.run(scenario())
+
+
+def test_cmd_status_shows_head_file_during_download(monkeypatch):
+    """隊首尚在下載/檢查時要顯示準備中的檔名，而不是誤報閒置。"""
+
+    async def immediate_to_thread(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    async def scenario():
+        queue = tb.deque(
+            [
+                tb._QueuedTranscription("downloading.m4a"),
+                tb._QueuedTranscription("queued.mp3"),
+            ]
+        )
+        monkeypatch.setattr(tb, "_config", AppConfig())
+        monkeypatch.setattr(tb, "_transcription_queue", queue)
+        monkeypatch.setattr(tb, "_active_transcription_name", None)
+        monkeypatch.setattr(tb.asyncio, "to_thread", immediate_to_thread)
+        monkeypatch.setattr(tb, "_gpu_status_text", lambda: "GPU OK")
+        monkeypatch.setattr(tb, "_ram_status_text", lambda: "")
+
+        update = _fake_update()
+        await tb.cmd_status(update, None)
+        text = update.message.replies[-1]
+        assert "🟡 準備轉錄" in text
+        assert "🎧 目前檔案：downloading.m4a" in text
+        assert "📚 等待中：1 件" in text
+
+    asyncio.run(scenario())
+
+
 def test_duration_limit_message_rejects_overlong():
     """5 小時檔要被擋,訊息含實際時長與上限。"""
     from src.config import AppConfig
@@ -648,12 +731,14 @@ def test_handlers_ignore_updates_without_message_or_user():
 
 
 def test_process_audio_reports_error_when_processing_msg_fails(monkeypatch):
-    """「處理中」提示發送失敗(限流/網路抖動)時不得靜默,要回報錯誤訊息。"""
+    """收件提示失敗時要回報錯誤，且不可留下堵住後續的 queue entry。"""
     import src.telegram_bot as tb
     from src.config import AppConfig
 
     monkeypatch.setattr(tb, "_model", object())
     monkeypatch.setattr(tb, "_config", AppConfig())
+    monkeypatch.setattr(tb, "_queue_notice_lock", asyncio.Lock())
+    monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
 
     class _Msg:
         def __init__(self):
@@ -675,6 +760,7 @@ def test_process_audio_reports_error_when_processing_msg_fails(monkeypatch):
     upd = _Upd()
     asyncio.run(tb._process_audio(upd, None, "fid"))  # 不得往外拋
     assert any("❌" in r for r in upd.message.replies)
+    assert not tb._transcription_queue
 
 
 def test_create_bot_registers_global_error_handler(monkeypatch):
@@ -683,5 +769,13 @@ def test_create_bot_registers_global_error_handler(monkeypatch):
     from src.config import AppConfig
 
     monkeypatch.setattr(tb, "cleanup_stale_temp_files", lambda **k: None)
+    monkeypatch.setattr(
+        tb,
+        "_transcription_queue",
+        tb.deque([tb._QueuedTranscription("stale.m4a")]),
+    )
+    monkeypatch.setattr(tb, "_active_transcription_name", "stale.m4a")
     app = tb.create_bot(model=object(), config=AppConfig(telegram_bot_token="123:abc"))
     assert len(app.error_handlers) >= 1
+    assert not tb._transcription_queue
+    assert tb._active_transcription_name is None

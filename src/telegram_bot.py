@@ -9,7 +9,9 @@ import os
 import shutil
 import subprocess
 import tempfile
+from collections import deque
 from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass, field
 from time import monotonic
 
 import torch
@@ -73,11 +75,25 @@ def _resolve_local_file_path(file_path: str | None) -> str | None:
         )
     return host_path
 
-# 序列化 ASR 推論，避免多使用者同時觸發 GPU OOM
+# 序列化 ASR 推論，避免多使用者同時觸發 GPU OOM。
 _transcribe_lock = asyncio.Lock()
-# 正在等待上面這把鎖的請求數（不含目前正在轉錄的那一件）。
-# 只在 asyncio event loop thread 內修改，不需要另一把同步鎖。
-_transcribe_waiter_count = 0
+# 收件通知也序列化，避免 Telegram API 回應速度讓「前面 3 件」顯示在
+# 「前面 2 件」之前。這把鎖只包短暫的 reply_text，不包下載或轉錄。
+_queue_notice_lock = asyncio.Lock()
+
+
+@dataclass(eq=False)
+class _QueuedTranscription:
+    """收到 update 時立即保留的 FIFO 轉錄位置。"""
+
+    display_name: str
+    turn: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+# entry 從收到 update 起留在 deque，直到轉錄結束或請求提早失敗/取消。
+# 因此下載可並行，但較晚收到的檔案不會因下載較快而超車。
+_transcription_queue: deque[_QueuedTranscription] = deque()
+_active_transcription_name: str | None = None
 
 
 def _probe_duration_sec(path: str) -> float | None:
@@ -130,75 +146,75 @@ async def _edit_transcription_status(processing_msg, text: str) -> None:
         _get_logger().warning(f"更新轉錄狀態失敗，仍繼續處理音檔：{e}")
 
 
+def _display_file_name(file_name: str | None) -> str:
+    """產生適合 Telegram 狀態訊息的短檔名，移除路徑與控制字元。"""
+    name = (file_name or "voice.ogg").replace("\\", "/").rsplit("/", 1)[-1]
+    name = " ".join(name.split()) or "voice.ogg"
+    return name if len(name) <= 120 else name[:117] + "..."
+
+
+def _enqueue_transcription(display_name: str) -> tuple[_QueuedTranscription, int]:
+    """按 handler 收到 update 的順序入列，回傳 entry 與加入當下的前件數。"""
+    entry = _QueuedTranscription(display_name=display_name)
+    ahead = len(_transcription_queue)
+    _transcription_queue.append(entry)
+    if ahead == 0:
+        entry.turn.set()
+    return entry, ahead
+
+
+def _finish_queue_entry(entry: _QueuedTranscription) -> None:
+    """安全移除 entry；若它是隊首，立即喚醒下一件。可重複呼叫。"""
+    try:
+        was_head = _transcription_queue[0] is entry
+        _transcription_queue.remove(entry)
+    except (IndexError, ValueError):
+        return
+    if was_head and _transcription_queue:
+        _transcription_queue[0].turn.set()
+
+
+async def _send_queue_notice(update: Update, entry: _QueuedTranscription):
+    """依入列順序送出收件通知，回傳後續可 edit 的 Telegram message。"""
+    async with _queue_notice_lock:
+        # 前一件若在等待通知期間已被拒絕/取消，採送出當下的實際位置。
+        ahead = list(_transcription_queue).index(entry)
+        if ahead:
+            notice = (
+                f"⏳ 已加入轉錄佇列：{entry.display_name}\n"
+                f"前面還有 {ahead} 件。"
+            )
+        else:
+            notice = f"⏳ 正在接收並檢查：{entry.display_name}\n請稍候..."
+        return await update.message.reply_text(notice)
+
+
 @asynccontextmanager
-async def _transcription_slot(processing_msg):
+async def _transcription_slot(processing_msg, entry: _QueuedTranscription):
     """
-    依抵達順序取得唯一的 ASR 轉錄席位，並更新使用者看得到的佇列狀態。
+    等候 entry 成為隊首，再取得唯一的 ASR 轉錄席位。
 
-    `asyncio.Lock` 保證等待者依序取得鎖；額外計數只用來顯示加入當下
-    前面還有幾件。排隊提示送出期間就先建立 acquire task，避免 Telegram
-    API 回應速度改變原本的排隊順序。
+    FIFO entry 在下載前就建立，所以實際轉錄順序不受檔案大小或下載速度影響。
+    lock 保留為第二層保險；正常時上一件釋放 lock 後才會喚醒下一個 entry。
     """
-    global _transcribe_waiter_count
-
-    ahead = int(_transcribe_lock.locked()) + _transcribe_waiter_count
+    global _active_transcription_name
     acquired = False
 
-    if ahead:
-        _transcribe_waiter_count += 1
-        acquire_task = None
-        registered_as_waiter = True
-
-        async def _acquire_registered_waiter():
-            """取得或取消鎖時立刻移出等待計數，避免已持鎖者仍被重複計入。"""
-            nonlocal registered_as_waiter
-            global _transcribe_waiter_count
-            try:
-                return await _transcribe_lock.acquire()
-            finally:
-                if registered_as_waiter:
-                    _transcribe_waiter_count -= 1
-                    registered_as_waiter = False
-
-        try:
-            # 先註冊 lock waiter，佇列順序不受 edit_text 網路延遲影響。
-            acquire_task = asyncio.create_task(_acquire_registered_waiter())
-            await _edit_transcription_status(
-                processing_msg,
-                f"⏳ 已加入轉錄佇列，前面還有 {ahead} 件，請稍候..."
-            )
-            await acquire_task
-            acquired = True
-        except BaseException:
-            # handler 被取消時，不可在背景偷拿鎖或永久卡住。
-            if acquire_task is not None:
-                if acquire_task.done() and not acquire_task.cancelled():
-                    with suppress(BaseException):
-                        acquired = bool(acquire_task.result())
-                else:
-                    acquire_task.cancel()
-                    with suppress(asyncio.CancelledError):
-                        await acquire_task
-            if acquired:
-                _transcribe_lock.release()
-            raise
-        finally:
-            # create_task 本身若失敗，巢狀 coroutine 沒機會執行 finally。
-            if registered_as_waiter:
-                _transcribe_waiter_count -= 1
-                registered_as_waiter = False
-    else:
+    try:
+        await entry.turn.wait()
         await _transcribe_lock.acquire()
         acquired = True
-
-    try:
+        _active_transcription_name = entry.display_name
         await _edit_transcription_status(
-            processing_msg, "🎙️ 正在轉錄音訊，請稍候..."
+            processing_msg,
+            f"🎙️ 正在轉錄：{entry.display_name}\n請稍候...",
         )
         yield
     finally:
         if acquired:
+            _active_transcription_name = None
             _transcribe_lock.release()
+        _finish_queue_entry(entry)
 
 
 async def _run_transcription_worker(temp_input: str) -> TranscriptResult:
@@ -295,7 +311,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "1️⃣ 按住聊天室的 🎤 麥克風即時錄音，放開送出；\n"
         "2️⃣ 或按 📎 迴紋針上傳現成的音檔（m4a / mp3 / wav…）\n"
         "3️⃣ 稍等片刻，我會回傳逐字稿\n\n"
-        "🖥️ /status — 查看伺服器 GPU / RAM 狀態與目前模型\n\n"
+        "🖥️ /status — 查看目前檔案、等待件數與 GPU / RAM 狀態\n\n"
         "💡 逐字稿一律以 .txt 檔案回傳，並附上語言、音檔時長與"
         "包含排隊等待的總處理耗時。"
     )
@@ -305,7 +321,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 BOT_COMMANDS = [
     ("start", "顯示歡迎訊息與功能簡介"),
     ("help", "顯示使用說明"),
-    ("status", "查看伺服器 GPU / RAM 狀態"),
+    ("status", "查看目前檔案、佇列與 GPU / RAM"),
 ]
 
 
@@ -369,10 +385,27 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     ram_text = await asyncio.to_thread(_ram_status_text)
 
     engine = _config.asr_engine if _config else "(未知)"
-    busy = _transcribe_lock.locked()
-    state = "🔴 轉錄中" if busy else "🟢 閒置"
+    active_name = _active_transcription_name
+    queue_size = len(_transcription_queue)
 
-    parts = [f"🤖 模型：{engine}｜{state}", gpu_text]
+    if active_name:
+        state = "🔴 轉錄中"
+        work_text = f"🎧 目前檔案：{active_name}"
+        waiting = max(0, queue_size - 1)
+    elif queue_size:
+        state = "🟡 準備轉錄"
+        work_text = f"🎧 目前檔案：{_transcription_queue[0].display_name}"
+        waiting = max(0, queue_size - 1)
+    else:
+        state = "🟢 閒置"
+        work_text = ""
+        waiting = 0
+
+    parts = [f"🤖 模型：{engine}｜{state}"]
+    if work_text:
+        parts.append(work_text)
+        parts.append(f"📚 等待中：{waiting} 件")
+    parts.append(gpu_text)
     if ram_text:
         parts.append(ram_text)
     await update.message.reply_text("\n".join(parts))
@@ -426,13 +459,13 @@ async def _process_audio(
     temp_output = None
     shared_src = None  # 自架 local mode 下 server 寫進共享目錄的原始檔
     process_start = monotonic()
+    display_name = _display_file_name(file_name)
+    queue_entry, ahead = _enqueue_transcription(display_name)
+    logger.info(f"加入轉錄佇列：{display_name}（前面 {ahead} 件）")
 
     try:
-        # 通知使用者正在處理（放 try 內：限流/網路抖動時走統一錯誤回報,
-        # 不會靜默失敗讓使用者以為 bot 沒反應）
-        processing_msg = await update.message.reply_text(
-            "⏳ 正在接收並檢查音訊，請稍候..."
-        )
+        # 收件通知依 FIFO 順序逐一送出，避免並發 API 延遲顛倒 2、3 的顯示順序。
+        processing_msg = await _send_queue_notice(update, queue_entry)
 
         # 1. 下載檔案
         file = await context.bot.get_file(file_id)
@@ -470,7 +503,7 @@ async def _process_audio(
 
         # 2. 轉錄：丟到 worker thread 執行，避免同步推論卡死 bot 的 event loop
         #    （否則轉錄期間 bot 對所有使用者完全無回應）；lock 讓推論一次一件
-        async with _transcription_slot(processing_msg):
+        async with _transcription_slot(processing_msg, queue_entry):
             result = await _run_transcription_worker(temp_input)
 
         if not result.text.strip() and not (result.formatted_text or "").strip():
@@ -526,6 +559,8 @@ async def _process_audio(
             pass
 
     finally:
+        # 下載/格式/時長檢查等若在進 slot 前失敗，也不能永久堵住後續 FIFO。
+        _finish_queue_entry(queue_entry)
         # 清除共享目錄的原始檔（同一檔案重傳時 server 會自動重新下載，無副作用）
         if shared_src:
             try:
@@ -628,10 +663,11 @@ def create_bot(model, config: AppConfig) -> Application:
     Returns:
         Application: Telegram Bot Application。
     """
-    global _model, _config, _transcribe_waiter_count
+    global _model, _config, _active_transcription_name
     _model = model
     _config = config
-    _transcribe_waiter_count = 0
+    _transcription_queue.clear()
+    _active_transcription_name = None
 
     logger = get_logger(__name__, config.log_level)
     logger.info("正在建立 Telegram Bot...")
