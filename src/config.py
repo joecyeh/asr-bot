@@ -17,8 +17,11 @@ from dotenv import load_dotenv
 SUPPORTED_ENGINES = ("firered",)
 
 # 獨立環境的基底目錄（FireRed sidecar 與語者/人聲分離的 venv 及權重，
-# 隨專案放在 envs/，gitignored——這是生產依賴，不可刪除）
-_FIRERED_BASE = "/home/user/Projects/asr_bot/envs"
+# 隨專案放在 envs/，gitignored——這是生產依賴，不可刪除）。
+# 由本檔案位置推導專案根目錄，容器內以相同絕對路徑掛載故同樣成立
+_FIRERED_BASE = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "envs"
+)
 
 
 @dataclass
