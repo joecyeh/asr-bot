@@ -5,8 +5,10 @@ pytest 不會收集,且只要不拋例外就印 PASSED,連文字非空都不驗�
 
 預設 SKIP(要 GPU、FireRed 權重與真實音檔),明確要求才跑:
 
-  ASR_INTEGRATION=1 ASR_IT_AUDIO=/path/to/audio.m4a \\
+  ASR_INTEGRATION=1 ASR_TEST_AUDIO=/path/to/audio.m4a \\
       .venv/bin/python -m pytest tests/test_integration_real_audio.py -s
+
+測試音檔請自備(建議 ≥3 分鐘、含多段語音的中文錄音),不隨 repo 提供。
 
 注意:會啟動自己的 sidecar;與運行中的 bot 同機時請先停 bot,
 或設 FIRERED_PORT 避開 8082。
@@ -23,14 +25,10 @@ pytestmark = pytest.mark.skipif(
     reason="整合測試需 ASR_INTEGRATION=1（真模型 + 真音檔 + GPU）",
 )
 
-_DEFAULT_AUDIO = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "data", "clips_5min", "sample_5min.m4a",
-)
-
-
 def test_real_transcription_end_to_end():
-    audio = os.getenv("ASR_IT_AUDIO", _DEFAULT_AUDIO)
+    audio = os.getenv("ASR_TEST_AUDIO", "")
+    if not audio:
+        pytest.skip("未設定 ASR_TEST_AUDIO（指向 ≥3 分鐘的真實語音檔）")
     if not os.path.isfile(audio):
         pytest.skip(f"測試音檔不存在：{audio}")
 

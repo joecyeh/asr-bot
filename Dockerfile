@@ -20,5 +20,7 @@ RUN apt-get update \
 
 ENV PYTHONUNBUFFERED=1
 
-WORKDIR /home/user/Projects/asr_bot
-CMD ["/home/user/Projects/asr_bot/.venv/bin/python", "main.py", "--bot"]
+# 工作目錄由 docker-compose.yml 的 working_dir 覆蓋為專案的絕對路徑
+# (與主機相同),CMD 的相對路徑因此解析到掛載進來的 .venv
+WORKDIR /app
+CMD ["./.venv/bin/python", "main.py", "--bot"]

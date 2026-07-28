@@ -9,6 +9,8 @@
 # - .env 填好(TELEGRAM_BOT_TOKEN、TELEGRAM_API_ID/HASH、TELEGRAM_LOCAL_DIR 等)
 # - Docker Desktop + NVIDIA GPU 支援(WSL2 內 `docker run --gpus all` 可用)
 # - 主機上已建好 envs/ 環境與 .venv(容器直接掛載使用,見 Dockerfile 說明)
+# - 必須在專案根目錄執行 docker compose(路徑以 ${PWD} 推導,
+#   「主機與容器同一絕對路徑」的掛載策略見 Dockerfile 說明)
 #
 # 注意:asr-bot 容器與主機端 `python main.py --bot` 不能同時跑
 # (兩個 getUpdates 輪詢會互搶)。
@@ -19,8 +21,9 @@ services:
     container_name: asr-bot-telegram-api
     restart: unless-stopped
     # 以主機使用者的 uid 執行(預設 entrypoint 會切到容器內使用者,
-    # 寫出的檔案 600/messagebus,bot 讀不到共享目錄的音檔)
-    user: "1000:1000"
+    # 寫出的檔案 600/messagebus,bot 讀不到共享目錄的音檔)。
+    # 主機 uid/gid 非 1000 時以 HOST_UID/HOST_GID 環境變數覆蓋
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     entrypoint: []
     command:
       - telegram-bot-api
@@ -60,24 +63,27 @@ services:
     init: true
     # sidecar 收尾(terminate→wait→kill)需要一點時間
     stop_grace_period: 30s
-    user: "1000:1000"
+    user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
+    # CMD 的相對路徑(./.venv/bin/python)以此為基準,見 Dockerfile
+    working_dir: ${PWD}
     environment:
       # 走 compose 內部網路連 API server,覆蓋 .env 的 localhost:8081
       # (config.py 的 load_dotenv 不會覆蓋既有環境變數,所以這裡優先)
       TELEGRAM_API_BASE_URL: http://telegram-bot-api:8081
       # 容器內沒有真正的 home,指回主機 home 讓 ~/.cache 掛載生效
-      HOME: /home/user
+      # (:? 守衛:HOME 未設時直接報錯,不渲染出錯誤的根目錄掛載)
+      HOME: ${HOME:?HOME must be set}
       # log 時間戳用本地時區(映像內裝了 tzdata)
       TZ: Asia/Taipei
     volumes:
       # 專案本體:程式碼 + .env + envs/(venv_firered、venv_diar、FireRed 權重)
-      - /home/user/Projects/asr_bot:/home/user/Projects/asr_bot
+      - ${PWD}:${PWD}
       # venv 的 python 是 uv 管理直譯器的 symlink,必須以相同路徑掛入
-      - /home/user/.local/share/uv:/home/user/.local/share/uv:ro
-      # HF_HOME(.env 指到這裡;pyannote community-1 權重)
-      - /mnt/data/HF_Models:/mnt/data/HF_Models
+      - ${HOME}/.local/share/uv:${HOME}/.local/share/uv:ro
+      # HF_HOME(pyannote community-1 權重;.env 有設就用,沒設用預設快取)
+      - ${HF_HOME:-${HOME}/.cache/huggingface}:${HF_HOME:-${HOME}/.cache/huggingface}
       # torch hub 快取(Demucs htdemucs_ft 權重)
-      - /home/user/.cache:/home/user/.cache
+      - ${HOME}/.cache:${HOME}/.cache
       # 與 telegram-bot-api 的共享下載目錄:路徑轉換後 bot 以主機路徑讀檔,
       # 容器內必須看到同一路徑
       - ${TELEGRAM_LOCAL_DIR}:${TELEGRAM_LOCAL_DIR}
