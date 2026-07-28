@@ -167,6 +167,7 @@ docker compose logs -f asr-bot
 
 ## 📜 授權
 
+- **本專案程式碼**:MIT(見 [LICENSE](LICENSE))
 - **FireRedASR2-AED**:Apache 2.0([FireRedTeam/FireRedASR2-AED](https://huggingface.co/FireRedTeam/FireRedASR2-AED))
 - **pyannote/speaker-diarization-community-1**:CC-BY-4.0(需接受條款)
 - **Demucs**:MIT
