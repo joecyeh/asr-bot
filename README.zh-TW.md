@@ -1,6 +1,6 @@
 # 🎙️ ASR Bot — 語音轉文字工具
 
-[English](README.md) | **繁體中文**
+[![lang-en](https://img.shields.io/badge/lang-en-lightgrey.svg)](README.md) [![lang-zh--TW](https://img.shields.io/badge/lang-zh--TW-red.svg)](README.zh-TW.md)
 
 針對**台灣國語日常對話**(人聲偏小、背景吵雜、長錄音)最佳化的語音轉文字工具:
 **FireRedASR2-AED** 轉錄引擎(sidecar 架構)、**Demucs 人聲分離**前處理、**Silero VAD** 切段、**pyannote community-1** 語者標籤,提供 **CLI** 與 **Telegram Bot** 兩種使用方式。

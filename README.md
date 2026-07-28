@@ -1,6 +1,6 @@
 # 🎙️ ASR Bot — Speech-to-Text Tool
 
-**English** | [繁體中文](README.zh-TW.md)
+[![lang-en](https://img.shields.io/badge/lang-en-red.svg)](README.md) [![lang-zh--TW](https://img.shields.io/badge/lang-zh--TW-lightgrey.svg)](README.zh-TW.md)
 
 A speech-to-text tool optimized for **everyday Taiwanese-Mandarin conversation** (quiet voices, noisy backgrounds, long recordings): the **FireRedASR2-AED** transcription engine (sidecar architecture), **Demucs vocal separation** pre-processing, **Silero VAD** segmentation, and **pyannote community-1** speaker labels — usable both as a **CLI** and as a **Telegram Bot**.
 
