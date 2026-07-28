@@ -1,173 +1,180 @@
-# 🎙️ ASR Bot — 語音轉文字工具
+# 🎙️ ASR Bot — Speech-to-Text Tool
 
-針對**台灣國語日常對話**(人聲偏小、背景吵雜、長錄音)最佳化的語音轉文字工具:
-**FireRedASR2-AED** 轉錄引擎(sidecar 架構)、**Demucs 人聲分離**前處理、**Silero VAD** 切段、**pyannote community-1** 語者標籤,提供 **CLI** 與 **Telegram Bot** 兩種使用方式。
+**English** | [繁體中文](README.zh-TW.md)
 
-> 引擎選型依據:2026-07 以真實錄音對四引擎(Breeze-ASR-25/26、SenseVoice-Small、FireRedASR2-AED)實測,
-> FireRed 在準確度、幻覺率、速度的綜合表現最佳(報告:`docs/asr_engine_comparison*.html`)。
-> 多引擎版本保留於 git tag **`multi-engine-final`**。
+A speech-to-text tool optimized for **everyday Taiwanese-Mandarin conversation** (quiet voices, noisy backgrounds, long recordings): the **FireRedASR2-AED** transcription engine (sidecar architecture), **Demucs vocal separation** pre-processing, **Silero VAD** segmentation, and **pyannote community-1** speaker labels — usable both as a **CLI** and as a **Telegram Bot**.
 
----
-
-## ✨ 特色
-
-- **FireRedASR2-AED 轉錄**:大陸方言/口音基準 SOTA 的工業級模型,幻覺趨近零、RTF ~0.03(1 小時錄音約 2 分鐘);輸出經 OpenCC `s2twp` 轉台灣正體
-- **Sidecar 架構**:FireRed 官方需 Python 3.11+,模型跑在獨立環境,bot 透過 localhost HTTP 呼叫 — 主環境依賴不受影響
-- **人聲分離(可選)**:Demucs 從吵雜背景抽出人聲 stem 再進辨識,改善小聲＋噪音情境
-- **語者標籤(可選)**:pyannote community-1(獨立環境),exclusive diarization 與轉錄時間戳精準對齊,同語者微段自動合併
-- **VAD 前處理**:Silero VAD 靜音切段(threshold 可調,適合小聲人聲),超長語音在靜音處智慧切分
-- **穩健性**:幻覺迴圈過濾器、空白段增益重試、無法辨識段落標記(不靜默遺失)、暫存檔全生命週期清理
-- **Telegram Bot**:自架 Bot API server 解除 20MB 限制(上限 2GB)、使用者白名單、`/status` 查看 GPU/RAM、逐字稿一律以 .txt 檔回傳(附時長與耗時)
+> Engine selection rationale: in July 2026 four engines (Breeze-ASR-25/26, SenseVoice-Small, FireRedASR2-AED)
+> were benchmarked on real recordings; FireRed came out best overall on accuracy, hallucination rate and
+> speed (reports: `docs/asr_engine_comparison*.html`).
+> The multi-engine version is preserved at git tag **`multi-engine-final`**.
 
 ---
 
-## 🔄 處理流程
+## ✨ Features
+
+- **FireRedASR2-AED transcription**: an industrial-grade model with SOTA results on Mainland-Chinese dialect/accent benchmarks, near-zero hallucination, RTF ~0.03 (about 2 minutes for a 1-hour recording); output converted to Taiwan Traditional Chinese via OpenCC `s2twp`
+- **Sidecar architecture**: FireRed officially requires Python 3.11+, so the model runs in an isolated environment and the bot calls it over localhost HTTP — main-environment dependencies are unaffected
+- **Vocal separation (optional)**: Demucs extracts the vocal stem from noisy backgrounds before recognition, improving quiet-voice + noise scenarios
+- **Speaker labels (optional)**: pyannote community-1 (isolated environment), exclusive diarization precisely aligned with transcription timestamps, adjacent same-speaker micro-segments merged automatically
+- **VAD pre-processing**: Silero VAD silence-based segmentation (tunable threshold, suited to quiet voices), with overlong speech split intelligently at silence
+- **Robustness**: hallucination-loop filter, gain-boost retry for blank segments, explicit markers for unrecognizable segments (nothing silently lost), full-lifecycle temp-file cleanup
+- **Telegram Bot**: self-hosted Bot API server lifts the 20MB limit (up to 2GB), user whitelist, `/status` for GPU/RAM, transcripts always returned as .txt files (with duration and processing-time stats)
+
+---
+
+## 🔄 Processing Pipeline
 
 ```mermaid
 flowchart TD
-    Audio(["音訊檔案 (m4a/mp3/ogg/...)"]) --> Wav["轉換為 mono 16kHz WAV"]
-    Wav --> CheckSep{"人聲分離?(可選)"}
-    CheckSep -- "是" --> Demucs["Demucs 抽出人聲 stem(venv_diar 子行程)"]
+    Audio(["Audio file (m4a/mp3/ogg/...)"]) --> Wav["Convert to mono 16kHz WAV"]
+    Wav --> CheckSep{"Vocal separation? (optional)"}
+    CheckSep -- "yes" --> Demucs["Demucs vocal stem extraction (venv_diar subprocess)"]
     Demucs --> CheckDia
-    CheckSep -- "否" --> CheckDia{"語者標籤?(可選)"}
+    CheckSep -- "no" --> CheckDia{"Speaker labels? (optional)"}
 
-    CheckDia -- "是" --> Dia["pyannote community-1 語者分離(venv_diar 子行程)"]
-    Dia --> Merge["同語者相鄰微段合併(≤0.6s gap, ≤20s)"]
-    Merge --> DiaASR["逐段送 FireRed sidecar 轉錄"]
-    DiaASR --> OutDia(["[Speaker N] [MM:SS - MM:SS] 文字"])
+    CheckDia -- "yes" --> Dia["pyannote community-1 diarization (venv_diar subprocess)"]
+    Dia --> Merge["Merge adjacent same-speaker micro-segments (≤0.6s gap, ≤20s)"]
+    Merge --> DiaASR["Transcribe each segment via FireRed sidecar"]
+    DiaASR --> OutDia(["[Speaker N] [MM:SS - MM:SS] text"])
 
-    CheckDia -- "否" --> Vad["Silero VAD 靜音切段"]
-    Vad --> VadASR["逐段送 FireRed sidecar 轉錄"]
-    VadASR --> OutNormal(["[MM:SS - MM:SS] 文字"])
+    CheckDia -- "no" --> Vad["Silero VAD silence-based segmentation"]
+    Vad --> VadASR["Transcribe each segment via FireRed sidecar"]
+    VadASR --> OutNormal(["[MM:SS - MM:SS] text"])
 
-    DiaASR -.-> Retry["空白/幻覺段:增益+加寬 padding 重試,仍無果標記[低音量]"]
+    DiaASR -.-> Retry["Blank/hallucinated segments: retry with gain + widened padding; mark [low volume] if still empty"]
     VadASR -.-> Retry
 ```
 
 ---
 
-## 📋 系統需求
+## 📋 Requirements
 
-- **主環境**:Python 3.10+、CUDA GPU(建議 8GB+)、FFmpeg
-- **FireRed sidecar 環境**:Python 3.11+、torch 2.7+(獨立 venv)
-- **語者分離/人聲分離環境**:Python 3.11、pyannote.audio 4.x + demucs(獨立 venv,可共用)
-- WSL2 使用者:各環境的資料目錄置於 ext4;7GB RAM 亦可運行(FireRed 以 mmap+bf16 低記憶體載入)
+- **Main environment**: Python 3.10+, CUDA GPU (8GB+ recommended), FFmpeg
+- **FireRed sidecar environment**: Python 3.11+, torch 2.7+ (isolated venv)
+- **Diarization / vocal-separation environment**: Python 3.11, pyannote.audio 4.x + demucs (isolated venv, can be shared)
+- WSL2 users: keep each environment's data directories on ext4; 7GB RAM is enough (FireRed loads with mmap+bf16 for low memory)
 
 ---
 
-## 🚀 快速開始
+## 🚀 Quick Start
 
-### 1. 主環境
+### 1. Main environment
 
 ```bash
 pip install -r requirements.txt
-# PyTorch 依 CUDA 版本安裝(例):
+# Install PyTorch for your CUDA version, e.g.:
 pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu124
 ```
 
-### 2. FireRed sidecar 環境
+### 2. FireRed sidecar environment
 
 ```bash
 uv venv --python 3.11 <repo>/envs/venv_firered
 uv pip install --python <repo>/envs/venv_firered/bin/python torch==2.7.1 torchaudio==2.7.1 \
     --index-url https://download.pytorch.org/whl/cu126
 git clone https://github.com/FireRedTeam/FireRedASR2S <repo>/envs/FireRedASR2S
-# 依官方說明安裝其餘依賴,並下載 FireRedASR2-AED 權重
+# Install the remaining dependencies per the official instructions,
+# and download the FireRedASR2-AED weights
 ```
 
-### 3. 語者分離 / 人聲分離環境(可選)
+### 3. Diarization / vocal-separation environment (optional)
 
 ```bash
 uv venv --python 3.11 <repo>/envs/venv_diar
 uv pip install --python <repo>/envs/venv_diar/bin/python "pyannote.audio>=4" demucs python-dotenv \
     torch==2.7.1 torchaudio==2.7.1 --index-url https://download.pytorch.org/whl/cu126
-# 到 HuggingFace 接受 pyannote/speaker-diarization-community-1 條款
+# Accept the pyannote/speaker-diarization-community-1 terms on HuggingFace
 ```
 
-### 4. 設定
+### 4. Configuration
 
 ```bash
-cp .env.example .env   # 填入 token 與各環境路徑,見檔內註解
+cp .env.example .env   # fill in tokens and environment paths; see comments in the file
 ```
 
-### 5. 使用
+### 5. Usage
 
 ```bash
-# CLI:轉錄音檔
-python3 main.py -i 會議錄音.m4a -o 逐字稿.txt
+# CLI: transcribe an audio file
+python3 main.py -i meeting.m4a -o transcript.txt
 
-# CLI:啟用語者標籤
-python3 main.py -i 會議錄音.m4a -s
+# CLI: enable speaker labels
+python3 main.py -i meeting.m4a -s
 
-# Telegram Bot(主機直跑)
+# Telegram Bot (directly on the host)
 python3 main.py --bot
 
-# Telegram Bot(Docker,建議):一次帶起自架 API server + bot,
-# 開機自動重啟;venv 與模型由主機掛載,不打包進映像
+# Telegram Bot (Docker, recommended): brings up the self-hosted API server
+# and the bot together, restarts on boot; venvs and model weights are
+# mounted from the host, not baked into the image
 docker compose up -d
 docker compose logs -f asr-bot
 ```
 
-> 注意:Docker 與主機直跑的 bot 不能同時開(兩個輪詢會互搶訊息)。
+> Note: never run the Docker bot and a host-run bot at the same time
+> (the two polling loops would steal each other's messages).
 
-**CLI 參數:**
+**CLI options:**
 
-| 參數 | 縮寫 | 說明 |
-|------|------|------|
-| `--input` | `-i` | 輸入音訊檔案路徑 |
-| `--output` | `-o` | 輸出逐字稿路徑(省略則輸出到終端) |
-| `--speaker-labels` | `-s` | 啟用語者標籤 |
-| `--bot` | `-b` | 啟動 Telegram Bot 模式 |
+| Option | Short | Description |
+|--------|-------|-------------|
+| `--input` | `-i` | Input audio file path |
+| `--output` | `-o` | Output transcript path (omit to print to the terminal) |
+| `--speaker-labels` | `-s` | Enable speaker labels |
+| `--bot` | `-b` | Start Telegram Bot mode |
 
-**Bot 指令:**
+**Bot commands:**
 
-| 指令 | 說明 |
-|------|------|
-| `/start` | 歡迎訊息與功能簡介 |
-| `/help` | 使用說明 |
-| `/status` | 伺服器 GPU / RAM 狀態與目前模型 |
+| Command | Description |
+|---------|-------------|
+| `/start` | Welcome message and feature overview |
+| `/help` | Usage instructions |
+| `/status` | Server GPU / RAM status and the current model |
 
-### 自架 Telegram Bot API server(解除 20MB 限制)
+### Self-hosted Telegram Bot API server (lifting the 20MB limit)
 
-見 `docker-compose.yml` 檔內說明:到 https://my.telegram.org 取得 api_id/api_hash,
-填入 `.env` 後 `docker compose up -d`(會連同 bot 一起啟動;只要 API server
-可用 `docker compose up -d telegram-bot-api`)。
-首次切換需對雲端 API 執行 logOut(切回雲端要等 10 分鐘)。
+See the comments in `docker-compose.yml`: obtain an api_id/api_hash at
+https://my.telegram.org, fill them into `.env`, then `docker compose up -d`
+(starts the bot as well; for the API server alone use
+`docker compose up -d telegram-bot-api`).
+The first switch requires a logOut against the cloud API (switching back
+to the cloud takes a 10-minute wait).
 
 ---
 
-## 📁 專案結構
+## 📁 Project Layout
 
 ```
 .
-├── main.py                     # CLI / Bot 入口
+├── main.py                     # CLI / Bot entry point
 ├── sidecar/
-│   ├── firered_server.py       # FireRed 常駐 HTTP server(venv_firered 執行)
-│   ├── diar_runner.py          # pyannote community-1 語者分離(venv_diar 執行)
-│   └── vocal_separate.py       # Demucs 人聲分離(venv_diar 執行)
+│   ├── firered_server.py       # FireRed persistent HTTP server (runs in venv_firered)
+│   ├── diar_runner.py          # pyannote community-1 diarization (runs in venv_diar)
+│   └── vocal_separate.py       # Demucs vocal separation (runs in venv_diar)
 ├── src/
-│   ├── asr_base.py             # ASR 模型抽象介面
-│   ├── asr_model.py            # 引擎載入
-│   ├── firered_model.py        # FireRed sidecar client(啟動/監控/轉錄/簡轉繁)
-│   ├── diarization.py          # 語者標籤(子行程封裝 + 同語者合併)
-│   ├── vad.py                  # Silero VAD(threshold 可調、靜音處智慧切分、增益)
-│   ├── audio_utils.py          # 轉檔 / 人聲分離封裝 / 暫存清理
-│   ├── transcriber.py          # 統一轉錄流程(重試、幻覺過濾、標記)
-│   ├── config.py               # 設定管理(啟動期驗證)
-│   ├── logger.py               # 日誌
-│   └── telegram_bot.py         # Telegram Bot(白名單、/status、自架 API、統計)
-├── tests/                      # pytest 測試
-├── docs/                       # 實驗報告(gitignored)
-├── Dockerfile                  # bot 薄運行時映像(系統依賴;環境用掛載)
-├── docker-compose.yml          # 自架 Telegram API + bot 一鍵啟動
-└── requirements.txt            # 主環境依賴
+│   ├── asr_base.py             # ASR model abstract interface
+│   ├── asr_model.py            # Engine loading
+│   ├── firered_model.py        # FireRed sidecar client (startup/monitoring/transcription/s2twp)
+│   ├── diarization.py          # Speaker labels (subprocess wrapper + same-speaker merging)
+│   ├── vad.py                  # Silero VAD (tunable threshold, smart splits at silence, gain)
+│   ├── audio_utils.py          # Conversion / vocal-separation wrapper / temp cleanup
+│   ├── transcriber.py          # Unified transcription flow (retries, hallucination filter, markers)
+│   ├── config.py               # Configuration management (validated at startup)
+│   ├── logger.py               # Logging
+│   └── telegram_bot.py         # Telegram Bot (whitelist, /status, self-hosted API, stats)
+├── tests/                      # pytest tests
+├── docs/                       # Experiment reports (gitignored)
+├── Dockerfile                  # Thin runtime image for the bot (system deps; envs are mounted)
+├── docker-compose.yml          # One-command self-hosted Telegram API + bot
+└── requirements.txt            # Main-environment dependencies
 ```
 
 ---
 
-## 📜 授權
+## 📜 License
 
-- **本專案程式碼**:MIT(見 [LICENSE](LICENSE))
-- **FireRedASR2-AED**:Apache 2.0([FireRedTeam/FireRedASR2-AED](https://huggingface.co/FireRedTeam/FireRedASR2-AED))
-- **pyannote/speaker-diarization-community-1**:CC-BY-4.0(需接受條款)
-- **Demucs**:MIT
+- **This project's code**: MIT (see [LICENSE](LICENSE))
+- **FireRedASR2-AED**: Apache 2.0 ([FireRedTeam/FireRedASR2-AED](https://huggingface.co/FireRedTeam/FireRedASR2-AED))
+- **pyannote/speaker-diarization-community-1**: CC-BY-4.0 (terms acceptance required)
+- **Demucs**: MIT
