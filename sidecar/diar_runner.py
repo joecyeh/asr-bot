@@ -37,7 +37,7 @@ def main() -> None:
     )
     pipeline.to(torch.device("cuda:0" if torch.cuda.is_available() else "cpu"))
 
-    # torchcodec 與本環境 torch 版本不相容，依 model card 改餵 waveform dict
+    # 依 model card 餵 waveform dict，避免由 TorchCodec 重複解碼
     # （官方也註明 in-memory 方式較快）
     waveform, sample_rate = torchaudio.load(args.wav)
     kwargs = {}
