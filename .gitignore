@@ -101,5 +101,6 @@ envs/
 # 主機直跑 bot 的 log(docker 模式用 docker logs)
 bot.log
 
-# Claude Code 的 worktree 執行期目錄(.claude 其餘內容——如 opsx 指令——要進版控)
-.claude/worktrees/
+# 本機 AI／規格工具的開發流程資料
+.claude/
+openspec/
