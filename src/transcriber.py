@@ -14,6 +14,16 @@ from .diarization import SpeakerSegment, run_diarization
 from .logger import get_logger
 
 
+class TranscriptionCancelled(Exception):
+    """使用者要求停止轉錄（/stop）。呼叫端據此回報「已取消」而非錯誤。"""
+
+
+def _check_cancelled(cancel_event) -> None:
+    """合作式取消檢查點：cancel_event 已設則中止轉錄。"""
+    if cancel_event is not None and cancel_event.is_set():
+        raise TranscriptionCancelled()
+
+
 @dataclass
 class TranscriptResult:
     """轉錄結果。"""
@@ -318,6 +328,7 @@ def transcribe_file(
     model: ASRModelBase,
     file_path: str,
     config: AppConfig,
+    cancel_event=None,
 ) -> TranscriptResult:
     """
     轉錄音訊檔案。
@@ -330,6 +341,8 @@ def transcribe_file(
         model: 已載入的 ASR 模型（ASRModelBase 介面）。
         file_path: 音訊檔案路徑。
         config: 應用程式設定。
+        cancel_event: 選配的 threading.Event；設起後在下一個檢查點
+            （前處理階段邊界／逐段轉錄之間）拋 TranscriptionCancelled。
 
     Returns:
         TranscriptResult: 轉錄結果。
@@ -383,6 +396,8 @@ def transcribe_file(
             except Exception as e:
                 logger.warning(f"人聲分離失敗，改用原始音訊：{e}")
 
+        _check_cancelled(cancel_event)
+
         # 2. 選擇轉錄策略
         if config.enable_speaker_labels:
             # 只把「語者分離」本身包進 try——ASR 階段的錯誤（OOM、磁碟滿等）
@@ -402,18 +417,24 @@ def transcribe_file(
             except Exception as e:
                 logger.error(f"語者分離失敗，回退至一般轉錄：{e}")
 
+            _check_cancelled(cancel_event)
             if speaker_segments:
                 # 時間戳套用於 asr_wav：分離管線保證 mix 與 original 長度精確對齊
                 return _transcribe_with_diarization(
-                    model, asr_wav, config, speaker_segments, retry_wav=retry_wav
+                    model, asr_wav, config, speaker_segments,
+                    retry_wav=retry_wav, cancel_event=cancel_event,
                 )
             if speaker_segments is not None:
                 logger.warning("語者分離未偵測到任何段落，回退至一般轉錄")
 
         # 回退路徑：語者分離停用或失敗
         if config.enable_vad:
-            return _transcribe_with_vad(model, asr_wav, config, retry_wav=retry_wav)
+            return _transcribe_with_vad(
+                model, asr_wav, config,
+                retry_wav=retry_wav, cancel_event=cancel_event,
+            )
         else:
+            _check_cancelled(cancel_event)
             return _transcribe_direct(model, asr_wav, config)
 
     finally:
@@ -429,6 +450,7 @@ def _transcribe_with_diarization(
     config: AppConfig,
     speaker_segments: list[SpeakerSegment],
     retry_wav: str | None = None,
+    cancel_event=None,
 ) -> TranscriptResult:
     """以 pyannote 語者段落為單位，逐段擷取音訊並送 ASR。"""
     logger = get_logger(__name__, config.log_level)
@@ -439,6 +461,7 @@ def _transcribe_with_diarization(
     detected_language = ""
 
     for i, seg in enumerate(speaker_segments):
+        _check_cancelled(cancel_event)
         logger.info(
             f"正在轉錄語者段落 {i + 1}/{len(speaker_segments)} "
             f"[{seg.speaker}] ({seg.start_sec:.1f}s - {seg.end_sec:.1f}s, "
@@ -555,6 +578,7 @@ def _transcribe_with_vad(
     wav_path: str,
     config: AppConfig,
     retry_wav: str | None = None,
+    cancel_event=None,
 ) -> TranscriptResult:
     """使用 VAD 前處理後逐段轉錄。"""
     from .vad import detect_speech_segments
@@ -575,7 +599,9 @@ def _transcribe_with_vad(
         # 保險絲:混音 VAD 全空但原音在手 → 整檔改用原音重來。
         # 無論災難門檻怎麼失誤,「手上有原音卻回報無語音」都不該發生
         logger.warning("混音 VAD 未偵測到語音，整檔改用原音重跑")
-        return _transcribe_with_vad(model, retry_wav, config, retry_wav=None)
+        return _transcribe_with_vad(
+            model, retry_wav, config, retry_wav=None, cancel_event=cancel_event
+        )
 
     if not segments:
         logger.warning("VAD 未偵測到語音，跳過轉錄")
@@ -587,6 +613,7 @@ def _transcribe_with_vad(
     detected_language = ""
 
     for i, seg in enumerate(segments):
+        _check_cancelled(cancel_event)
         logger.info(
             f"正在轉錄語音段落 {i + 1}/{len(segments)} "
             f"({seg.start_sec:.1f}s - {seg.end_sec:.1f}s, "

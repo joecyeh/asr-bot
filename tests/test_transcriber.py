@@ -337,3 +337,36 @@ def test_diarization_respects_timestamps_flag(monkeypatch, tmp_path):
         "x.wav", AppConfig(enable_timestamps=True), speaker_segs,
     )
     assert "[00:00" in on.formatted_text  # 開啟時維持原行為
+
+
+def test_transcribe_with_diarization_stops_on_cancel(monkeypatch, tmp_path):
+    """cancel_event 設起後，逐段轉錄要在下一段開始前拋 TranscriptionCancelled。"""
+    import threading
+
+    seg_file = tmp_path / "s.wav"
+    seg_file.write_bytes(b"x")
+    monkeypatch.setattr(vad_mod, "extract_segment", lambda *a, **k: str(seg_file))
+
+    cancel = threading.Event()
+
+    class _CancellingModel:
+        def __init__(self):
+            self.calls = 0
+
+        def transcribe(self, audio, language=None, return_time_stamps=False):
+            self.calls += 1
+            cancel.set()  # 模擬第一段轉錄期間使用者按下 /stop
+            return [ASRResult(text="第一段", language="zh")]
+
+    model = _CancellingModel()
+    speaker_segs = [
+        transcriber.SpeakerSegment("Speaker 1", 0.0, 5.0),
+        transcriber.SpeakerSegment("Speaker 1", 5.0, 10.0),
+    ]
+
+    with pytest.raises(transcriber.TranscriptionCancelled):
+        transcriber._transcribe_with_diarization(
+            model, "x.wav", AppConfig(), speaker_segs, cancel_event=cancel
+        )
+
+    assert model.calls == 1  # 第二段未開始

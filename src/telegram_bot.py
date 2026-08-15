@@ -6,10 +6,12 @@ Telegram Bot 模組。
 
 import asyncio
 import gc
+import itertools
 import os
 import shutil
 import subprocess
 import tempfile
+import threading
 from collections import deque
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
@@ -30,7 +32,12 @@ from .asr_model import load_model
 from .audio_utils import cleanup_stale_temp_files, cleanup_temp_files, is_supported_audio
 from .config import AppConfig, SUPPORTED_ENGINES
 from .logger import get_logger
-from .transcriber import TranscriptResult, _format_time, transcribe_file
+from .transcriber import (
+    TranscriptionCancelled,
+    TranscriptResult,
+    _format_time,
+    transcribe_file,
+)
 
 
 # 模型實例（由 setup_bot 時注入）
@@ -86,12 +93,20 @@ _transcribe_lock = asyncio.Lock()
 _queue_notice_lock = asyncio.Lock()
 
 
+# /stop 按鈕以 seq 指認佇列項目（display_name 可能重複）
+_queue_seq = itertools.count(1)
+
+
 @dataclass(eq=False)
 class _QueuedTranscription:
     """收到 update 時立即保留的 FIFO 轉錄位置。"""
 
     display_name: str
     turn: asyncio.Event = field(default_factory=asyncio.Event)
+    seq: int = field(default_factory=lambda: next(_queue_seq))
+    # /stop 的合作式取消旗標：排隊中→輪到時直接跳過；
+    # 轉錄中→worker 於下一個段落邊界拋 TranscriptionCancelled
+    cancel_event: threading.Event = field(default_factory=threading.Event)
 
 
 # entry 從收到 update 起留在 deque，直到轉錄結束或請求提早失敗/取消。
@@ -225,7 +240,9 @@ async def _transcription_slot(processing_msg, entry: _QueuedTranscription):
         _finish_queue_entry(entry)
 
 
-async def _run_transcription_worker(temp_input: str) -> TranscriptResult:
+async def _run_transcription_worker(
+    temp_input: str, cancel_event: threading.Event | None = None
+) -> TranscriptResult:
     """
     在 worker thread 跑同步轉錄；handler 取消時仍等 worker 真正結束。
 
@@ -238,7 +255,9 @@ async def _run_transcription_worker(temp_input: str) -> TranscriptResult:
     # （FireRed 重啟 sidecar；Breeze 重載 CT2 模型）。
     _model_released_for_idle = False
     worker_task = asyncio.create_task(
-        asyncio.to_thread(transcribe_file, _model, temp_input, _config)
+        asyncio.to_thread(
+            transcribe_file, _model, temp_input, _config, cancel_event
+        )
     )
     try:
         return await asyncio.shield(worker_task)
@@ -326,7 +345,8 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "3️⃣ 稍等片刻，我會回傳逐字稿\n\n"
         "🖥️ /status — 查看目前檔案、等待件數與 GPU / RAM 狀態\n"
         "🔧 /model — 查看目前模型，並可用按鈕切換\n"
-        "🔧 /model <名稱> — 直接切換模型（firered / breeze）\n\n"
+        "🔧 /model <名稱> — 直接切換模型（firered / breeze）\n"
+        "⏹ /stop — 停止轉錄（按鈕選單檔，/stop all 停止全部）\n\n"
         "💡 逐字稿一律以 .txt 檔案回傳，並附上語言、音檔時長與"
         "包含排隊等待的總處理耗時。"
     )
@@ -338,6 +358,7 @@ BOT_COMMANDS = [
     ("help", "顯示使用說明"),
     ("status", "查看目前檔案、佇列與 GPU / RAM"),
     ("model", "查看或切換 ASR 模型（firered / breeze）"),
+    ("stop", "停止轉錄（單檔或全部）"),
 ]
 
 
@@ -674,6 +695,106 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     await update.message.reply_text("\n".join(parts))
 
 
+def _stop_keyboard() -> InlineKeyboardMarkup | None:
+    """組出 /stop 的停止按鈕（每件一顆＋全部停止）；佇列為空回 None。"""
+    rows = []
+    for idx, entry in enumerate(_transcription_queue):
+        state = "轉錄中" if idx == 0 and _active_transcription_name else "排隊中"
+        rows.append([
+            InlineKeyboardButton(
+                f"⏹ {entry.display_name}（{state}）",
+                callback_data=f"stop:{entry.seq}",
+            )
+        ])
+    if not rows:
+        return None
+    if len(rows) > 1:
+        rows.append([InlineKeyboardButton("⏹ 全部停止", callback_data="stop:all")])
+    return InlineKeyboardMarkup(rows)
+
+
+def _cancel_entries(target: str) -> str:
+    """
+    設定取消旗標並回傳結果文字。target 為 "all" 或 seq 字串。
+
+    只設旗標不直接動佇列：排隊中的項目輪到時自行跳過；轉錄中的
+    worker 於下一個段落邊界停止（前處理階段則於階段結束時停止）。
+    """
+    entries = list(_transcription_queue)
+    if not entries:
+        return "ℹ️ 目前沒有處理中的音檔。"
+    if target == "all":
+        for e in entries:
+            e.cancel_event.set()
+        return (
+            f"⏹️ 已送出停止：全部 {len(entries)} 件。\n"
+            "轉錄中的檔案會在目前段落結束後停止。"
+        )
+    for idx, e in enumerate(entries):
+        if str(e.seq) == target:
+            e.cancel_event.set()
+            if idx == 0 and _active_transcription_name:
+                return (
+                    f"⏹️ 已送出停止：{e.display_name}（轉錄中）。\n"
+                    "會在目前段落結束後停止。"
+                )
+            return f"⏹️ 已送出停止：{e.display_name}（排隊中）。"
+    return "ℹ️ 該音檔已完成或不在佇列中。"
+
+
+async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    處理 /stop 指令：停止轉錄。
+
+    - 無參數：列出處理中／排隊中的音檔按鈕（點按即停止該件）。
+    - /stop all：停止全部。
+    """
+    logger = _get_logger()
+    if await _reject_if_unauthorized(update):
+        return
+
+    if context.args:
+        target = context.args[0].strip().lower()
+        user = update.effective_user
+        logger.info(
+            f"使用者 {user.id if user else '(unknown)'} 要求停止轉錄：{target}"
+        )
+        await update.message.reply_text(_cancel_entries(target))
+        return
+
+    keyboard = _stop_keyboard()
+    if keyboard is None:
+        await update.message.reply_text("ℹ️ 目前沒有處理中的音檔。")
+        return
+    await update.message.reply_text(
+        "選擇要停止的音檔：", reply_markup=keyboard
+    )
+
+
+async def handle_stop_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """處理 /stop inline keyboard 按鈕的 callback（callback data：stop:<seq>|all）。"""
+    logger = _get_logger()
+    query = update.callback_query
+
+    allowed = _config.telegram_allowed_user_ids if _config else frozenset()
+    user = update.effective_user
+    if allowed and (user is None or user.id not in allowed):
+        logger.warning(
+            f"拒絕未授權使用者 {user.id if user else '(unknown)'} 的停止請求"
+        )
+        await query.answer("🚫 你沒有使用此 Bot 的權限。", show_alert=True)
+        return
+
+    await query.answer()
+    target = (query.data or "").split(":", 1)[-1].strip()
+    logger.info(
+        f"使用者 {user.id if user else '(unknown)'} 透過按鈕要求停止轉錄：{target}"
+    )
+    await query.edit_message_text(_cancel_entries(target))
+
+
 async def _release_model_if_idle() -> bool:
     """
     已達 idle timeout 且完全沒有音檔工作時，安全釋放模型 VRAM
@@ -832,9 +953,18 @@ async def _process_audio(
             await processing_msg.edit_text(limit_msg)
             return
 
+        # /stop 檢查：下載期間被取消就不進轉錄席位
+        if queue_entry.cancel_event.is_set():
+            await processing_msg.edit_text(f"⏹️ 已取消：{display_name}")
+            return
+
         # 2. 轉錄：丟到 worker thread 執行，避免同步推論卡死 bot 的 event loop
         #    （否則轉錄期間 bot 對所有使用者完全無回應）；lock 讓推論一次一件
         async with _transcription_slot(processing_msg, queue_entry):
+            # 排隊等待期間被 /stop 取消：輪到也直接跳過
+            if queue_entry.cancel_event.is_set():
+                await processing_msg.edit_text(f"⏹️ 已取消：{display_name}")
+                return
             # 席位內（持轉錄鎖）模型不可能被切換：此時仍為 None 代表
             # 先前的切換雙重失敗，明確告知而非丟 generic 錯誤
             if _model is None:
@@ -846,7 +976,14 @@ async def _process_audio(
             # 持鎖期間引擎不會變，在此快照供完成訊息標註——
             # 鎖釋放後到訊息送出前可能發生切換，屆時全域值會標錯
             engine_used = _config.asr_engine if _config else ""
-            result = await _run_transcription_worker(temp_input)
+            try:
+                result = await _run_transcription_worker(
+                    temp_input, queue_entry.cancel_event
+                )
+            except TranscriptionCancelled:
+                logger.info(f"轉錄已由 /stop 取消：{display_name}")
+                await processing_msg.edit_text(f"⏹️ 已取消：{display_name}")
+                return
 
         if not result.text.strip() and not (result.formatted_text or "").strip():
             await processing_msg.edit_text("🔇 未偵測到語音內容，請確認音訊是否包含人聲。")
@@ -1086,6 +1223,8 @@ def create_bot(model, config: AppConfig) -> Application:
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("model", cmd_model))
     app.add_handler(CallbackQueryHandler(handle_model_callback, pattern=r"^model:"))
+    app.add_handler(CommandHandler("stop", cmd_stop))
+    app.add_handler(CallbackQueryHandler(handle_stop_callback, pattern=r"^stop:"))
 
     # 註冊訊息處理器
     app.add_handler(MessageHandler(filters.VOICE, handle_voice))

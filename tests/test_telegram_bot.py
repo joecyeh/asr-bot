@@ -501,6 +501,131 @@ def test_model_callback_rejected_while_queue_nonempty(monkeypatch):
 
 
 # =====================================================
+# /stop 指令
+# =====================================================
+
+def test_cmd_stop_without_jobs_reports_idle(monkeypatch):
+    monkeypatch.setattr(tb, "_config", AppConfig())
+    monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
+
+    update = _fake_update()
+    asyncio.run(tb.cmd_stop(update, _fake_context([])))
+
+    assert "沒有處理中" in update.message.replies[0]
+
+
+def test_cmd_stop_shows_keyboard_with_states(monkeypatch):
+    """按鈕逐件列出：隊首轉錄中、其餘排隊中，多件時多一顆全部停止。"""
+    e1 = tb._QueuedTranscription(display_name="a.m4a")
+    e2 = tb._QueuedTranscription(display_name="b.m4a")
+    monkeypatch.setattr(tb, "_config", AppConfig())
+    monkeypatch.setattr(tb, "_transcription_queue", tb.deque([e1, e2]))
+    monkeypatch.setattr(tb, "_active_transcription_name", "a.m4a")
+
+    update = _fake_update()
+    asyncio.run(tb.cmd_stop(update, _fake_context([])))
+
+    markup = update.message.reply_markups[0]
+    labels = [btn.text for row in markup.inline_keyboard for btn in row]
+    data = [btn.callback_data for row in markup.inline_keyboard for btn in row]
+    assert labels[0] == "⏹ a.m4a（轉錄中）"
+    assert labels[1] == "⏹ b.m4a（排隊中）"
+    assert labels[2] == "⏹ 全部停止"
+    assert data == [f"stop:{e1.seq}", f"stop:{e2.seq}", "stop:all"]
+
+
+def test_stop_callback_cancels_single_entry(monkeypatch):
+    e1 = tb._QueuedTranscription(display_name="a.m4a")
+    e2 = tb._QueuedTranscription(display_name="b.m4a")
+    monkeypatch.setattr(tb, "_config", AppConfig())
+    monkeypatch.setattr(tb, "_transcription_queue", tb.deque([e1, e2]))
+    monkeypatch.setattr(tb, "_active_transcription_name", None)
+
+    update = _fake_callback_update(f"stop:{e2.seq}")
+    asyncio.run(tb.handle_stop_callback(update, _fake_context()))
+
+    assert e2.cancel_event.is_set()
+    assert not e1.cancel_event.is_set()
+    assert any("已送出停止：b.m4a" in e for e in update.callback_query.edits)
+
+
+def test_cmd_stop_all_cancels_everything(monkeypatch):
+    entries = [
+        tb._QueuedTranscription(display_name=f"{i}.m4a") for i in range(3)
+    ]
+    monkeypatch.setattr(tb, "_config", AppConfig())
+    monkeypatch.setattr(tb, "_transcription_queue", tb.deque(entries))
+
+    update = _fake_update()
+    asyncio.run(tb.cmd_stop(update, _fake_context(["all"])))
+
+    assert all(e.cancel_event.is_set() for e in entries)
+    assert "全部 3 件" in update.message.replies[0]
+
+
+def test_stop_callback_rejects_unauthorized_user(monkeypatch):
+    config = AppConfig()
+    config.telegram_allowed_user_ids = frozenset({1})
+    entry = tb._QueuedTranscription(display_name="a.m4a")
+    monkeypatch.setattr(tb, "_config", config)
+    monkeypatch.setattr(tb, "_transcription_queue", tb.deque([entry]))
+
+    update = _fake_callback_update(f"stop:{entry.seq}", user_id=999)
+    asyncio.run(tb.handle_stop_callback(update, _fake_context()))
+
+    text, show_alert = update.callback_query.answers[0]
+    assert "🚫" in text
+    assert show_alert is True
+    assert not entry.cancel_event.is_set()
+
+
+def test_process_audio_cancelled_during_download_skips_transcription(
+    monkeypatch, tmp_path
+):
+    """下載期間被 /stop：不得進轉錄席位，回報「已取消」。"""
+
+    class _File:
+        file_path = None
+
+        async def download_to_drive(self, path):
+            with open(path, "wb") as f:
+                f.write(b"audio")
+            # 模擬下載期間使用者按下 /stop（entry 已在佇列中）
+            tb._transcription_queue[0].cancel_event.set()
+
+    class _Bot:
+        async def get_file(self, file_id, **kwargs):
+            return _File()
+
+    async def scenario():
+        monkeypatch.setattr(tb, "_model", object())
+        monkeypatch.setattr(tb, "_config", AppConfig())
+        monkeypatch.setattr(tb, "_transcribe_lock", asyncio.Lock())
+        monkeypatch.setattr(tb, "_queue_notice_lock", asyncio.Lock())
+        monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
+        monkeypatch.setattr(tb, "_processing_audio_count", 0)
+        monkeypatch.setattr(tb, "_probe_duration_sec", lambda path: 5.0)
+        monkeypatch.setattr(
+            tb, "transcribe_file",
+            lambda *a, **k: (_ for _ in ()).throw(AssertionError("不應轉錄")),
+        )
+
+        update = SimpleNamespace(
+            message=_FakeMessage(),
+            effective_user=SimpleNamespace(id=42),
+        )
+        context = SimpleNamespace(bot=_Bot())
+        await tb._process_audio(
+            update, context, file_id="f", file_name="a.m4a", file_size=5
+        )
+
+        assert any("已取消" in e for e in update.message.sent[0].edits)
+        assert not tb._transcription_queue
+
+    asyncio.run(scenario())
+
+
+# =====================================================
 # /model inline keyboard callback
 # =====================================================
 
