@@ -365,6 +365,9 @@ def transcribe_file(
     temp_audio: list[str] = []
 
     try:
+        # 轉檔期間可能已被取消：進入昂貴的前處理（Demucs 等）前先檢查
+        _check_cancelled(cancel_event)
+
         # 1.5 人聲分離（可選）；任何失敗都回退原始音訊，不中斷流程
         if config.enable_vocal_separation:
             from .audio_utils import convert_to_wav_hq, separate_vocals
@@ -594,6 +597,9 @@ def _transcribe_with_vad(
         merge_gap_sec=config.vad_merge_gap_sec,
         max_segment_duration_sec=config.vad_max_segment_duration_sec,
     )
+    # VAD 期間被取消：空段落路徑會直接 return，不經逐段迴圈的檢查點，
+    # 在此先攔——否則會誤報「未偵測到語音」而非「已取消」
+    _check_cancelled(cancel_event)
 
     if not segments and retry_wav:
         # 保險絲:混音 VAD 全空但原音在手 → 整檔改用原音重來。

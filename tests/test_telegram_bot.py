@@ -531,7 +531,10 @@ def test_cmd_stop_shows_keyboard_with_states(monkeypatch):
     assert labels[0] == "⏹ a.m4a（轉錄中）"
     assert labels[1] == "⏹ b.m4a（排隊中）"
     assert labels[2] == "⏹ 全部停止"
-    assert data == [f"stop:{e1.seq}", f"stop:{e2.seq}", "stop:all"]
+    n = tb._STOP_MENU_NONCE
+    assert data == [
+        f"stop:{n}:{e1.seq}", f"stop:{n}:{e2.seq}", f"stop:{n}:all:{e2.seq}"
+    ]
 
 
 def test_stop_callback_cancels_single_entry(monkeypatch):
@@ -541,7 +544,7 @@ def test_stop_callback_cancels_single_entry(monkeypatch):
     monkeypatch.setattr(tb, "_transcription_queue", tb.deque([e1, e2]))
     monkeypatch.setattr(tb, "_active_transcription_name", None)
 
-    update = _fake_callback_update(f"stop:{e2.seq}")
+    update = _fake_callback_update(f"stop:{tb._STOP_MENU_NONCE}:{e2.seq}")
     asyncio.run(tb.handle_stop_callback(update, _fake_context()))
 
     assert e2.cancel_event.is_set()
@@ -570,13 +573,101 @@ def test_stop_callback_rejects_unauthorized_user(monkeypatch):
     monkeypatch.setattr(tb, "_config", config)
     monkeypatch.setattr(tb, "_transcription_queue", tb.deque([entry]))
 
-    update = _fake_callback_update(f"stop:{entry.seq}", user_id=999)
+    update = _fake_callback_update(
+        f"stop:{tb._STOP_MENU_NONCE}:{entry.seq}", user_id=999
+    )
     asyncio.run(tb.handle_stop_callback(update, _fake_context()))
 
     text, show_alert = update.callback_query.answers[0]
     assert "🚫" in text
     assert show_alert is True
     assert not entry.cancel_event.is_set()
+
+
+def test_stop_callback_stale_nonce_rejected(monkeypatch):
+    """重啟前殘留的舊按鈕（nonce 不符）：不得操作，提示重新 /stop。"""
+    entry = tb._QueuedTranscription(display_name="a.m4a")
+    monkeypatch.setattr(tb, "_config", AppConfig())
+    monkeypatch.setattr(tb, "_transcription_queue", tb.deque([entry]))
+
+    update = _fake_callback_update(f"stop:deadbeef:{entry.seq}")
+    asyncio.run(tb.handle_stop_callback(update, _fake_context()))
+
+    assert not entry.cancel_event.is_set()
+    assert any("已過期" in e for e in update.callback_query.edits)
+
+
+def test_stop_callback_all_respects_menu_generation(monkeypatch):
+    """舊選單的「全部停止」只取消選單產生當下的工作，不誤殺後續入列的。"""
+    e1 = tb._QueuedTranscription(display_name="a.m4a")
+    e2 = tb._QueuedTranscription(display_name="b.m4a")
+    e3 = tb._QueuedTranscription(display_name="later.m4a")  # 選單之後才入列
+    monkeypatch.setattr(tb, "_config", AppConfig())
+    monkeypatch.setattr(tb, "_transcription_queue", tb.deque([e1, e2, e3]))
+
+    # 模擬選單在只有 e1、e2 時產生（max_seq = e2.seq）
+    update = _fake_callback_update(f"stop:{tb._STOP_MENU_NONCE}:all:{e2.seq}")
+    asyncio.run(tb.handle_stop_callback(update, _fake_context()))
+
+    assert e1.cancel_event.is_set()
+    assert e2.cancel_event.is_set()
+    assert not e3.cancel_event.is_set()
+    assert any("全部 2 件" in e for e in update.callback_query.edits)
+
+
+def test_process_audio_cancel_during_last_segment_discards_result(
+    monkeypatch, tmp_path
+):
+    """最後一段推論中按 /stop：worker 沒有下一個檢查點會正常跑完，
+    結果發布前的最終檢查必須攔下，不得回傳逐字稿。"""
+    from src.transcriber import TranscriptResult
+
+    class _File:
+        file_path = None
+
+        async def download_to_drive(self, path):
+            with open(path, "wb") as f:
+                f.write(b"audio")
+
+    class _Bot:
+        async def get_file(self, file_id, **kwargs):
+            return _File()
+
+    async def immediate_to_thread(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    def fake_transcribe(model, path, config, cancel_event=None):
+        # 模擬最後一段轉錄期間使用者按 /stop：event 設起但轉錄已完成
+        cancel_event.set()
+        return TranscriptResult(text="不該被回傳的逐字稿", language="zh")
+
+    async def scenario():
+        monkeypatch.setattr(tb, "_model", object())
+        monkeypatch.setattr(tb, "_config", AppConfig())
+        monkeypatch.setattr(tb, "_transcribe_lock", asyncio.Lock())
+        monkeypatch.setattr(tb, "_queue_notice_lock", asyncio.Lock())
+        monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
+        monkeypatch.setattr(tb, "_processing_audio_count", 0)
+        monkeypatch.setattr(tb.asyncio, "to_thread", immediate_to_thread)
+        monkeypatch.setattr(tb, "_probe_duration_sec", lambda path: 5.0)
+        monkeypatch.setattr(tb, "transcribe_file", fake_transcribe)
+
+        update = SimpleNamespace(
+            message=_FakeMessage(),
+            effective_user=SimpleNamespace(id=42),
+        )
+        context = SimpleNamespace(bot=_Bot())
+        await tb._process_audio(
+            update, context, file_id="f", file_name="a.m4a", file_size=5
+        )
+
+        assert any("已取消" in e for e in update.message.sent[0].edits)
+        # _FakeMessage 沒有 reply_document：若誤走回傳路徑會直接 AttributeError
+        assert all(
+            "轉錄完成" not in e for e in update.message.sent[0].edits
+        )
+
+    asyncio.run(scenario())
 
 
 def test_process_audio_cancelled_during_download_skips_transcription(
