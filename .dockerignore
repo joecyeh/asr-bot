@@ -57,6 +57,7 @@ envs/
 docs/
 data/
 .claude/
+openspec/
 bot.log
 
 # ============================================
