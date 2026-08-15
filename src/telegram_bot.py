@@ -8,6 +8,7 @@ import asyncio
 import gc
 import itertools
 import os
+import uuid
 import shutil
 import subprocess
 import tempfile
@@ -95,6 +96,9 @@ _queue_notice_lock = asyncio.Lock()
 
 # /stop 按鈕以 seq 指認佇列項目（display_name 可能重複）
 _queue_seq = itertools.count(1)
+# 停止按鈕帶本次啟動的 nonce：重啟後 seq 從 1 重算，沒有 nonce 的話
+# 舊訊息裡殘留的按鈕會誤殺編號相同的新工作
+_STOP_MENU_NONCE = uuid.uuid4().hex[:8]
 
 
 @dataclass(eq=False)
@@ -276,6 +280,9 @@ async def _run_transcription_worker(
         if worker_task.done() and not worker_task.cancelled():
             try:
                 worker_task.result()
+            except TranscriptionCancelled:
+                # /stop 的預期結果，不是錯誤
+                _get_logger().info("handler 取消後，背景轉錄已依 /stop 停止")
             except Exception:
                 _get_logger().error(
                     "handler 取消後，背景轉錄仍以錯誤結束", exc_info=True
@@ -697,25 +704,37 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 def _stop_keyboard() -> InlineKeyboardMarkup | None:
     """組出 /stop 的停止按鈕（每件一顆＋全部停止）；佇列為空回 None。"""
+    entries = list(_transcription_queue)
     rows = []
-    for idx, entry in enumerate(_transcription_queue):
+    for idx, entry in enumerate(entries):
         state = "轉錄中" if idx == 0 and _active_transcription_name else "排隊中"
         rows.append([
             InlineKeyboardButton(
                 f"⏹ {entry.display_name}（{state}）",
-                callback_data=f"stop:{entry.seq}",
+                callback_data=f"stop:{_STOP_MENU_NONCE}:{entry.seq}",
             )
         ])
     if not rows:
         return None
     if len(rows) > 1:
-        rows.append([InlineKeyboardButton("⏹ 全部停止", callback_data="stop:all")])
+        # 「全部停止」綁定產生選單當下的最大 seq：舊選單殘留的按鈕
+        # 不得取消之後才入列的工作
+        max_seq = max(e.seq for e in entries)
+        rows.append([
+            InlineKeyboardButton(
+                "⏹ 全部停止",
+                callback_data=f"stop:{_STOP_MENU_NONCE}:all:{max_seq}",
+            )
+        ])
     return InlineKeyboardMarkup(rows)
 
 
-def _cancel_entries(target: str) -> str:
+def _cancel_entries(target: str, max_seq: int | None = None) -> str:
     """
     設定取消旗標並回傳結果文字。target 為 "all" 或 seq 字串。
+
+    max_seq：target 為 "all" 時只取消 seq <= max_seq 的項目
+    （按鈕選單的世代邊界）；None = 不設限（打字的 /stop all）。
 
     只設旗標不直接動佇列：排隊中的項目輪到時自行跳過；轉錄中的
     worker 於下一個段落邊界停止（前處理階段則於階段結束時停止）。
@@ -724,10 +743,15 @@ def _cancel_entries(target: str) -> str:
     if not entries:
         return "ℹ️ 目前沒有處理中的音檔。"
     if target == "all":
-        for e in entries:
+        hit = [
+            e for e in entries if max_seq is None or e.seq <= max_seq
+        ]
+        if not hit:
+            return "ℹ️ 該選單上的音檔都已完成或已取消。"
+        for e in hit:
             e.cancel_event.set()
         return (
-            f"⏹️ 已送出停止：全部 {len(entries)} 件。\n"
+            f"⏹️ 已送出停止：全部 {len(hit)} 件。\n"
             "轉錄中的檔案會在目前段落結束後停止。"
         )
     for idx, e in enumerate(entries):
@@ -788,11 +812,22 @@ async def handle_stop_callback(
         return
 
     await query.answer()
-    target = (query.data or "").split(":", 1)[-1].strip()
+    # callback data 格式：stop:<nonce>:<seq> 或 stop:<nonce>:all:<max_seq>
+    parts = (query.data or "").split(":")
+    if len(parts) < 3 or parts[1] != _STOP_MENU_NONCE:
+        # 重啟前殘留的舊選單：seq 已重算，不可依其操作
+        await query.edit_message_text("ℹ️ 此停止選單已過期，請重新輸入 /stop。")
+        return
+    if parts[2] == "all":
+        max_seq = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else None
+        target, limit = "all", max_seq
+    else:
+        target, limit = parts[2], None
     logger.info(
         f"使用者 {user.id if user else '(unknown)'} 透過按鈕要求停止轉錄：{target}"
+        + (f"（seq<={limit}）" if limit else "")
     )
-    await query.edit_message_text(_cancel_entries(target))
+    await query.edit_message_text(_cancel_entries(target, max_seq=limit))
 
 
 async def _release_model_if_idle() -> bool:
@@ -982,6 +1017,13 @@ async def _process_audio(
                 )
             except TranscriptionCancelled:
                 logger.info(f"轉錄已由 /stop 取消：{display_name}")
+                await processing_msg.edit_text(f"⏹️ 已取消：{display_name}")
+                return
+            # 最後一段／單段／direct 路徑的取消在 worker 內沒有下一個
+            # 檢查點，會正常跑完——以結果發布前的最終檢查兜底，
+            # 已按停止就不得回傳逐字稿（與「已送出停止」的承諾一致）
+            if queue_entry.cancel_event.is_set():
+                logger.info(f"轉錄完成但已被 /stop 取消，不回傳：{display_name}")
                 await processing_msg.edit_text(f"⏹️ 已取消：{display_name}")
                 return
 
