@@ -19,6 +19,7 @@ import os
 from .asr_base import ASRModelBase, ASRResult, ASRSegment
 from .config import AppConfig
 from .logger import get_logger
+from .transcriber import _join_texts
 
 _nvidia_libs_loaded = False
 
@@ -38,16 +39,18 @@ def _preload_nvidia_libs(logger) -> None:
     _nvidia_libs_loaded = True
     try:
         import nvidia
-        base = os.path.dirname(nvidia.__file__)
     except ImportError:
         return
-    for pkg in ("cublas", "cudnn"):
-        for so in sorted(glob.glob(os.path.join(base, pkg, "lib", "*.so*"))):
-            try:
-                ctypes.CDLL(so, mode=ctypes.RTLD_GLOBAL)
-            except OSError:
-                # wheel 內個別函式庫可能彼此依賴而暫時載不起來，不影響主流程
-                logger.debug(f"預載 {so} 失敗，略過")
+    # 用 __path__ 而非 __file__：部分 torch 版本的 nvidia wheels 是
+    # namespace package，__file__ 為 None（__path__ 兩種形態都有）
+    for base in list(getattr(nvidia, "__path__", [])):
+        for pkg in ("cublas", "cudnn"):
+            for so in sorted(glob.glob(os.path.join(base, pkg, "lib", "*.so*"))):
+                try:
+                    ctypes.CDLL(so, mode=ctypes.RTLD_GLOBAL)
+                except OSError:
+                    # wheel 內個別函式庫可能彼此依賴而暫時載不起來，不影響主流程
+                    logger.debug(f"預載 {so} 失敗，略過")
 
 
 class BreezeCT2Model(ASRModelBase):
@@ -153,7 +156,9 @@ class BreezeCT2Model(ASRModelBase):
 
         return [
             ASRResult(
-                text="".join(parts),
+                # 英數字交界補空格（中英夾雜時 " Hello"+" world" 不可黏成
+                # "Helloworld"），與 transcriber 段落層級的串接規則一致
+                text=_join_texts(parts),
                 language="zh",
                 time_stamps=time_stamps or None,
             )

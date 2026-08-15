@@ -52,7 +52,8 @@ class FireRedASRModel(ASRModelBase):
         self._proc: subprocess.Popen | None = None
         self._log_handle = None
         self._start_sidecar()
-        atexit.register(self.close)
+        # atexit 由 _start_sidecar／close 配對管理（unregister+register），
+        # 避免 /model 反覆切換時 bound method 無上限累積、實例無法回收
 
     # ---- sidecar 生命週期 ----
 
@@ -112,6 +113,10 @@ class FireRedASRModel(ASRModelBase):
             # 啟動失敗路徑一律回收子行程，不留孤兒
             self._terminate_proc()
             raise
+        # 先 unregister 再 register：sidecar 運行期間恆保持恰好一筆註冊
+        # （重啟不重複累積），close 時解除（見 close）
+        atexit.unregister(self.close)
+        atexit.register(self.close)
 
     def _wait_healthy(self) -> None:
         deadline = time.monotonic() + _STARTUP_TIMEOUT_SEC
@@ -180,6 +185,9 @@ class FireRedASRModel(ASRModelBase):
         if self._log_handle:
             self._log_handle.close()
             self._log_handle = None
+        # 已無 sidecar 需要收，解除 atexit 引用讓本實例可被 GC；
+        # 之後若經 _ensure_alive 重啟，_start_sidecar 會重新註冊
+        atexit.unregister(self.close)
 
     # ---- ASRModelBase ----
 

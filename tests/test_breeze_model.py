@@ -69,6 +69,41 @@ def test_breeze_registered_in_supported_engines():
     assert "breeze" in SUPPORTED_ENGINES
 
 
+def test_preload_nvidia_libs_survives_namespace_package(monkeypatch, tmp_path):
+    """部分 torch 版本的 nvidia wheels 是 namespace package（__file__=None），
+    預載不得拋 TypeError（會炸掉整個模型載入）。"""
+    import types
+
+    import src.breeze_model as bm
+
+    ns = types.ModuleType("nvidia")
+    ns.__file__ = None
+    ns.__path__ = [str(tmp_path)]
+    (tmp_path / "cublas" / "lib").mkdir(parents=True)
+    (tmp_path / "cublas" / "lib" / "libfake.so.12").write_bytes(b"not a real so")
+
+    monkeypatch.setitem(sys.modules, "nvidia", ns)
+    monkeypatch.setattr(bm, "_nvidia_libs_loaded", False)
+
+    bm._preload_nvidia_libs(_SpyLogger())  # 不得拋例外（假 .so 載入失敗會被吞掉）
+
+
+def test_transcribe_preserves_space_at_ascii_boundaries(monkeypatch, tmp_path):
+    """中英夾雜：英數字交界要補空格，不可黏成 Helloworld。"""
+    model = _make_model(monkeypatch)
+    model._model.segments = [
+        _seg(" Hello", 0.0, 1.0),
+        _seg(" world", 1.0, 2.0),
+        _seg(" 你好", 2.0, 3.0),
+    ]
+    audio = tmp_path / "seg.wav"
+    audio.write_bytes(b"audio")
+
+    results = model.transcribe(str(audio))
+
+    assert results[0].text == "Hello world你好"
+
+
 def test_load_maps_cuda_device_and_compute_type(monkeypatch):
     model = _make_model(monkeypatch, device="cuda:0", compute_type="float16")
 
