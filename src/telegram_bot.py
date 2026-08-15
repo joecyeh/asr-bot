@@ -357,6 +357,23 @@ def _engine_display(engine: str) -> str:
     return _ENGINE_DISPLAY.get(engine.lower(), engine)
 
 
+def _transcription_busy_notice() -> str | None:
+    """
+    有音檔處理中／排隊中時回傳拒絕切換的說明文字，閒置時回傳 None。
+
+    切換要等轉錄鎖，處理中按下去只會默默排隊（可能一等數十分鐘），
+    且會改變佇列中檔案使用的引擎——直接拒絕比較不會誤導。
+    """
+    busy = _processing_audio_count or _transcription_queue or _active_transcription_name
+    if not busy:
+        return None
+    count = max(_processing_audio_count, len(_transcription_queue))
+    return (
+        f"⚠️ 目前有 {count} 件音檔處理中／排隊中，"
+        "全部完成後再切換模型。"
+    )
+
+
 def _model_keyboard() -> InlineKeyboardMarkup:
     """組出 /model 的模型切換按鈕。"""
     return InlineKeyboardMarkup([
@@ -470,6 +487,11 @@ async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
 
+    busy_notice = _transcription_busy_notice()
+    if busy_notice:
+        await update.message.reply_text(busy_notice)
+        return
+
     user = update.effective_user
     logger.info(
         f"使用者 {user.id if user else '(unknown)'} 要求切換模型："
@@ -515,6 +537,11 @@ async def handle_model_callback(
         await query.edit_message_text(
             f"ℹ️ 目前已是 {_engine_display(target)} 模型，無需切換。"
         )
+        return
+
+    busy_notice = _transcription_busy_notice()
+    if busy_notice:
+        await query.edit_message_text(busy_notice)
         return
 
     logger.info(

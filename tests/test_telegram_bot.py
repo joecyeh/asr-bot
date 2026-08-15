@@ -319,6 +319,44 @@ def test_cmd_model_close_failure_does_not_block_switch(monkeypatch):
     assert any("✅" in e for e in update.message.sent[0].edits)
 
 
+def test_cmd_model_rejected_while_transcribing(monkeypatch):
+    """有音檔處理中／排隊中時拒絕切換：切換會默默排隊等鎖且改變佇列檔案的引擎。"""
+    config = AppConfig()
+    config.asr_engine = "breeze"
+    old_model = object()
+    monkeypatch.setattr(tb, "_config", config)
+    monkeypatch.setattr(tb, "_model", old_model)
+    monkeypatch.setattr(tb, "_processing_audio_count", 2)
+    monkeypatch.setattr(
+        tb, "load_model",
+        lambda cfg: (_ for _ in ()).throw(AssertionError("不應嘗試載入")),
+    )
+
+    update = _fake_update()
+    asyncio.run(tb.cmd_model(update, _fake_context(["firered"])))
+
+    assert "處理中" in update.message.replies[0]
+    assert config.asr_engine == "breeze"  # 未切換
+    assert tb._model is old_model  # 模型未被卸載
+
+
+def test_model_callback_rejected_while_queue_nonempty(monkeypatch):
+    config = AppConfig()
+    config.asr_engine = "breeze"
+    old_model = object()
+    queue = tb.deque([tb._QueuedTranscription(display_name="a.m4a")])
+    monkeypatch.setattr(tb, "_config", config)
+    monkeypatch.setattr(tb, "_model", old_model)
+    monkeypatch.setattr(tb, "_transcription_queue", queue)
+
+    update = _fake_callback_update("model:firered")
+    asyncio.run(tb.handle_model_callback(update, _fake_context()))
+
+    assert any("處理中" in e for e in update.callback_query.edits)
+    assert config.asr_engine == "breeze"
+    assert tb._model is old_model
+
+
 # =====================================================
 # /model inline keyboard callback
 # =====================================================
