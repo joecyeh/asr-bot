@@ -1,7 +1,7 @@
 """
 人聲分離 runner（Demucs htdemucs_ft vocals specialist）。
 
-在 venv_diar（torch 2.7.1 cu126）以子行程執行。設計定案（2026-07 與 GPT-5.6 覆核）：
+在 venv_diar（torch 2.8.0 cu126）以子行程執行。目前設計：
 - 模型：htdemucs_ft 的 vocals specialist（簽名 04573f0d），避開完整 bag 的 4 倍成本
 - 輸入：44.1kHz stereo 高品質 WAV（不可先降 16k mono——資訊不可復原）
 - 輸出兩檔（由呼叫端指定路徑，皆 16kHz mono PCM16）：

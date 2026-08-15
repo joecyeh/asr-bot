@@ -33,7 +33,8 @@ class AppConfig:
     # 允許使用 Bot 的 Telegram user id 白名單（空 = 不限制）
     telegram_allowed_user_ids: frozenset = frozenset()
     # 自架 Bot API server 位址（如 http://localhost:8081；空 = 官方雲端 API）
-    # 自架可解除 20MB 下載限制（上限 2GB），見 docker-compose.telegram-api.yml
+    # 自架可解除雲端 API 的 20MB 下載限制；本專案另設 2000MB 輸入安全上限，
+    # 見 docker-compose.yml
     telegram_api_base_url: str = ""
     # 自架 server 的共享檔案目錄（主機側路徑，對應容器內 /var/lib/telegram-bot-api）
     telegram_local_dir: str = ""
@@ -46,7 +47,8 @@ class AppConfig:
     # bot 在進轉錄佇列前即拒絕；CLI 模式不受此限（本機刻意操作）
     max_audio_duration_sec: float = 14400.0
 
-    # FireRed sidecar 設定（官方需 Python 3.11+，故跑在獨立環境）
+    # FireRed sidecar 設定（本專案測試組合為 Python 3.11 + torch 2.7.1，
+    # 與主環境不同，故跑在獨立環境）
     firered_python: str = f"{_FIRERED_BASE}/venv_firered/bin/python"
     firered_code_dir: str = f"{_FIRERED_BASE}/FireRedASR2S/fireredasr2s"
     firered_model_dir: str = f"{_FIRERED_BASE}/pretrained_models/FireRedASR2-AED"
@@ -54,7 +56,7 @@ class AppConfig:
     # Bot 閒置多久後關閉 sidecar 釋放 VRAM；0 = 永不自動釋放
     firered_idle_timeout_sec: float = 1200.0
 
-    # 人聲分離前處理（Demucs，於 venv_diar 子行程執行）：
+    # 人聲增強前處理（使用 Demucs，於 venv_diar 子行程執行）：
     # 從吵雜背景抽出人聲 stem 再送 VAD/ASR，改善小聲＋噪音情境
     enable_vocal_separation: bool = False
     # Demucs 模型：htdemucs_ft 的 vocals specialist（單模型，避開完整 bag 4 倍成本）
@@ -216,4 +218,3 @@ def load_config() -> AppConfig:
 
     _validate_config(config)
     return config
-

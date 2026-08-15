@@ -2,24 +2,47 @@
 
 [![lang-en](https://img.shields.io/badge/lang-en-red.svg)](README.md) [![lang-zh--TW](https://img.shields.io/badge/lang-zh--TW-lightgrey.svg)](README.zh-TW.md)
 
-A speech-to-text tool optimized for **everyday Taiwanese-Mandarin conversation** (quiet voices, noisy backgrounds, long recordings): the **FireRedASR2-AED** transcription engine (sidecar architecture), **Demucs vocal separation** pre-processing, **Silero VAD** segmentation, and **pyannote community-1** speaker labels — usable both as a **CLI** and as a **Telegram Bot**.
+A self-hosted speech-to-text tool tuned for everyday Taiwan Mandarin, including
+quiet voices, noisy backgrounds, and long recordings. It combines
+**FireRedASR2-AED**, optional **Demucs-based vocal enhancement**,
+**Silero VAD**, and optional **pyannote community-1** speaker labels. It can be
+used from the command line or as a Telegram Bot.
 
-> Engine selection rationale: in July 2026 four engines (Breeze-ASR-25/26, SenseVoice-Small, FireRedASR2-AED)
-> were benchmarked on real recordings; FireRed came out best overall on accuracy, hallucination rate and
-> speed (reports: `docs/asr_engine_comparison*.html`).
-> The multi-engine version is preserved at git tag **`multi-engine-final`**.
+> The earlier multi-engine implementation is available at git tag
+> **`multi-engine-final`**.
 
 ---
 
 ## ✨ Features
 
-- **FireRedASR2-AED transcription**: an industrial-grade model with SOTA results on Mainland-Chinese dialect/accent benchmarks, near-zero hallucination, RTF ~0.03 (about 2 minutes for a 1-hour recording); output converted to Taiwan Traditional Chinese via OpenCC `s2twp`
-- **Sidecar architecture**: FireRed officially requires Python 3.11+, so the model runs in an isolated environment and the bot calls it over localhost HTTP — main-environment dependencies are unaffected
-- **Vocal separation (optional)**: Demucs extracts the vocal stem from noisy backgrounds before recognition, improving quiet-voice + noise scenarios
-- **Speaker labels (optional)**: pyannote community-1 (isolated environment), exclusive diarization precisely aligned with transcription timestamps, adjacent same-speaker micro-segments merged automatically
-- **VAD pre-processing**: Silero VAD silence-based segmentation (tunable threshold, suited to quiet voices), with overlong speech split intelligently at silence
-- **Robustness**: hallucination-loop filter, gain-boost retry for blank segments, explicit markers for unrecognizable segments (nothing silently lost), full-lifecycle temp-file cleanup
-- **Telegram Bot**: self-hosted Bot API server lifts the 20MB limit (up to 2GB), user whitelist, `/status` for GPU/RAM, transcripts always returned as .txt files (with duration and processing-time stats)
+- **FireRedASR2-AED transcription**: the [upstream project](https://github.com/FireRedTeam/FireRedASR2S) reports state-of-the-art results on public Mandarin and Chinese dialect/accent benchmarks; output is converted to Taiwan Traditional Chinese with OpenCC `s2twp`
+- **Isolated sidecar**: the tested FireRed environment uses Python 3.11 and torch 2.7.1, while the main application uses Python 3.10 and torch 2.6.0; the bot calls the model over localhost HTTP
+- **Vocal enhancement (optional)**: Demucs estimates the vocal stem, then mixes it with the original signal (80% vocals + 20% original by default) to reduce separation artifacts
+- **Speaker labels (optional)**: pyannote community-1 exclusive diarization is used to reconcile speaker segments with transcript chunks; adjacent same-speaker micro-segments are merged automatically
+- **VAD pre-processing**: Silero VAD performs silence-based segmentation with a tunable threshold and splits overlong speech near silence
+- **Robustness**: repetitive-hallucination filtering, retry with the original or normalized audio, explicit markers for unrecognized segments, and lifecycle-based temporary-file cleanup
+- **Telegram Bot**: optional self-hosted Bot API, user whitelist, FIFO processing queue, `/status` for GPU/RAM, and transcript delivery as `.txt` files with duration and processing-time statistics
+
+---
+
+## 📊 Model Selection Snapshot
+
+In July 2026, three engines were evaluated on 3 hours 21 minutes of private
+Taiwan Mandarin recordings using the same 2,041 Silero VAD segments. The test
+ran on an RTX 4060 8GB.
+
+| Engine | ASR time | RTF ↓ | Segments with non-empty output | Peak allocated VRAM |
+|--------|---------:|----:|-------------------------------:|--------------------:|
+| Breeze-ASR-25 | 53:39 | 0.267 | 100.0% | 4.73GB |
+| SenseVoice-Small | 1:13 | 0.006 | 100.0% | 1.03GB |
+| **FireRedASR2-AED** | **5:42** | **0.028** | **90.6%** | **2.78GB** |
+
+FireRed was selected because sampled side-by-side review found the most
+plausible Chinese output and the fewest obvious hallucinations on quiet or
+ambiguous segments. This was a qualitative private-data evaluation without a
+reference transcript, so CER/WER was not calculated and the result is not
+independently reproducible. Non-empty output rate is not an accuracy metric.
+RTF excludes model loading and optional pre-processing.
 
 ---
 
@@ -27,22 +50,25 @@ A speech-to-text tool optimized for **everyday Taiwanese-Mandarin conversation**
 
 ```mermaid
 flowchart TD
-    Audio(["Audio file (m4a/mp3/ogg/...)"]) --> Wav["Convert to mono 16kHz WAV"]
-    Wav --> CheckSep{"Vocal separation? (optional)"}
-    CheckSep -- "yes" --> Demucs["Demucs vocal stem extraction (venv_diar subprocess)"]
-    Demucs --> CheckDia
-    CheckSep -- "no" --> CheckDia{"Speaker labels? (optional)"}
+    Audio(["Audio file (m4a/mp3/ogg/...)"]) --> Wav["Convert to WAV"]
+    Wav --> CheckSep{"Vocal enhancement enabled?"}
+    CheckSep -- "yes" --> Demucs["Demucs: 80% vocals + 20% original (default)"]
+    CheckSep -- "no" --> CheckDia
+    Demucs --> CheckDia{"Speaker labels enabled?"}
 
-    CheckDia -- "yes" --> Dia["pyannote community-1 diarization (venv_diar subprocess)"]
-    Dia --> Merge["Merge adjacent same-speaker micro-segments (≤0.6s gap, ≤20s)"]
-    Merge --> DiaASR["Transcribe each segment via FireRed sidecar"]
+    CheckDia -- "yes" --> Dia["pyannote community-1 exclusive diarization"]
+    Dia --> Merge["Merge adjacent same-speaker segments (≤0.35s gap, ≤20s)"]
+    Merge --> DiaASR["Transcribe each speaker segment"]
     DiaASR --> OutDia(["[Speaker N] [MM:SS - MM:SS] text"])
 
-    CheckDia -- "no" --> Vad["Silero VAD silence-based segmentation"]
-    Vad --> VadASR["Transcribe each segment via FireRed sidecar"]
+    CheckDia -- "no" --> CheckVAD{"VAD enabled?"}
+    CheckVAD -- "yes" --> Vad["Silero VAD segmentation"]
+    Vad --> VadASR["Transcribe each speech segment"]
     VadASR --> OutNormal(["[MM:SS - MM:SS] text"])
+    CheckVAD -- "no" --> Direct["Transcribe the whole WAV"]
+    Direct --> OutDirect(["text or timestamped text"])
 
-    DiaASR -.-> Retry["Blank/hallucinated segments: retry with gain + widened padding; mark [low volume] if still empty"]
+    DiaASR -.-> Retry["Blank or repetitive result: retry; otherwise mark [低音量，無法辨識]"]
     VadASR -.-> Retry
 ```
 
@@ -50,77 +76,137 @@ flowchart TD
 
 ## 📋 Requirements
 
-- **Main environment**: Python 3.10+, CUDA GPU (8GB+ recommended), FFmpeg
-- **FireRed sidecar environment**: Python 3.11+, torch 2.7+ (isolated venv)
-- **Diarization / vocal-separation environment**: Python 3.11, pyannote.audio 4.x + demucs (isolated venv, can be shared)
-- WSL2 users: keep each environment's data directories on ext4; 7GB RAM is enough (FireRed loads with mmap+bf16 for low memory)
+The currently tested deployment is **WSL2 with Ubuntu 24.04 and an NVIDIA GPU**.
+The host-mounted Docker setup below is designed for that environment.
+
+- `uv`, Git, and FFmpeg
+- **Main environment**: Python 3.10, torch 2.6.0 + CUDA 12.4
+- **FireRed sidecar**: Python 3.11, torch 2.7.1 + CUDA 12.6
+- **Diarization / vocal enhancement**: Python 3.11, torch 2.8.0 + CUDA 12.6, pyannote.audio 4.0.7, and Demucs 4.1.0
+- NVIDIA GPU with 8GB+ VRAM recommended; CPU fallback exists but is much slower
+- About 25GB of free disk space when all three environments and model weights are installed
+
+Keep the repository, virtual environments, model weights, and Telegram API data
+on the WSL ext4 filesystem rather than under `/mnt/*`.
 
 ---
 
 ## 🚀 Quick Start
 
+Run all commands from the repository root.
+
+### 0. System tools
+
+```bash
+sudo apt update
+sudo apt install -y ca-certificates curl ffmpeg git
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+
+Restart the shell if `uv` is not immediately available.
+
 ### 1. Main environment
 
 ```bash
-pip install -r requirements.txt
-# Install PyTorch for your CUDA version, e.g.:
-pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu124
+uv venv --python 3.10 .venv
+uv pip install --python .venv/bin/python \
+    torch==2.6.0 torchaudio==2.6.0 \
+    --index-url https://download.pytorch.org/whl/cu124
+uv pip install --python .venv/bin/python -r requirements.txt
 ```
 
 ### 2. FireRed sidecar environment
 
+The commit below is the version tested by this project. Pinning it avoids
+unexpected breakage from changes to upstream internal APIs or dependency files.
+
 ```bash
-uv venv --python 3.11 <repo>/envs/venv_firered
-uv pip install --python <repo>/envs/venv_firered/bin/python torch==2.7.1 torchaudio==2.7.1 \
+git clone https://github.com/FireRedTeam/FireRedASR2S envs/FireRedASR2S
+git -C envs/FireRedASR2S checkout 4e7d9aaf4482a47cec1724807026b9b151926eb5
+
+uv venv --python 3.11 envs/venv_firered
+uv pip install --python envs/venv_firered/bin/python \
+    torch==2.7.1 torchaudio==2.7.1 \
     --index-url https://download.pytorch.org/whl/cu126
-git clone https://github.com/FireRedTeam/FireRedASR2S <repo>/envs/FireRedASR2S
-# Install the remaining dependencies per the official instructions,
-# and download the FireRedASR2-AED weights
+uv pip install --python envs/venv_firered/bin/python \
+    transformers==4.57.6 numpy==1.26.4 kaldiio==2.18.1 \
+    kaldi-native-fbank==1.22.3 sentencepiece==0.2.2
+
+uvx --from "huggingface-hub==0.36.2" hf download \
+    FireRedTeam/FireRedASR2-AED \
+    --local-dir envs/pretrained_models/FireRedASR2-AED
 ```
 
-### 3. Diarization / vocal-separation environment (optional)
+### 3. Diarization / vocal-enhancement environment (optional)
+
+Before first use, accept the conditions for
+[`pyannote/speaker-diarization-community-1`](https://huggingface.co/pyannote/speaker-diarization-community-1)
+and create a Hugging Face access token.
 
 ```bash
-uv venv --python 3.11 <repo>/envs/venv_diar
-uv pip install --python <repo>/envs/venv_diar/bin/python "pyannote.audio>=4" demucs python-dotenv \
-    torch==2.7.1 torchaudio==2.7.1 --index-url https://download.pytorch.org/whl/cu126
-# Accept the pyannote/speaker-diarization-community-1 terms on HuggingFace
+uv venv --python 3.11 envs/venv_diar
+uv pip install --python envs/venv_diar/bin/python \
+    torch==2.8.0 torchaudio==2.8.0 \
+    --index-url https://download.pytorch.org/whl/cu126
+uv pip install --python envs/venv_diar/bin/python \
+    torchcodec==0.7.0 \
+    --index-url https://download.pytorch.org/whl/cpu
+uv pip install --python envs/venv_diar/bin/python \
+    pyannote.audio==4.0.7 demucs==4.1.0 python-dotenv==1.2.2
 ```
+
+TorchCodec is a pyannote dependency, but this project passes an already decoded
+waveform to pyannote and does not use TorchCodec at runtime. The CPU wheel
+avoids unnecessary CUDA video-decoding libraries.
 
 ### 4. Configuration
 
 ```bash
-cp .env.example .env   # fill in tokens and environment paths; see comments in the file
+cp .env.example .env
 ```
+
+The default paths already match the directory layout created above. Edit `.env`
+as needed:
+
+- Set `TELEGRAM_BOT_TOKEN` for Bot mode.
+- Set `TELEGRAM_ALLOWED_USER_IDS` before a public deployment. Leaving it empty allows anyone who finds the bot to use it.
+- Set `HF_TOKEN` and `ENABLE_SPEAKER_LABELS=true` to enable speaker labels in Bot mode. CLI users can instead pass `--speaker-labels`.
+- Set `ENABLE_VOCAL_SEPARATION=true` to enable Demucs-based vocal enhancement.
 
 ### 5. Usage
 
 ```bash
 # CLI: transcribe an audio file
-python3 main.py -i meeting.m4a -o transcript.txt
+.venv/bin/python main.py -i meeting.m4a -o transcript.txt
 
 # CLI: enable speaker labels
-python3 main.py -i meeting.m4a -s
+.venv/bin/python main.py -i meeting.m4a -s
 
-# Telegram Bot (directly on the host)
-python3 main.py --bot
+# Telegram Bot on the host
+.venv/bin/python main.py --bot
+```
 
-# Telegram Bot (Docker, recommended): brings up the self-hosted API server
-# and the bot together, restarts on boot; venvs and model weights are
-# mounted from the host, not baked into the image
-docker compose up -d
+### 6. WSL2/Linux Docker deployment
+
+This Compose configuration bind-mounts the host environments and model weights;
+it is not a self-contained, portable image. Complete steps 1–4 first, then set
+`TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, and `TELEGRAM_LOCAL_DIR` in `.env`.
+Create `TELEGRAM_LOCAL_DIR` on the WSL ext4 filesystem before starting.
+
+```bash
+docker compose up -d --build
 docker compose logs -f asr-bot
 ```
 
-> Note: never run the Docker bot and a host-run bot at the same time
-> (the two polling loops would steal each other's messages).
+Do not run the Docker bot and a host-run bot with the same token at the same
+time: their polling loops will compete for updates.
 
 **CLI options:**
 
 | Option | Short | Description |
 |--------|-------|-------------|
 | `--input` | `-i` | Input audio file path |
-| `--output` | `-o` | Output transcript path (omit to print to the terminal) |
+| `--output` | `-o` | Output transcript path; omit to print to the terminal |
 | `--speaker-labels` | `-s` | Enable speaker labels |
 | `--bot` | `-b` | Start Telegram Bot mode |
 
@@ -130,43 +216,52 @@ docker compose logs -f asr-bot
 |---------|-------------|
 | `/start` | Welcome message and feature overview |
 | `/help` | Usage instructions |
-| `/status` | Server GPU / RAM status and the current model |
+| `/status` | Current file, queue, GPU, RAM, and model status |
 
-### Self-hosted Telegram Bot API server (lifting the 20MB limit)
+### Self-hosted Telegram Bot API
 
-See the comments in `docker-compose.yml`: obtain an api_id/api_hash at
-https://my.telegram.org, fill them into `.env`, then `docker compose up -d`
-(starts the bot as well; for the API server alone use
-`docker compose up -d telegram-bot-api`).
-The first switch requires a logOut against the cloud API (switching back
-to the cloud takes a 10-minute wait).
+The cloud Bot API limits `getFile` downloads to 20MB. Telegram's local Bot API
+server removes the download limit; this project applies its own 2000MB incoming
+file safety limit. See the
+[official local Bot API documentation](https://core.telegram.org/bots/api#using-a-local-bot-api-server).
+
+Obtain an `api_id` and `api_hash` from
+[my.telegram.org](https://my.telegram.org), put them in `.env`, and start
+Compose. For the API server alone:
+
+```bash
+docker compose up -d telegram-bot-api
+```
+
+Before switching from the cloud API to a local server, call `logOut` as
+described in the official documentation. After switching back, the cloud API
+has a 10-minute login wait.
 
 ---
 
 ## 📁 Project Layout
 
-```
+```text
 .
 ├── main.py                     # CLI / Bot entry point
 ├── sidecar/
-│   ├── firered_server.py       # FireRed persistent HTTP server (runs in venv_firered)
-│   ├── diar_runner.py          # pyannote community-1 diarization (runs in venv_diar)
-│   └── vocal_separate.py       # Demucs vocal separation (runs in venv_diar)
+│   ├── firered_server.py       # FireRed persistent HTTP server
+│   ├── diar_runner.py          # pyannote community-1 diarization
+│   └── vocal_separate.py       # Demucs-based vocal enhancement
 ├── src/
-│   ├── asr_base.py             # ASR model abstract interface
+│   ├── asr_base.py             # ASR model interface
 │   ├── asr_model.py            # Engine loading
-│   ├── firered_model.py        # FireRed sidecar client (startup/monitoring/transcription/s2twp)
-│   ├── diarization.py          # Speaker labels (subprocess wrapper + same-speaker merging)
-│   ├── vad.py                  # Silero VAD (tunable threshold, smart splits at silence, gain)
-│   ├── audio_utils.py          # Conversion / vocal-separation wrapper / temp cleanup
-│   ├── transcriber.py          # Unified transcription flow (retries, hallucination filter, markers)
-│   ├── config.py               # Configuration management (validated at startup)
+│   ├── firered_model.py        # FireRed sidecar client
+│   ├── diarization.py          # Speaker-label wrapper and segment merging
+│   ├── vad.py                  # Silero VAD
+│   ├── audio_utils.py          # Conversion, enhancement, and cleanup
+│   ├── transcriber.py          # Unified transcription flow
+│   ├── config.py               # Configuration loading and validation
 │   ├── logger.py               # Logging
-│   └── telegram_bot.py         # Telegram Bot (whitelist, /status, self-hosted API, stats)
+│   └── telegram_bot.py         # Telegram Bot
 ├── tests/                      # pytest tests
-├── docs/                       # Experiment reports (gitignored)
-├── Dockerfile                  # Thin runtime image for the bot (system deps; envs are mounted)
-├── docker-compose.yml          # One-command self-hosted Telegram API + bot
+├── Dockerfile                  # Thin WSL2/Linux runtime image
+├── docker-compose.yml          # Local Telegram API + ASR bot
 └── requirements.txt            # Main-environment dependencies
 ```
 
@@ -175,6 +270,6 @@ to the cloud takes a 10-minute wait).
 ## 📜 License
 
 - **This project's code**: MIT (see [LICENSE](LICENSE))
-- **FireRedASR2-AED**: Apache 2.0 ([FireRedTeam/FireRedASR2-AED](https://huggingface.co/FireRedTeam/FireRedASR2-AED))
-- **pyannote/speaker-diarization-community-1**: CC-BY-4.0 (terms acceptance required)
-- **Demucs**: MIT
+- **FireRedASR2-AED**: Apache 2.0 ([model card](https://huggingface.co/FireRedTeam/FireRedASR2-AED))
+- **pyannote/speaker-diarization-community-1**: CC-BY-4.0 ([model card](https://huggingface.co/pyannote/speaker-diarization-community-1); conditions acceptance required)
+- **Demucs**: MIT ([repository](https://github.com/facebookresearch/demucs))

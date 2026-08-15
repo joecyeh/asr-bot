@@ -1,11 +1,12 @@
 """
 FireRedASR2-AED 模型模組（sidecar client）。
 
-FireRed 官方要求 Python ≥3.11 / 較新 torch，與本專案環境（3.10）不相容，
-故模型跑在獨立環境的 sidecar 行程（sidecar/firered_server.py），
+本專案測試的 FireRed 組合使用 Python 3.11 / torch 2.7.1，
+與主環境（Python 3.10 / torch 2.6.0）不同，故模型跑在獨立環境的
+sidecar 行程（sidecar/firered_server.py），
 本模組負責：啟動/監控 sidecar、透過 localhost HTTP 轉錄、簡轉繁。
 
-生命週期安全設計（2026-07 雙 review 後強化）：
+生命週期安全設計：
 - 啟動前預檢 port：已有人回應 /health 即拒絕啟動（防與孤兒 sidecar 共用）
 - /health 回傳 PID，client 核對是否為自己啟動的行程（防假健康）
 - 啟動失敗路徑一律回收子行程；kill 後必 wait 收屍
