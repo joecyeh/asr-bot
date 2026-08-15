@@ -625,7 +625,8 @@ def test_process_audio_total_elapsed_includes_download_and_queue(monkeypatch):
                 f.write(b"audio")
 
     class _Bot:
-        async def get_file(self, file_id):
+        # **kwargs：生產碼會帶 read_timeout 等 PTB 參數，假物件要照單全收
+        async def get_file(self, file_id, **kwargs):
             return _File()
 
     class _Message:
@@ -666,10 +667,12 @@ def test_process_audio_total_elapsed_includes_download_and_queue(monkeypatch):
         )
 
         original_download = _File.download_to_drive
+        downloaded = asyncio.Event()
 
         async def download_then_advance(self, path):
             await original_download(self, path)
             clock[0] = 150.0
+            downloaded.set()
 
         monkeypatch.setattr(_File, "download_to_drive", download_then_advance)
 
@@ -689,8 +692,9 @@ def test_process_audio_total_elapsed_includes_download_and_queue(monkeypatch):
                 file_size=5,
             )
         )
-        while clock[0] < 150.0:
-            await asyncio.sleep(0)
+        # 等下載完成（帶真實 timeout：介面不符等回歸會讓下載永遠不發生，
+        # 這裡要明確失敗而非 100% CPU 永久空轉）
+        await asyncio.wait_for(downloaded.wait(), timeout=5)
 
         assert "前面還有 1 件" in update.message.replies[0]
         clock[0] = 200.0  # 排隊等待 50 秒後才輪到
