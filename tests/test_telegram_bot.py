@@ -340,6 +340,149 @@ def test_cmd_model_rejected_while_transcribing(monkeypatch):
     assert tb._model is old_model  # 模型未被卸載
 
 
+def test_switch_model_cancels_if_audio_arrives_before_lock(monkeypatch):
+    """busy 檢查通過後、取得鎖前有音檔進入（TOCTOU）：鎖內重查要取消切換。"""
+    config = AppConfig()
+    config.asr_engine = "breeze"
+    old_model = object()
+    monkeypatch.setattr(tb, "_config", config)
+    monkeypatch.setattr(tb, "_model", old_model)
+    monkeypatch.setattr(tb, "_processing_audio_count", 1)  # 模擬搶先進入的音檔
+    monkeypatch.setattr(
+        tb, "load_model",
+        lambda cfg: (_ for _ in ()).throw(AssertionError("不應嘗試載入")),
+    )
+    edits = []
+
+    async def edit(text):
+        edits.append(text)
+
+    asyncio.run(tb._switch_model("firered", edit))
+
+    assert any("切換取消" in e for e in edits)
+    assert config.asr_engine == "breeze"
+    assert tb._model is old_model
+
+
+def test_switch_model_rollback_restores_idle_flags(monkeypatch):
+    """回退成功也要重設閒置釋放狀態機，否則 idle loop 從此失效。"""
+    config = AppConfig()
+    config.asr_engine = "firered"
+    rollback_model = object()
+
+    def fake_load_model(cfg):
+        if cfg.asr_engine == "breeze":
+            raise RuntimeError("模擬載入失敗")
+        return rollback_model
+
+    monkeypatch.setattr(tb, "_config", config)
+    monkeypatch.setattr(tb, "_model", object())
+    monkeypatch.setattr(tb, "_model_released_for_idle", True)
+    monkeypatch.setattr(tb, "load_model", fake_load_model)
+    edits = []
+
+    async def edit(text):
+        edits.append(text)
+
+    asyncio.run(tb._switch_model("breeze", edit))
+
+    assert tb._model is rollback_model
+    assert tb._model_released_for_idle is False
+    assert any("回退" in e for e in edits)
+
+
+def test_switch_model_rollback_edit_failure_not_misreported(monkeypatch):
+    """回退成功但 Telegram edit 失敗：不得誤報「回退也失敗」，模型狀態要正確。"""
+    config = AppConfig()
+    config.asr_engine = "firered"
+    rollback_model = object()
+
+    def fake_load_model(cfg):
+        if cfg.asr_engine == "breeze":
+            raise RuntimeError("模擬載入失敗")
+        return rollback_model
+
+    monkeypatch.setattr(tb, "_config", config)
+    monkeypatch.setattr(tb, "_model", object())
+    monkeypatch.setattr(tb, "load_model", fake_load_model)
+
+    async def edit(text):
+        raise RuntimeError("Telegram 暫時異常")
+
+    asyncio.run(tb._switch_model("breeze", edit))  # 不得拋例外
+
+    assert tb._model is rollback_model  # 回退確實成功
+    assert config.asr_engine == "firered"
+
+
+def test_cmd_model_reloads_current_engine_when_model_missing(monkeypatch):
+    """雙重失敗後 _model=None：/model <目前引擎> 應觸發重載而非回「已是」。"""
+    config = AppConfig()
+    config.asr_engine = "firered"
+    reloaded = object()
+    load_calls = []
+
+    def fake_load_model(cfg):
+        load_calls.append(cfg.asr_engine)
+        return reloaded
+
+    monkeypatch.setattr(tb, "_config", config)
+    monkeypatch.setattr(tb, "_model", None)
+    monkeypatch.setattr(tb, "load_model", fake_load_model)
+
+    update = _fake_update()
+    asyncio.run(tb.cmd_model(update, _fake_context(["firered"])))
+
+    assert load_calls == ["firered"]
+    assert tb._model is reloaded
+
+
+def test_process_audio_queues_during_switch_and_reports_missing_model(monkeypatch, tmp_path):
+    """切換期間（_model=None）上傳不得被「系統尚未就緒」退件；
+    進入席位後模型仍為 None（雙重失敗）才明確告知。"""
+    from src.transcriber import TranscriptResult
+
+    class _File:
+        file_path = None
+
+        async def download_to_drive(self, path):
+            with open(path, "wb") as f:
+                f.write(b"audio")
+
+    class _Bot:
+        async def get_file(self, file_id, **kwargs):
+            return _File()
+
+    async def immediate_to_thread(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    async def scenario():
+        monkeypatch.setattr(tb, "_model", None)  # 切換失敗後的狀態
+        monkeypatch.setattr(tb, "_config", AppConfig())
+        monkeypatch.setattr(tb, "_transcribe_lock", asyncio.Lock())
+        monkeypatch.setattr(tb, "_queue_notice_lock", asyncio.Lock())
+        monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
+        monkeypatch.setattr(tb, "_processing_audio_count", 0)
+        monkeypatch.setattr(tb.asyncio, "to_thread", immediate_to_thread)
+        monkeypatch.setattr(tb, "_probe_duration_sec", lambda path: 5.0)
+
+        update = SimpleNamespace(
+            message=_FakeMessage(),
+            effective_user=SimpleNamespace(id=42),
+        )
+        context = SimpleNamespace(bot=_Bot())
+        await tb._process_audio(
+            update, context, file_id="f", file_name="a.m4a", file_size=5
+        )
+
+        # 不是「系統尚未就緒」退件，而是入列後在席位內明確回報
+        assert all("尚未就緒" not in r for r in update.message.replies)
+        assert any("模型目前不可用" in e for e in update.message.sent[0].edits)
+        assert not tb._transcription_queue  # 佇列有清乾淨
+
+    asyncio.run(scenario())
+
+
 def test_model_callback_rejected_while_queue_nonempty(monkeypatch):
     config = AppConfig()
     config.asr_engine = "breeze"
@@ -665,6 +808,8 @@ def test_process_audio_total_elapsed_includes_download_and_queue(monkeypatch):
     class _Bot:
         # **kwargs：生產碼會帶 read_timeout 等 PTB 參數，假物件要照單全收
         async def get_file(self, file_id, **kwargs):
+            # 大檔下載逾時修正的回歸防護：拿掉 read_timeout 這個測試要爆
+            assert kwargs.get("read_timeout") == 180
             return _File()
 
     class _Message:
@@ -698,8 +843,10 @@ def test_process_audio_total_elapsed_includes_download_and_queue(monkeypatch):
         monkeypatch.setattr(
             tb,
             "transcribe_file",
+            # 順帶模擬引擎全域值在轉錄之後被改掉：完成訊息要標「席位內快照」
             lambda *args: (
                 clock.__setitem__(0, 225.4)
+                or setattr(tb._config, "asr_engine", "breeze")
                 or TranscriptResult(text="逐字稿", language="zh")
             ),
         )
@@ -743,6 +890,8 @@ def test_process_audio_total_elapsed_includes_download_and_queue(monkeypatch):
         assert update.message.documents == ["meeting_逐字稿.txt"]
         assert update.message.sent.edits[0] == "🎙️ 正在轉錄：meeting.m4a"
         assert "⏱️ 總處理耗時：125 秒" in update.message.sent.edits[-1]
+        # 引擎標註用席位內快照（firered），不受轉錄後的全域值（breeze）影響
+        assert "🤖 模型：firered" in update.message.sent.edits[-1]
         assert not tb._transcription_queue
 
     asyncio.run(scenario())

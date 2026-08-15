@@ -400,22 +400,37 @@ async def _switch_model(target: str, edit) -> None:
 
     # 在轉錄鎖內切換，避免轉錄進行到一半時換掉模型
     async with _transcribe_lock:
+        # 鎖內重查：busy 檢查到取得鎖之間可能有新音檔入列或另一個切換先執行
+        # （TOCTOU），以取得鎖當下的狀態為準
+        if _processing_audio_count or _transcription_queue:
+            await edit("⚠️ 切換取消：剛有音檔進入佇列，全部完成後再試。")
+            return
+        if target == _config.asr_engine.lower() and _model is not None:
+            await edit(f"ℹ️ 目前已是 {_engine_display(target)} 模型，無需切換。")
+            return
+
         old_engine = _config.asr_engine
 
-        # 先卸載舊模型釋放 VRAM；卸載失敗照樣繼續（目標是換上新模型）
+        # 先卸載舊模型釋放 VRAM；卸載失敗照樣繼續（目標是換上新模型）。
+        # 整段丟 worker thread：close/gc/empty_cache 都可能卡數百 ms，
+        # 不可佔住 event loop
         old_model = _model
         _model = None
-        if old_model is not None:
-            close = getattr(old_model, "close", None)
-            if callable(close):
-                try:
-                    await asyncio.to_thread(close)
-                except Exception:
-                    logger.error("卸載舊模型時發生錯誤，仍繼續切換", exc_info=True)
+
+        def _unload():
+            if old_model is not None:
+                close = getattr(old_model, "close", None)
+                if callable(close):
+                    close()
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+
+        try:
+            await asyncio.to_thread(_unload)
+        except Exception:
+            logger.error("卸載舊模型時發生錯誤，仍繼續切換", exc_info=True)
         del old_model
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
 
         _config.asr_engine = target
         try:
@@ -427,22 +442,38 @@ async def _switch_model(target: str, edit) -> None:
             _config.asr_engine = old_engine
             try:
                 _model = await asyncio.to_thread(load_model, _config)
-                await edit(
-                    f"❌ 切換至 {target} 失敗，已回退至 {old_engine} 模型。"
-                )
             except Exception as e2:
                 logger.error(f"回退模型 {old_engine} 重載失敗：{e2}", exc_info=True)
+                try:
+                    await edit(
+                        f"❌ 切換至 {_engine_display(target)} 失敗，"
+                        f"且回退 {_engine_display(old_engine)} 也失敗，"
+                        "目前無法轉錄。可用 /model 重試載入，或聯絡管理員重啟 Bot。"
+                    )
+                except Exception:
+                    logger.warning("更新切換結果訊息失敗", exc_info=True)
+                return
+            # 回退成功也要恢復閒置釋放狀態機（否則 idle loop 會誤以為已釋放）
+            _model_released_for_idle = False
+            _last_audio_activity_at = monotonic()
+            # UI 通知與模型載入分開處理：edit 失敗不代表回退失敗
+            try:
                 await edit(
-                    f"❌ 切換至 {target} 失敗，且回退 {old_engine} 也失敗，"
-                    "目前無法轉錄，請聯絡管理員重啟 Bot。"
+                    f"❌ 切換至 {_engine_display(target)} 失敗，"
+                    f"已回退至 {_engine_display(old_engine)} 模型。"
                 )
+            except Exception:
+                logger.warning("回退成功，但更新 Telegram 訊息失敗", exc_info=True)
             return
         # 新模型剛載好視同一次活動：閒置釋放計時器重新起算
         _model_released_for_idle = False
         _last_audio_activity_at = monotonic()
 
     logger.info(f"ASR 模型已切換：{old_engine} → {target}")
-    await edit(f"✅ 已切換至 {_engine_display(target)} 模型。")
+    try:
+        await edit(f"✅ 已切換至 {_engine_display(target)} 模型。")
+    except Exception:
+        logger.warning("切換成功，但更新 Telegram 訊息失敗", exc_info=True)
 
 
 async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -481,7 +512,8 @@ async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         )
         return
 
-    if target == _config.asr_engine.lower():
+    # _model 為 None（切換雙重失敗後）時不擋：讓 /model <目前引擎> 觸發重載
+    if target == _config.asr_engine.lower() and _model is not None:
         await update.message.reply_text(
             f"ℹ️ 目前已是 {_engine_display(target)} 模型，無需切換。"
         )
@@ -533,7 +565,8 @@ async def handle_model_callback(
         )
         return
 
-    if target == _config.asr_engine.lower():
+    # _model 為 None（切換雙重失敗後）時不擋：讓按鈕觸發重載
+    if target == _config.asr_engine.lower() and _model is not None:
         await query.edit_message_text(
             f"ℹ️ 目前已是 {_engine_display(target)} 模型，無需切換。"
         )
@@ -722,7 +755,10 @@ async def _process_audio(
     logger = _get_logger()
     global _model, _config, _processing_audio_count, _last_audio_activity_at
 
-    if _model is None or _config is None:
+    # 只擋設定未就緒；_model 為 None（模型切換進行中）時照常入列，
+    # 進入轉錄席位（等到切換釋放鎖）後再檢查模型可用性——切換期間
+    # 上傳的音檔會排隊等待，而不是被「系統尚未就緒」退件
+    if _config is None:
         await update.message.reply_text("❌ 系統尚未就緒，請稍後再試。")
         return
 
@@ -799,6 +835,17 @@ async def _process_audio(
         # 2. 轉錄：丟到 worker thread 執行，避免同步推論卡死 bot 的 event loop
         #    （否則轉錄期間 bot 對所有使用者完全無回應）；lock 讓推論一次一件
         async with _transcription_slot(processing_msg, queue_entry):
+            # 席位內（持轉錄鎖）模型不可能被切換：此時仍為 None 代表
+            # 先前的切換雙重失敗，明確告知而非丟 generic 錯誤
+            if _model is None:
+                await processing_msg.edit_text(
+                    "❌ 模型目前不可用（切換失敗後尚未恢復），"
+                    "請用 /model 重新載入後再傳一次。"
+                )
+                return
+            # 持鎖期間引擎不會變，在此快照供完成訊息標註——
+            # 鎖釋放後到訊息送出前可能發生切換，屆時全域值會標錯
+            engine_used = _config.asr_engine if _config else ""
             result = await _run_transcription_worker(temp_input)
 
         if not result.text.strip() and not (result.formatted_text or "").strip():
@@ -825,9 +872,9 @@ async def _process_audio(
         # 從開始接收算到逐字稿準備完成，包含下載、檢查、排隊與實際轉錄。
         elapsed_sec = monotonic() - process_start
         stats_line = _format_stats_line(duration_sec, elapsed_sec)
-        # 標註使用的模型：切換是全域狀態，讓每份逐字稿可追溯出自哪個引擎
+        # 標註使用的模型：用轉錄席位內的快照，不讀全域（見席位內註解）
         engine_tag = (
-            f"🤖 模型：{_engine_display(_config.asr_engine)}\n" if _config else ""
+            f"🤖 模型：{_engine_display(engine_used)}\n" if engine_used else ""
         )
         await processing_msg.edit_text(
             f"{lang_info}{engine_tag}✅ 轉錄完成（{len(output_text)} 字）\n"
