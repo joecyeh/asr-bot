@@ -181,13 +181,16 @@ class FireRedASRModel(ASRModelBase):
         return True
 
     def close(self) -> None:
-        self._terminate_proc()
-        if self._log_handle:
-            self._log_handle.close()
-            self._log_handle = None
-        # 已無 sidecar 需要收，解除 atexit 引用讓本實例可被 GC；
+        # finally 保證解除 atexit 引用（讓本實例可被 GC），即使收尾途中
+        # 拋例外——否則切換路徑上的 atexit 累積修正會在異常路徑失效；
         # 之後若經 _ensure_alive 重啟，_start_sidecar 會重新註冊
-        atexit.unregister(self.close)
+        try:
+            self._terminate_proc()
+            if self._log_handle:
+                self._log_handle.close()
+                self._log_handle = None
+        finally:
+            atexit.unregister(self.close)
 
     # ---- ASRModelBase ----
 

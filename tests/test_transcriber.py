@@ -370,3 +370,21 @@ def test_transcribe_with_diarization_stops_on_cancel(monkeypatch, tmp_path):
         )
 
     assert model.calls == 1  # 第二段未開始
+
+
+def test_transcribe_with_vad_cancelled_during_vad_raises(monkeypatch):
+    """VAD 期間被 /stop 且結果為空段落：要拋取消，不得誤報「未偵測到語音」。"""
+    import threading
+
+    cancel = threading.Event()
+
+    def fake_detect(*a, **k):
+        cancel.set()  # 模擬 VAD 執行期間使用者按下 /stop
+        return []
+
+    monkeypatch.setattr(vad_mod, "detect_speech_segments", fake_detect)
+
+    with pytest.raises(transcriber.TranscriptionCancelled):
+        transcriber._transcribe_with_vad(
+            object(), "x.wav", AppConfig(), cancel_event=cancel
+        )
