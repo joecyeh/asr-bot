@@ -133,12 +133,261 @@ class _FakeMessage:
         return sent
 
 
+class _FakeCallbackQuery:
+    def __init__(self, data):
+        self.data = data
+        self.answers = []
+        self.edits = []
+
+    async def answer(self, text=None, show_alert=False):
+        self.answers.append((text, show_alert))
+
+    async def edit_message_text(self, text, **kwargs):
+        self.edits.append(text)
+        return self
+
+
 def _fake_update(user_id=42):
     return SimpleNamespace(
         effective_user=SimpleNamespace(id=user_id, full_name="Test User"),
         message=_FakeMessage(),
         callback_query=None,
     )
+
+
+def _fake_callback_update(data, user_id=42):
+    return SimpleNamespace(
+        effective_user=SimpleNamespace(id=user_id, full_name="Test User"),
+        message=None,
+        callback_query=_FakeCallbackQuery(data),
+    )
+
+
+def _fake_context(args=None):
+    return SimpleNamespace(args=args or [])
+
+
+class _SpyModel:
+    """記錄 close() 呼叫次數的假模型。"""
+
+    def __init__(self):
+        self.close_calls = 0
+
+    def close(self):
+        self.close_calls += 1
+
+
+def test_cmd_model_rejects_unauthorized_user(monkeypatch):
+    config = AppConfig()
+    config.asr_engine = "firered"
+    config.telegram_allowed_user_ids = frozenset({1})
+    old_model = object()
+    monkeypatch.setattr(tb, "_config", config)
+    monkeypatch.setattr(tb, "_model", old_model)
+
+    update = _fake_update(user_id=999)
+    asyncio.run(tb.cmd_model(update, _fake_context(["breeze"])))
+
+    assert "🚫" in update.message.replies[0]
+    assert config.asr_engine == "firered"  # 未切換
+    assert tb._model is old_model  # 模型未被卸載
+
+
+def test_cmd_model_without_args_shows_keyboard(monkeypatch):
+    config = AppConfig()
+    config.asr_engine = "firered"
+    monkeypatch.setattr(tb, "_config", config)
+    monkeypatch.setattr(tb, "_model", object())
+
+    update = _fake_update()
+    asyncio.run(tb.cmd_model(update, _fake_context([])))
+
+    reply = update.message.replies[0]
+    assert "目前模型：firered" in reply
+
+    markup = update.message.reply_markups[0]
+    assert markup is not None
+    callback_data = [
+        btn.callback_data for row in markup.inline_keyboard for btn in row
+    ]
+    assert callback_data == ["model:firered", "model:breeze"]
+
+
+def test_cmd_model_rejects_unknown_model(monkeypatch):
+    config = AppConfig()
+    config.asr_engine = "firered"
+    old_model = object()
+    monkeypatch.setattr(tb, "_config", config)
+    monkeypatch.setattr(tb, "_model", old_model)
+
+    update = _fake_update()
+    asyncio.run(tb.cmd_model(update, _fake_context(["whisper"])))
+
+    assert "未知的模型" in update.message.replies[0]
+    assert config.asr_engine == "firered"
+    assert tb._model is old_model
+
+
+def test_cmd_model_noop_when_already_active(monkeypatch):
+    config = AppConfig()
+    config.asr_engine = "firered"
+    old_model = object()
+    monkeypatch.setattr(tb, "_config", config)
+    monkeypatch.setattr(tb, "_model", old_model)
+
+    update = _fake_update()
+    asyncio.run(tb.cmd_model(update, _fake_context(["firered"])))
+
+    assert "已是" in update.message.replies[0]
+    assert tb._model is old_model
+
+
+def test_cmd_model_switches_model_and_closes_old(monkeypatch):
+    """切換須：先 close() 舊模型（收 sidecar／釋放 VRAM）→ 載入新模型。"""
+    config = AppConfig()
+    config.asr_engine = "firered"
+    old_model = _SpyModel()
+    new_model = object()
+    load_calls = []
+
+    def fake_load_model(cfg):
+        load_calls.append(cfg.asr_engine)
+        return new_model
+
+    monkeypatch.setattr(tb, "_config", config)
+    monkeypatch.setattr(tb, "_model", old_model)
+    monkeypatch.setattr(tb, "_model_released_for_idle", True)
+    monkeypatch.setattr(tb, "load_model", fake_load_model)
+
+    update = _fake_update()
+    asyncio.run(tb.cmd_model(update, _fake_context(["breeze"])))
+
+    assert old_model.close_calls == 1
+    assert load_calls == ["breeze"]
+    assert config.asr_engine == "breeze"
+    assert tb._model is new_model
+    # 新模型剛載好，閒置釋放旗標必須歸零，否則下一輪 idle 檢查會誤判
+    assert tb._model_released_for_idle is False
+    assert any("✅" in e for e in update.message.sent[0].edits)
+
+
+def test_cmd_model_rolls_back_on_load_failure(monkeypatch):
+    config = AppConfig()
+    config.asr_engine = "firered"
+    rollback_model = object()
+    load_calls = []
+
+    def fake_load_model(cfg):
+        load_calls.append(cfg.asr_engine)
+        if cfg.asr_engine == "breeze":
+            raise RuntimeError("模擬載入失敗")
+        return rollback_model
+
+    monkeypatch.setattr(tb, "_config", config)
+    monkeypatch.setattr(tb, "_model", _SpyModel())
+    monkeypatch.setattr(tb, "load_model", fake_load_model)
+
+    update = _fake_update()
+    asyncio.run(tb.cmd_model(update, _fake_context(["breeze"])))
+
+    assert load_calls == ["breeze", "firered"]
+    assert config.asr_engine == "firered"  # 已還原
+    assert tb._model is rollback_model
+    edits = update.message.sent[0].edits
+    assert any("❌" in e and "回退" in e for e in edits)
+
+
+def test_cmd_model_close_failure_does_not_block_switch(monkeypatch):
+    """舊模型 close() 拋例外不得中斷切換（目標是換上新模型）。"""
+    config = AppConfig()
+    config.asr_engine = "firered"
+    new_model = object()
+
+    class _BrokenModel:
+        def close(self):
+            raise RuntimeError("sidecar 收屍失敗")
+
+    monkeypatch.setattr(tb, "_config", config)
+    monkeypatch.setattr(tb, "_model", _BrokenModel())
+    monkeypatch.setattr(tb, "load_model", lambda cfg: new_model)
+
+    update = _fake_update()
+    asyncio.run(tb.cmd_model(update, _fake_context(["breeze"])))
+
+    assert config.asr_engine == "breeze"
+    assert tb._model is new_model
+    assert any("✅" in e for e in update.message.sent[0].edits)
+
+
+# =====================================================
+# /model inline keyboard callback
+# =====================================================
+
+def test_model_callback_rejects_unauthorized_user(monkeypatch):
+    config = AppConfig()
+    config.asr_engine = "firered"
+    config.telegram_allowed_user_ids = frozenset({1})
+    old_model = object()
+    monkeypatch.setattr(tb, "_config", config)
+    monkeypatch.setattr(tb, "_model", old_model)
+
+    update = _fake_callback_update("model:breeze", user_id=999)
+    asyncio.run(tb.handle_model_callback(update, _fake_context()))
+
+    text, show_alert = update.callback_query.answers[0]
+    assert "🚫" in text
+    assert show_alert is True
+    assert config.asr_engine == "firered"
+    assert tb._model is old_model
+    assert update.callback_query.edits == []  # 未進入切換流程
+
+
+def test_model_callback_switches_model(monkeypatch):
+    config = AppConfig()
+    config.asr_engine = "firered"
+    new_model = object()
+
+    monkeypatch.setattr(tb, "_config", config)
+    monkeypatch.setattr(tb, "_model", _SpyModel())
+    monkeypatch.setattr(tb, "load_model", lambda cfg: new_model)
+
+    update = _fake_callback_update("model:breeze")
+    asyncio.run(tb.handle_model_callback(update, _fake_context()))
+
+    assert config.asr_engine == "breeze"
+    assert tb._model is new_model
+    edits = update.callback_query.edits
+    assert any("⏳" in e for e in edits)  # 先顯示切換中
+    assert any("✅" in e for e in edits)  # 完成後更新結果
+
+
+def test_model_callback_rejects_unknown_model(monkeypatch):
+    config = AppConfig()
+    config.asr_engine = "firered"
+    old_model = object()
+    monkeypatch.setattr(tb, "_config", config)
+    monkeypatch.setattr(tb, "_model", old_model)
+
+    update = _fake_callback_update("model:whisper")
+    asyncio.run(tb.handle_model_callback(update, _fake_context()))
+
+    assert any("未知的模型" in e for e in update.callback_query.edits)
+    assert config.asr_engine == "firered"
+    assert tb._model is old_model
+
+
+def test_model_callback_noop_when_already_active(monkeypatch):
+    config = AppConfig()
+    config.asr_engine = "firered"
+    old_model = object()
+    monkeypatch.setattr(tb, "_config", config)
+    monkeypatch.setattr(tb, "_model", old_model)
+
+    update = _fake_callback_update("model:firered")
+    asyncio.run(tb.handle_model_callback(update, _fake_context()))
+
+    assert any("已是" in e for e in update.callback_query.edits)
+    assert tb._model is old_model
 
 
 def test_format_stats_line_with_both_values():

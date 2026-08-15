@@ -5,6 +5,7 @@ Telegram Bot 模組。
 """
 
 import asyncio
+import gc
 import os
 import shutil
 import subprocess
@@ -15,17 +16,19 @@ from dataclasses import dataclass, field
 from time import monotonic
 
 import torch
-from telegram import Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
     filters,
 )
 
+from .asr_model import load_model
 from .audio_utils import cleanup_stale_temp_files, cleanup_temp_files, is_supported_audio
-from .config import AppConfig
+from .config import AppConfig, SUPPORTED_ENGINES
 from .logger import get_logger
 from .transcriber import TranscriptResult, _format_time, transcribe_file
 
@@ -231,7 +234,8 @@ async def _run_transcription_worker(temp_input: str) -> TranscriptResult:
     因此以 shield 保住 worker，直到它完成後才把取消傳回呼叫端並釋放鎖。
     """
     global _model_released_for_idle
-    # idle 關閉後，FireRedASRModel.transcribe() 會在 worker 內自動重啟 sidecar。
+    # idle 釋放後，模型的 transcribe() 會在 worker 內自動重載
+    # （FireRed 重啟 sidecar；Breeze 重載 CT2 模型）。
     _model_released_for_idle = False
     worker_task = asyncio.create_task(
         asyncio.to_thread(transcribe_file, _model, temp_input, _config)
@@ -308,7 +312,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "支援格式：m4a、mp3、ogg、flac、wav、opus 等\n"
         "⏱️ 逐字稿會附上時間戳記方便對照。\n"
         "👥 可選：啟用語者標籤後會標註說話者。\n"
-        "🖥️ /status 可查看伺服器狀態。"
+        "🖥️ /status 可查看伺服器狀態。\n"
+        "🔧 /model 可查看或切換語音辨識模型（firered / breeze）。"
     )
 
 
@@ -319,7 +324,9 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "1️⃣ 按住聊天室的 🎤 麥克風即時錄音，放開送出；\n"
         "2️⃣ 或按 📎 迴紋針上傳現成的音檔（m4a / mp3 / wav…）\n"
         "3️⃣ 稍等片刻，我會回傳逐字稿\n\n"
-        "🖥️ /status — 查看目前檔案、等待件數與 GPU / RAM 狀態\n\n"
+        "🖥️ /status — 查看目前檔案、等待件數與 GPU / RAM 狀態\n"
+        "🔧 /model — 查看目前模型，並可用按鈕切換\n"
+        "🔧 /model <名稱> — 直接切換模型（firered / breeze）\n\n"
         "💡 逐字稿一律以 .txt 檔案回傳，並附上語言、音檔時長與"
         "包含排隊等待的總處理耗時。"
     )
@@ -330,7 +337,185 @@ BOT_COMMANDS = [
     ("start", "顯示歡迎訊息與功能簡介"),
     ("help", "顯示使用說明"),
     ("status", "查看目前檔案、佇列與 GPU / RAM"),
+    ("model", "查看或切換 ASR 模型（firered / breeze）"),
 ]
+
+
+# /model 指令的按鈕清單（label, engine）
+_MODEL_BUTTONS = [
+    ("FireRed（普通話，準確度優先）", "firered"),
+    ("Breeze（台灣國語／台語，速度優先）", "breeze"),
+]
+
+
+def _model_keyboard() -> InlineKeyboardMarkup:
+    """組出 /model 的模型切換按鈕。"""
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(label, callback_data=f"model:{engine}")]
+        for label, engine in _MODEL_BUTTONS
+    ])
+
+
+async def _switch_model(target: str, edit) -> None:
+    """
+    執行模型切換（/model 指令與按鈕 callback 共用）。
+
+    在 _transcribe_lock 內先卸載舊模型（含 close()：FireRed 要收 sidecar、
+    Breeze 要釋放 CT2 模型，GPU 同時放不下兩個模型）、再載入新模型；
+    載入失敗回退原模型。切換為 runtime 狀態，不寫回 .env——
+    重啟後回到 .env 的 ASR_ENGINE。
+
+    Args:
+        target: 目標引擎名稱（已通過白名單與 SUPPORTED_ENGINES 驗證）。
+        edit: async callable(text)，用於更新進度／結果訊息。
+    """
+    global _model, _config, _model_released_for_idle, _last_audio_activity_at
+    logger = _get_logger()
+
+    # 在轉錄鎖內切換，避免轉錄進行到一半時換掉模型
+    async with _transcribe_lock:
+        old_engine = _config.asr_engine
+
+        # 先卸載舊模型釋放 VRAM；卸載失敗照樣繼續（目標是換上新模型）
+        old_model = _model
+        _model = None
+        if old_model is not None:
+            close = getattr(old_model, "close", None)
+            if callable(close):
+                try:
+                    await asyncio.to_thread(close)
+                except Exception:
+                    logger.error("卸載舊模型時發生錯誤，仍繼續切換", exc_info=True)
+        del old_model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+        _config.asr_engine = target
+        try:
+            # 丟 worker thread 載入，避免卡住 event loop
+            _model = await asyncio.to_thread(load_model, _config)
+        except Exception as e:
+            logger.error(f"切換模型至 {target} 失敗：{e}", exc_info=True)
+            # 回退：還原設定並重載原模型
+            _config.asr_engine = old_engine
+            try:
+                _model = await asyncio.to_thread(load_model, _config)
+                await edit(
+                    f"❌ 切換至 {target} 失敗，已回退至 {old_engine} 模型。"
+                )
+            except Exception as e2:
+                logger.error(f"回退模型 {old_engine} 重載失敗：{e2}", exc_info=True)
+                await edit(
+                    f"❌ 切換至 {target} 失敗，且回退 {old_engine} 也失敗，"
+                    "目前無法轉錄，請聯絡管理員重啟 Bot。"
+                )
+            return
+        # 新模型剛載好視同一次活動：閒置釋放計時器重新起算
+        _model_released_for_idle = False
+        _last_audio_activity_at = monotonic()
+
+    logger.info(f"ASR 模型已切換：{old_engine} → {target}")
+    await edit(
+        f"✅ 已切換至 {target} 模型。\n"
+        "＊重啟後將回到 .env 的 ASR_ENGINE 設定。"
+    )
+
+
+async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    處理 /model 指令：查看或切換語音辨識模型。
+
+    - 無參數：顯示目前模型 + inline keyboard 按鈕（點按鈕即切換）。
+    - /model <名稱>：直接切換（進階用法）。
+    """
+    global _config
+    logger = _get_logger()
+
+    if await _reject_if_unauthorized(update):
+        return
+
+    if _config is None:
+        await update.message.reply_text("❌ 系統尚未就緒，請稍後再試。")
+        return
+
+    engines_text = " / ".join(SUPPORTED_ENGINES)
+
+    # 無參數：顯示目前模型與切換按鈕
+    if not context.args:
+        await update.message.reply_text(
+            f"🔧 目前模型：{_config.asr_engine}\n\n"
+            "點下方按鈕切換模型（或用 /model <名稱>）：\n"
+            "＊切換僅在本次執行期間有效，重啟後回到 .env 的 ASR_ENGINE 設定。",
+            reply_markup=_model_keyboard(),
+        )
+        return
+
+    target = context.args[0].strip().lower()
+    if target not in SUPPORTED_ENGINES:
+        await update.message.reply_text(
+            f"⚠️ 未知的模型：{target}\n可用模型：{engines_text}"
+        )
+        return
+
+    if target == _config.asr_engine.lower():
+        await update.message.reply_text(f"ℹ️ 目前已是 {target} 模型，無需切換。")
+        return
+
+    user = update.effective_user
+    logger.info(
+        f"使用者 {user.id if user else '(unknown)'} 要求切換模型："
+        f"{_config.asr_engine} → {target}"
+    )
+    notice = await update.message.reply_text(
+        f"⏳ 正在切換模型至 {target}，請稍候...\n（首次使用需下載模型權重）"
+    )
+    await _switch_model(target, notice.edit_text)
+
+
+async def handle_model_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """處理 /model inline keyboard 按鈕的 callback（callback data：model:<引擎>）。"""
+    logger = _get_logger()
+    query = update.callback_query
+
+    # 白名單檢查（callback 沒有一般訊息可回覆，改用 answer 彈窗提示）
+    allowed = _config.telegram_allowed_user_ids if _config else frozenset()
+    user = update.effective_user
+    if allowed and (user is None or user.id not in allowed):
+        logger.warning(
+            f"拒絕未授權使用者 {user.id if user else '(unknown)'} 的模型切換請求"
+        )
+        await query.answer("🚫 你沒有使用此 Bot 的權限。", show_alert=True)
+        return
+
+    await query.answer()
+
+    if _config is None:
+        await query.edit_message_text("❌ 系統尚未就緒，請稍後再試。")
+        return
+
+    target = (query.data or "").split(":", 1)[-1].strip().lower()
+    if target not in SUPPORTED_ENGINES:
+        await query.edit_message_text(
+            f"⚠️ 未知的模型：{target}\n可用模型：{' / '.join(SUPPORTED_ENGINES)}"
+        )
+        return
+
+    if target == _config.asr_engine.lower():
+        await query.edit_message_text(f"ℹ️ 目前已是 {target} 模型，無需切換。")
+        return
+
+    logger.info(
+        f"使用者 {user.id if user else '(unknown)'} 透過按鈕要求切換模型："
+        f"{_config.asr_engine} → {target}"
+    )
+    # 把按鈕訊息改為切換中（同時移除按鈕，避免重複點擊）
+    await query.edit_message_text(
+        f"⏳ 正在切換模型至 {target}，請稍候...\n（首次使用需下載模型權重）"
+    )
+    await _switch_model(target, query.edit_message_text)
 
 
 def _gpu_status_text() -> str:
@@ -421,7 +606,8 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 async def _release_model_if_idle() -> bool:
     """
-    已達 idle timeout 且完全沒有音檔工作時，安全關閉 sidecar 釋放 VRAM。
+    已達 idle timeout 且完全沒有音檔工作時，安全釋放模型 VRAM
+    （FireRed 關 sidecar、Breeze 釋放 CT2 模型；下次轉錄自動重載）。
 
     先做快速檢查，再取得和推論相同的 lock 後重查一次，避免檢查結束到
     close 之間剛好有音檔開始。回傳這次是否真的執行了釋放。
@@ -457,13 +643,14 @@ async def _release_model_if_idle() -> bool:
         await asyncio.to_thread(close)
         _model_released_for_idle = True
         _get_logger().info(
-            f"Bot 已閒置 {timeout / 60:g} 分鐘，已關閉 FireRed sidecar 釋放 VRAM"
+            f"Bot 已閒置 {timeout / 60:g} 分鐘，已釋放 ASR 模型"
+            f"（{_config.asr_engine if _config else '?'}）的 VRAM"
         )
         return True
 
 
 async def _model_idle_release_loop() -> None:
-    """定期檢查 FireRed sidecar 是否已符合閒置釋放條件。"""
+    """定期檢查 ASR 模型是否已符合閒置釋放條件。"""
     timeout = _config.firered_idle_timeout_sec if _config else 0.0
     if timeout <= 0:
         return
@@ -601,8 +788,10 @@ async def _process_audio(
         # 從開始接收算到逐字稿準備完成，包含下載、檢查、排隊與實際轉錄。
         elapsed_sec = monotonic() - process_start
         stats_line = _format_stats_line(duration_sec, elapsed_sec)
+        # 標註使用的模型：切換是全域狀態，讓每份逐字稿可追溯出自哪個引擎
+        engine_tag = f"🤖 模型：{_config.asr_engine}\n" if _config else ""
         await processing_msg.edit_text(
-            f"{lang_info}✅ 轉錄完成（{len(output_text)} 字）\n"
+            f"{lang_info}{engine_tag}✅ 轉錄完成（{len(output_text)} 字）\n"
             f"{stats_line}逐字稿檔案如下。"
         )
         with open(temp_output, "rb") as doc_file:
@@ -809,6 +998,8 @@ def create_bot(model, config: AppConfig) -> Application:
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CommandHandler("model", cmd_model))
+    app.add_handler(CallbackQueryHandler(handle_model_callback, pattern=r"^model:"))
 
     # 註冊訊息處理器
     app.add_handler(MessageHandler(filters.VOICE, handle_voice))

@@ -155,8 +155,14 @@ def run_bot():
         sys.exit(1)
 
     # 顯示設定
-    logger.info(f"ASR 引擎：{config.asr_engine}（FireRedASR2-AED sidecar）")
-    logger.info(f"模型權重：{config.firered_model_dir}")
+    engine_desc = {
+        "firered": f"FireRedASR2-AED sidecar，權重：{config.firered_model_dir}",
+        "breeze": f"Breeze-ASR-26 CT2，模型：{config.breeze_model}",
+    }.get(config.asr_engine.lower(), "")
+    logger.info(
+        f"ASR 引擎：{config.asr_engine}"
+        + (f"（{engine_desc}）" if engine_desc else "")
+    )
     logger.info(f"啟用時間戳記：{config.enable_timestamps}")
     logger.info(f"啟用 VAD：{config.enable_vad}")
     logger.info(f"啟用語者標籤：{config.enable_speaker_labels}")
@@ -178,7 +184,7 @@ def run_bot():
 
 def main():
     parser = argparse.ArgumentParser(
-        description="ASR 語音轉文字工具（FireRedASR2-AED）",
+        description="ASR 語音轉文字工具（FireRedASR2-AED / Breeze-ASR-26）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 使用範例：
