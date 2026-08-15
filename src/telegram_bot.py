@@ -34,7 +34,8 @@ from .transcriber import TranscriptResult, _format_time, transcribe_file
 _model = None
 _config = None
 
-# Telegram Bot API 的 getFile 下載硬限制（MB）：官方雲端 20MB，自架 server 2GB
+# Telegram Bot API 的檔案限制（MB）：官方雲端 getFile 下載上限 20MB；
+# local server 下載無官方上限，但本專案設 2000MB 輸入安全上限。
 _TELEGRAM_MAX_FILE_MB = 20
 _LOCAL_API_MAX_FILE_MB = 2000
 
@@ -504,13 +505,13 @@ async def _process_audio(
     if await _reject_if_unauthorized(update):
         return
 
-    # 下載上限預檢：官方雲端 API 20MB，自架 server 2GB
+    # 下載上限預檢：官方雲端 API 20MB；自架模式採本專案 2000MB 安全上限
     limit_mb = _max_file_mb()
     if file_size and file_size > limit_mb * 1024 * 1024:
         hint = (
             "建議：以較低位元率壓縮後再傳（例如 32-64kbps 的 opus/m4a，"
             "1 小時錄音約 15-28MB），改用 CLI 模式直接處理原始檔，"
-            "或自架 Bot API server 解除限制（見 docker-compose.telegram-api.yml）。"
+            "或自架 Bot API server 解除限制（見 docker-compose.yml）。"
             if limit_mb == _TELEGRAM_MAX_FILE_MB
             else "請改用 CLI 模式處理此檔案。"
         )
@@ -536,7 +537,9 @@ async def _process_audio(
         processing_msg = await _send_queue_notice(update, queue_entry)
 
         # 1. 下載檔案
-        file = await context.bot.get_file(file_id)
+        # local 模式下 server 要先從 Telegram 抓完整檔才回應，
+        # 大檔會超過 PTB 預設的 read_timeout=5 秒
+        file = await context.bot.get_file(file_id, read_timeout=180)
         suffix = ".ogg"  # 預設（Telegram voice 通常是 ogg）
         if file_name:
             _, ext = os.path.splitext(file_name)
