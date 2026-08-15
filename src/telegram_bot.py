@@ -344,8 +344,17 @@ BOT_COMMANDS = [
 # /model 指令的按鈕清單（label, engine）
 _MODEL_BUTTONS = [
     ("FireRed（普通話，準確度優先）", "firered"),
-    ("Breeze（台灣國語／台語，速度優先）", "breeze"),
+    ("Breeze-26（台灣國語／台語，速度優先）", "breeze"),
 ]
+
+# 引擎顯示名稱（設定與 SUPPORTED_ENGINES 仍用 key；此表僅影響訊息呈現）
+_ENGINE_DISPLAY = {"breeze": "breeze-26"}
+# 使用者輸入的別名 → 引擎 key（讓 /model breeze-26 也通）
+_ENGINE_ALIASES = {"breeze-26": "breeze"}
+
+
+def _engine_display(engine: str) -> str:
+    return _ENGINE_DISPLAY.get(engine.lower(), engine)
 
 
 def _model_keyboard() -> InlineKeyboardMarkup:
@@ -416,10 +425,7 @@ async def _switch_model(target: str, edit) -> None:
         _last_audio_activity_at = monotonic()
 
     logger.info(f"ASR 模型已切換：{old_engine} → {target}")
-    await edit(
-        f"✅ 已切換至 {target} 模型。\n"
-        "＊重啟後將回到 .env 的 ASR_ENGINE 設定。"
-    )
+    await edit(f"✅ 已切換至 {_engine_display(target)} 模型。")
 
 
 async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -444,14 +450,14 @@ async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     # 無參數：顯示目前模型與切換按鈕
     if not context.args:
         await update.message.reply_text(
-            f"🔧 目前模型：{_config.asr_engine}\n\n"
-            "點下方按鈕切換模型（或用 /model <名稱>）：\n"
-            "＊切換僅在本次執行期間有效，重啟後回到 .env 的 ASR_ENGINE 設定。",
+            f"🔧 目前模型：{_engine_display(_config.asr_engine)}\n\n"
+            "點下方按鈕切換模型（或用 /model <名稱>）：",
             reply_markup=_model_keyboard(),
         )
         return
 
     target = context.args[0].strip().lower()
+    target = _ENGINE_ALIASES.get(target, target)
     if target not in SUPPORTED_ENGINES:
         await update.message.reply_text(
             f"⚠️ 未知的模型：{target}\n可用模型：{engines_text}"
@@ -459,7 +465,9 @@ async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     if target == _config.asr_engine.lower():
-        await update.message.reply_text(f"ℹ️ 目前已是 {target} 模型，無需切換。")
+        await update.message.reply_text(
+            f"ℹ️ 目前已是 {_engine_display(target)} 模型，無需切換。"
+        )
         return
 
     user = update.effective_user
@@ -468,7 +476,7 @@ async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"{_config.asr_engine} → {target}"
     )
     notice = await update.message.reply_text(
-        f"⏳ 正在切換模型至 {target}，請稍候...\n（首次使用需下載模型權重）"
+        f"⏳ 正在切換模型至 {_engine_display(target)}，請稍候...\n（首次使用需下載模型權重）"
     )
     await _switch_model(target, notice.edit_text)
 
@@ -504,7 +512,9 @@ async def handle_model_callback(
         return
 
     if target == _config.asr_engine.lower():
-        await query.edit_message_text(f"ℹ️ 目前已是 {target} 模型，無需切換。")
+        await query.edit_message_text(
+            f"ℹ️ 目前已是 {_engine_display(target)} 模型，無需切換。"
+        )
         return
 
     logger.info(
@@ -513,7 +523,7 @@ async def handle_model_callback(
     )
     # 把按鈕訊息改為切換中（同時移除按鈕，避免重複點擊）
     await query.edit_message_text(
-        f"⏳ 正在切換模型至 {target}，請稍候...\n（首次使用需下載模型權重）"
+        f"⏳ 正在切換模型至 {_engine_display(target)}，請稍候...\n（首次使用需下載模型權重）"
     )
     await _switch_model(target, query.edit_message_text)
 
@@ -594,7 +604,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         work_text = ""
         waiting = 0
 
-    parts = [f"🤖 模型：{engine}｜{state}"]
+    parts = [f"🤖 模型：{_engine_display(engine)}｜{state}"]
     if work_text:
         parts.append(work_text)
         parts.append(f"📚 等待中：{waiting} 件")
@@ -789,7 +799,9 @@ async def _process_audio(
         elapsed_sec = monotonic() - process_start
         stats_line = _format_stats_line(duration_sec, elapsed_sec)
         # 標註使用的模型：切換是全域狀態，讓每份逐字稿可追溯出自哪個引擎
-        engine_tag = f"🤖 模型：{_config.asr_engine}\n" if _config else ""
+        engine_tag = (
+            f"🤖 模型：{_engine_display(_config.asr_engine)}\n" if _config else ""
+        )
         await processing_msg.edit_text(
             f"{lang_info}{engine_tag}✅ 轉錄完成（{len(output_text)} 字）\n"
             f"{stats_line}逐字稿檔案如下。"
