@@ -215,7 +215,7 @@ async def _transcription_slot(processing_msg, entry: _QueuedTranscription):
         _active_transcription_name = entry.display_name
         await _edit_transcription_status(
             processing_msg,
-            f"🎙️ 正在轉錄：{entry.display_name}\n請稍候...",
+            f"🎙️ 正在轉錄：{entry.display_name}",
         )
         yield
     finally:

@@ -515,17 +515,17 @@ def test_transcription_queue_uses_receive_order_not_ready_order(monkeypatch):
         tasks.append(asyncio.create_task(run_one(0)))
         await entered[0].wait()
         assert tb._active_transcription_name == "A.m4a"
-        assert messages[0].edits == ["🎙️ 正在轉錄：A.m4a\n請稍候..."]
+        assert messages[0].edits == ["🎙️ 正在轉錄：A.m4a"]
 
         release[0].set()
         await entered[1].wait()
         assert tb._active_transcription_name == "B.m4a"
-        assert messages[1].edits == ["🎙️ 正在轉錄：B.m4a\n請稍候..."]
+        assert messages[1].edits == ["🎙️ 正在轉錄：B.m4a"]
 
         release[1].set()
         await entered[2].wait()
         assert tb._active_transcription_name == "C.m4a"
-        assert messages[2].edits == ["🎙️ 正在轉錄：C.m4a\n請稍候..."]
+        assert messages[2].edits == ["🎙️ 正在轉錄：C.m4a"]
 
         release[2].set()
         await asyncio.gather(*tasks)
@@ -703,7 +703,7 @@ def test_process_audio_total_elapsed_includes_download_and_queue(monkeypatch):
         await process_task
 
         assert update.message.documents == ["meeting_逐字稿.txt"]
-        assert update.message.sent.edits[0] == "🎙️ 正在轉錄：meeting.m4a\n請稍候..."
+        assert update.message.sent.edits[0] == "🎙️ 正在轉錄：meeting.m4a"
         assert "⏱️ 總處理耗時：125 秒" in update.message.sent.edits[-1]
         assert not tb._transcription_queue
 
