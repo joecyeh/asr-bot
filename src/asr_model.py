@@ -1,8 +1,8 @@
 """
 ASR 模型載入模組。
 
-2026-07 實驗定案僅保留 FireRedASR2-AED（sidecar 架構）。
-多引擎版本保留於 git tag multi-engine-final。
+firered = FireRedASR2-AED（sidecar 架構）；breeze = Breeze-ASR-26 CT2
+（faster-whisper）。更多舊引擎保留於 git tag multi-engine-final。
 """
 
 from .asr_base import ASRModelBase
@@ -24,6 +24,10 @@ def load_model(config: AppConfig) -> ASRModelBase:
     if engine == "firered":
         from .firered_model import load_firered_model
         return load_firered_model(config)
+
+    if engine == "breeze":
+        from .breeze_model import load_breeze_model
+        return load_breeze_model(config)
 
     raise ValueError(
         f"不支援的 ASR 引擎：{engine}，"

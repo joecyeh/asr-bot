@@ -14,6 +14,10 @@ torchaudio
 silero-vad
 numpy
 
+# faster-whisper: Breeze-ASR-26 CT2 引擎（CTranslate2 後端；
+# cuBLAS/cuDNN 由 pip 版 torch 附帶的 nvidia wheels 提供，載入時預載）
+faster-whisper
+
 # --- 文字處理 ---
 # opencc-python-reimplemented: 純 Python OpenCC（s2twp 簡轉台灣正體），
 # FireRed 輸出為簡體，由 bot 端轉換

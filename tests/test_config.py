@@ -57,8 +57,15 @@ def test_load_config_accepts_firered_engine(monkeypatch):
     assert config.firered_port == 8082
 
 
-def test_load_config_rejects_removed_engines(monkeypatch):
+def test_load_config_accepts_breeze_engine(monkeypatch):
     monkeypatch.setenv("ASR_ENGINE", "breeze")
+    config = load_config()
+    assert config.asr_engine == "breeze"
+    assert config.breeze_model == "paulpengtw/faster-whisper-Breeze-ASR-26"
+
+
+def test_load_config_rejects_removed_engines(monkeypatch):
+    monkeypatch.setenv("ASR_ENGINE", "qwen")
     with pytest.raises(ValueError, match="ASR_ENGINE"):
         load_config()
 

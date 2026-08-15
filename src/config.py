@@ -12,9 +12,10 @@ import torch
 from dotenv import load_dotenv
 
 
-# 支援的 ASR 引擎。2026-07 實驗定案只留 FireRedASR2-AED
-# （多引擎版本保留在 git tag multi-engine-final，需要時可還原）
-SUPPORTED_ENGINES = ("firered",)
+# 支援的 ASR 引擎。firered = FireRedASR2-AED（sidecar）；
+# breeze = Breeze-ASR-26 CT2（faster-whisper，台灣國語／台語，原生繁體）。
+# 更多舊引擎（qwen / sensevoice）保留在 git tag multi-engine-final。
+SUPPORTED_ENGINES = ("firered", "breeze")
 
 # 獨立環境的基底目錄（FireRed sidecar 與語者/人聲分離的 venv 及權重，
 # 隨專案放在 envs/，gitignored——這是生產依賴，不可刪除）。
@@ -54,7 +55,14 @@ class AppConfig:
     firered_model_dir: str = f"{_FIRERED_BASE}/pretrained_models/FireRedASR2-AED"
     firered_port: int = 8082
     # Bot 閒置多久後關閉 sidecar 釋放 VRAM；0 = 永不自動釋放
+    # （對 breeze 引擎同樣生效：閒置時釋放 CT2 模型）
     firered_idle_timeout_sec: float = 1200.0
+
+    # Breeze-ASR-26 CT2 設定（faster-whisper；HF repo id 或本地路徑，
+    # 首次使用自動下載約 3GB 權重至 HF 快取）
+    breeze_model: str = "paulpengtw/faster-whisper-Breeze-ASR-26"
+    # CT2 compute type：CUDA 建議 float16；CPU 會自動退到 int8
+    breeze_compute_type: str = "float16"
 
     # 人聲增強前處理（使用 Demucs，於 venv_diar 子行程執行）：
     # 從吵雜背景抽出人聲 stem 再送 VAD/ASR，改善小聲＋噪音情境
@@ -199,6 +207,10 @@ def load_config() -> AppConfig:
         ),
         firered_port=_env_int("FIRERED_PORT", "8082"),
         firered_idle_timeout_sec=_env_float("FIRERED_IDLE_TIMEOUT_SEC", "1200"),
+        breeze_model=os.getenv(
+            "BREEZE_MODEL", "paulpengtw/faster-whisper-Breeze-ASR-26"
+        ),
+        breeze_compute_type=os.getenv("BREEZE_COMPUTE_TYPE", "float16"),
         enable_vocal_separation=os.getenv("ENABLE_VOCAL_SEPARATION", "false").lower() == "true",
         demucs_model=os.getenv("DEMUCS_MODEL", "04573f0d"),
         vocal_mix_ratio=_env_float("VOCAL_MIX_RATIO", "0.8"),
