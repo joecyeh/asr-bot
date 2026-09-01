@@ -13,9 +13,13 @@ from dotenv import load_dotenv
 
 
 # 支援的 ASR 引擎。firered = FireRedASR2-AED（sidecar）；
-# breeze = Breeze-ASR-26 CT2（faster-whisper，台灣國語／台語，原生繁體）。
+# breeze = Breeze-ASR-26 CT2（faster-whisper，台灣國語／台語，原生繁體）；
+# moss = MOSS-Transcribe-Diarize（sidecar，轉錄＋語者分離＋時間戳一次完成）。
 # 更多舊引擎（qwen / sensevoice）保留在 git tag multi-engine-final。
-SUPPORTED_ENGINES = ("firered", "breeze")
+SUPPORTED_ENGINES = ("firered", "breeze", "moss")
+
+# MOSS sidecar 的 attention 實作選項（auto = 裝了 flash-attn 就用 FA2，否則 sdpa）
+MOSS_ATTN_CHOICES = ("sdpa", "flash_attention_2", "auto")
 
 # 獨立環境的基底目錄（FireRed sidecar 與語者/人聲分離的 venv 及權重，
 # 隨專案放在 envs/，gitignored——這是生產依賴，不可刪除）。
@@ -63,6 +67,21 @@ class AppConfig:
     breeze_model: str = "paulpengtw/faster-whisper-Breeze-ASR-26"
     # CT2 compute type：CUDA 建議 float16；CPU 會自動退到 int8
     breeze_compute_type: str = "float16"
+
+    # MOSS-Transcribe-Diarize sidecar 設定（Python 3.12 + transformers 5，
+    # 自帶語者分離與時間戳，不走 VAD／pyannote 路徑）
+    moss_python: str = f"{_FIRERED_BASE}/venv_moss/bin/python"
+    moss_model_dir: str = f"{_FIRERED_BASE}/pretrained_models/MOSS-Transcribe-Diarize"
+    moss_port: int = 8083
+    # 單次送進模型的最長音訊（秒）。每秒音訊約 12.5 個 token，KV cache
+    # 隨之線性成長、解碼也隨上下文變慢（RTX 4060 實測：5 分鐘窗 50 token/s、
+    # 20 分鐘窗 27 token/s），視窗越小整體越快；10 分鐘在速度與跨窗語者
+    # 對位穩定度間取捨。超長檔在 VAD 靜音處切窗、相鄰視窗重疊 30 秒對齊語者
+    moss_window_sec: float = 600.0
+    # attention 實作：sdpa / flash_attention_2 / auto（裝了 flash-attn 就用 FA2）。
+    # RTX 4060 實測 FA2 解碼比 sdpa 慢 20-30%（5 分鐘窗 36 vs 50 token/s、
+    # 20 分鐘窗 22 vs 27）、VRAM 峰值相同，故預設 sdpa
+    moss_attn: str = "sdpa"
 
     # 人聲增強前處理（使用 Demucs，於 venv_diar 子行程執行）：
     # 從吵雜背景抽出人聲 stem 再送 VAD/ASR，改善小聲＋噪音情境
@@ -175,6 +194,17 @@ def _validate_config(config: "AppConfig") -> None:
             "環境變數 FIRERED_IDLE_TIMEOUT_SEC 必須是非負的有限數值，"
             f"目前為 {config.firered_idle_timeout_sec}"
         )
+    # 視窗下限 60 秒：更短的視窗語者對齊用的重疊區會佔掉大半內容
+    if not math.isfinite(config.moss_window_sec) or config.moss_window_sec < 60:
+        raise ValueError(
+            f"環境變數 MOSS_WINDOW_SEC 必須是 ≥60 的有限數值，"
+            f"目前為 {config.moss_window_sec}"
+        )
+    if config.moss_attn not in MOSS_ATTN_CHOICES:
+        raise ValueError(
+            f"MOSS_ATTN 必須是 {' / '.join(MOSS_ATTN_CHOICES)} 其中之一，"
+            f"目前為：{config.moss_attn!r}"
+        )
 
 
 def load_config() -> AppConfig:
@@ -211,6 +241,14 @@ def load_config() -> AppConfig:
             "BREEZE_MODEL", "paulpengtw/faster-whisper-Breeze-ASR-26"
         ),
         breeze_compute_type=os.getenv("BREEZE_COMPUTE_TYPE", "float16"),
+        moss_python=os.getenv("MOSS_PYTHON", f"{_FIRERED_BASE}/venv_moss/bin/python"),
+        moss_model_dir=os.getenv(
+            "MOSS_MODEL_DIR",
+            f"{_FIRERED_BASE}/pretrained_models/MOSS-Transcribe-Diarize",
+        ),
+        moss_port=_env_int("MOSS_PORT", "8083"),
+        moss_window_sec=_env_float("MOSS_WINDOW_SEC", "600"),
+        moss_attn=os.getenv("MOSS_ATTN", "sdpa").strip().lower(),
         enable_vocal_separation=os.getenv("ENABLE_VOCAL_SEPARATION", "false").lower() == "true",
         demucs_model=os.getenv("DEMUCS_MODEL", "04573f0d"),
         vocal_mix_ratio=_env_float("VOCAL_MIX_RATIO", "0.8"),

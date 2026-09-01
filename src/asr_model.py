@@ -2,7 +2,8 @@
 ASR 模型載入模組。
 
 firered = FireRedASR2-AED（sidecar 架構）；breeze = Breeze-ASR-26 CT2
-（faster-whisper）。更多舊引擎保留於 git tag multi-engine-final。
+（faster-whisper）；moss = MOSS-Transcribe-Diarize（sidecar，自帶語者分離）。
+更多舊引擎保留於 git tag multi-engine-final。
 """
 
 from .asr_base import ASRModelBase
@@ -28,6 +29,10 @@ def load_model(config: AppConfig) -> ASRModelBase:
     if engine == "breeze":
         from .breeze_model import load_breeze_model
         return load_breeze_model(config)
+
+    if engine == "moss":
+        from .moss_model import load_moss_model
+        return load_moss_model(config)
 
     raise ValueError(
         f"不支援的 ASR 引擎：{engine}，"
