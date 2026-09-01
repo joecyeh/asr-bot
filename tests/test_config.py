@@ -64,6 +64,28 @@ def test_load_config_accepts_breeze_engine(monkeypatch):
     assert config.breeze_model == "paulpengtw/faster-whisper-Breeze-ASR-26"
 
 
+def test_load_config_accepts_moss_engine(monkeypatch):
+    monkeypatch.setenv("ASR_ENGINE", "moss")
+    monkeypatch.setenv("MOSS_ATTN", "Flash_Attention_2")
+    config = load_config()
+    assert config.asr_engine == "moss"
+    assert config.moss_port == 8083
+    assert config.moss_window_sec == 600.0
+    assert config.moss_attn == "flash_attention_2"  # 正規化為小寫
+    monkeypatch.delenv("MOSS_ATTN")
+    assert load_config().moss_attn == "sdpa"  # 預設 sdpa（實測比 FA2 快）
+
+
+def test_load_config_rejects_bad_moss_settings(monkeypatch):
+    monkeypatch.setenv("MOSS_WINDOW_SEC", "30")
+    with pytest.raises(ValueError, match="MOSS_WINDOW_SEC"):
+        load_config()
+    monkeypatch.setenv("MOSS_WINDOW_SEC", "1200")
+    monkeypatch.setenv("MOSS_ATTN", "eager")
+    with pytest.raises(ValueError, match="MOSS_ATTN"):
+        load_config()
+
+
 def test_load_config_rejects_removed_engines(monkeypatch):
     monkeypatch.setenv("ASR_ENGINE", "qwen")
     with pytest.raises(ValueError, match="ASR_ENGINE"):

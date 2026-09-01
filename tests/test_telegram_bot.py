@@ -210,7 +210,7 @@ def test_cmd_model_without_args_shows_keyboard(monkeypatch):
     callback_data = [
         btn.callback_data for row in markup.inline_keyboard for btn in row
     ]
-    assert callback_data == ["model:firered", "model:breeze"]
+    assert callback_data == ["model:firered", "model:breeze", "model:moss"]
 
 
 def test_cmd_model_rejects_unknown_model(monkeypatch):
@@ -1063,7 +1063,11 @@ def test_process_audio_total_elapsed_includes_download_and_queue(monkeypatch):
             lambda *args: (
                 clock.__setitem__(0, 225.4)
                 or setattr(tb._config, "asr_engine", "breeze")
-                or TranscriptResult(text="逐字稿", language="zh")
+                or TranscriptResult(
+                    text="逐字稿",
+                    language="zh",
+                    formatted_text="[Speaker 1] [00:00 - 00:05]  逐字稿",
+                )
             ),
         )
 
@@ -1108,6 +1112,8 @@ def test_process_audio_total_elapsed_includes_download_and_queue(monkeypatch):
         assert "⏱️ 總處理耗時：125 秒" in update.message.sent.edits[-1]
         # 引擎標註用席位內快照（firered），不受轉錄後的全域值（breeze）影響
         assert "🤖 模型：firered" in update.message.sent.edits[-1]
+        # 字數只算辨識文字，不含時間戳／語者標籤
+        assert "轉錄完成（3 字）" in update.message.sent.edits[-1]
         assert not tb._transcription_queue
 
     asyncio.run(scenario())
@@ -1547,3 +1553,48 @@ def test_create_bot_registers_global_error_handler(monkeypatch):
     assert len(app.error_handlers) >= 1
     assert not tb._transcription_queue
     assert tb._active_transcription_name is None
+
+
+def test_model_keyboard_marks_current_engine(monkeypatch):
+    """/model 按鈕要標出目前使用中的引擎，不必先看訊息文字。"""
+    config = AppConfig()
+    config.asr_engine = "moss"
+    monkeypatch.setattr(tb, "_config", config)
+
+    labels = [btn.text for row in tb._model_keyboard().inline_keyboard for btn in row]
+
+    assert [lbl.startswith("✅ ") for lbl in labels] == [False, False, True]
+    assert labels[2].endswith("）")  # 原本的說明文字保留
+
+
+def test_cmd_status_reports_idle_released_model(monkeypatch):
+    """閒置釋放後 /status 的 VRAM 會接近 0，要說明模型已釋放而不是讓人以為壞了。"""
+
+    async def immediate_to_thread(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    async def scenario():
+        monkeypatch.setattr(tb, "_config", AppConfig())
+        monkeypatch.setattr(tb, "_model", object())
+        monkeypatch.setattr(tb, "_model_released_for_idle", True)
+        monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
+        monkeypatch.setattr(tb, "_active_transcription_name", None)
+        monkeypatch.setattr(tb.asyncio, "to_thread", immediate_to_thread)
+        monkeypatch.setattr(tb, "_gpu_status_text", lambda: "GPU OK")
+        monkeypatch.setattr(tb, "_ram_status_text", lambda: "")
+
+        update = _fake_update()
+        await tb.cmd_status(update, None)
+        text = update.message.replies[-1]
+        assert "🟢 閒置" in text
+        assert "💤 模型已閒置釋放" in text
+
+        # 切換雙重失敗（_model=None）：要明講目前傳檔會被退回
+        monkeypatch.setattr(tb, "_model", None)
+        monkeypatch.setattr(tb, "_model_released_for_idle", False)
+        await tb.cmd_status(update, None)
+        text = update.message.replies[-1]
+        assert "⚠️ 模型不可用" in text
+        assert "💤" not in text
+
+    asyncio.run(scenario())

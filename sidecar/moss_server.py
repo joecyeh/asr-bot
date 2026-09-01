@@ -1,0 +1,277 @@
+"""
+MOSS-Transcribe-Diarize sidecar server。
+
+在獨立的 Python 3.12 環境（venv_moss：torch 2.8 + transformers 5）中常駐執行，
+bot 主行程透過 localhost HTTP 呼叫。只用標準函式庫 + transformers 遠端程式碼
+（權重目錄內附的 modeling／processing 檔），不安裝上游套件。
+
+用法：
+  venv_moss/bin/python sidecar/moss_server.py \\
+      --port 8083 --model-dir <權重目錄> [--attn auto|sdpa|flash_attention_2]
+
+介面：
+  GET  /health → {"status": "ok"|"loading", "device", "attn", "pid"}
+  POST /transcribe {"path", "req_id", "max_new_tokens"}
+       → {"text": "<模型原始輸出：[start][Sxx]文字[end]…（簡體）>", "cancelled": bool}
+       視窗塞不進 VRAM（CUDA OOM）→ 503 {"error", "oom": true}
+  POST /cancel {"req_id"} → {"ok": true}
+       設定取消旗標；對應 req_id 的 generate 於下一個 token 停止
+       （回傳已產生的部分並標 cancelled=true）。req_id 不符時無作用。
+"""
+
+import argparse
+import gc
+import importlib.util
+import json
+import os
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ATTN_CHOICES = ("auto", "sdpa", "flash_attention_2")
+
+
+def parse_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=8083)
+    parser.add_argument("--model-dir", required=True, help="MOSS-Transcribe-Diarize 權重目錄")
+    parser.add_argument("--attn", default="auto", choices=ATTN_CHOICES)
+    return parser.parse_args()
+
+
+ARGS = parse_args()
+
+import numpy as np  # noqa: E402
+import soundfile as sf  # noqa: E402
+import torch  # noqa: E402
+from transformers import (  # noqa: E402
+    AutoModelForCausalLM,
+    AutoProcessor,
+    StoppingCriteria,
+    StoppingCriteriaList,
+)
+
+SR = 16_000
+
+# 官方預設 prompt（簡中）；模型輸出簡體，由 bot 端 OpenCC 轉台灣正體
+PROMPT = (
+    "请将音频转写为文本，每一段需以起始时间戳和说话人编号"
+    "（[S01]、[S02]、[S03]…）开头，正文为对应的语音内容，"
+    "并在段末标注结束时间戳，以清晰标明该段语音范围。"
+)
+
+MODEL = None
+PROCESSOR = None
+DEVICE = "loading"
+ATTN = "?"
+
+
+def resolve_attn(choice: str, use_gpu: bool) -> str:
+    """auto：裝了 flash-attn 且有 GPU 就用 FA2，否則 sdpa；FA2 只支援 CUDA 半精度。"""
+    if choice == "auto":
+        if use_gpu and importlib.util.find_spec("flash_attn") is not None:
+            return "flash_attention_2"
+        return "sdpa"
+    if choice == "flash_attention_2" and not use_gpu:
+        return "sdpa"
+    return choice
+
+
+def _load_model() -> None:
+    global MODEL, PROCESSOR, DEVICE, ATTN
+    print("[sidecar] 載入 MOSS-Transcribe-Diarize...", flush=True)
+    t0 = time.perf_counter()
+    use_gpu = torch.cuda.is_available()
+    attn = resolve_attn(ARGS.attn, use_gpu)
+    device = "cuda:0" if use_gpu else "cpu"
+    # bf16 只在 CUDA；CPU 走 fp32（FA2 亦不支援 CPU，見 resolve_attn）
+    dtype = torch.bfloat16 if use_gpu else torch.float32
+    model = AutoModelForCausalLM.from_pretrained(
+        ARGS.model_dir,
+        trust_remote_code=True,
+        dtype=dtype,
+        attn_implementation=attn,
+    )
+    MODEL = model.to(device).eval()
+    PROCESSOR = AutoProcessor.from_pretrained(ARGS.model_dir, trust_remote_code=True)
+    DEVICE = device
+    ATTN = attn
+    print(
+        f"[sidecar] 模型就緒（{DEVICE}，attn={ATTN}，{time.perf_counter() - t0:.1f}s）",
+        flush=True,
+    )
+
+
+# 模型推論非執行緒安全，序列化
+_infer_lock = threading.Lock()
+# /cancel 設定的目標 req_id。str 指派在 CPython 為原子操作，
+# generate 每步由 _CancelCriteria 讀取比對，不需再加鎖
+_cancel_req_id: str | None = None
+
+
+class WindowTooLarge(RuntimeError):
+    """單一視窗塞不進 VRAM（CUDA OOM）；client 據此縮小視窗重試。"""
+
+
+class _CancelCriteria(StoppingCriteria):
+    """每產生一個 token 檢查一次取消旗標；命中則停止並記錄。"""
+
+    def __init__(self, req_id: str):
+        self.req_id = req_id
+        self.triggered = False
+
+    def __call__(self, input_ids, scores, **kwargs):
+        if not self.triggered and _cancel_req_id == self.req_id:
+            self.triggered = True
+        return torch.full(
+            (input_ids.shape[0],), self.triggered, dtype=torch.bool, device=input_ids.device
+        )
+
+
+def _load_audio(wav_path: str) -> np.ndarray:
+    audio, sr = sf.read(wav_path, dtype="float32")
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+    if sr != SR:
+        import torchaudio
+
+        audio = torchaudio.functional.resample(
+            torch.from_numpy(audio), sr, SR
+        ).numpy()
+    return np.ascontiguousarray(audio, dtype=np.float32)
+
+
+def transcribe_path(wav_path: str, req_id: str, max_new_tokens: int) -> tuple[str, bool]:
+    """轉錄單一 wav；回傳（模型原始輸出, 是否被 /cancel 中止）。"""
+    audio = _load_audio(wav_path)
+    messages = [{
+        "role": "user",
+        "content": [
+            {"type": "audio", "audio": wav_path},
+            {"type": "text", "text": PROMPT},
+        ],
+    }]
+    text = PROCESSOR.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True
+    )
+    use_gpu = DEVICE.startswith("cuda")
+    criteria = _CancelCriteria(req_id)
+
+    with _infer_lock:
+        oom = False
+        generated = None
+        try:
+            with torch.inference_mode(), (
+                torch.amp.autocast("cuda", dtype=torch.bfloat16)
+                if use_gpu
+                else torch.no_grad()
+            ):
+                inputs = PROCESSOR(
+                    text=text,
+                    audio=[audio],
+                    max_length=131072,
+                    # 特徵抽取（STFT）直接在 GPU 上做
+                    audio_kwargs={"device": DEVICE} if use_gpu else {},
+                    return_tensors="pt",
+                ).to(DEVICE)
+                prompt_len = int(inputs["attention_mask"][0].sum().item())
+                outputs = MODEL.generate(
+                    input_ids=inputs["input_ids"],
+                    attention_mask=inputs["attention_mask"],
+                    input_features=inputs["input_features"],
+                    audio_feature_lengths=inputs["audio_feature_lengths"],
+                    audio_chunk_mapping=inputs["audio_chunk_mapping"],
+                    max_new_tokens=max_new_tokens,
+                    do_sample=False,
+                    stopping_criteria=StoppingCriteriaList([criteria]),
+                )
+                generated = outputs[0][prompt_len:].cpu()
+        except torch.cuda.OutOfMemoryError:
+            # 不在 except 內清理：traceback 仍握著半成品張量
+            oom = True
+        finally:
+            inputs = outputs = None
+        if oom:
+            gc.collect()
+            torch.cuda.empty_cache()
+            raise WindowTooLarge(
+                f"視窗 {len(audio) / SR:.0f}s 推論 CUDA OOM，請縮小 MOSS_WINDOW_SEC"
+            )
+
+    raw = PROCESSOR.tokenizer.decode(generated, skip_special_tokens=True).strip()
+    return raw, criteria.triggered
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _reply(self, code: int, payload: dict) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json(self) -> dict:
+        length = int(self.headers.get("Content-Length", 0))
+        return json.loads(self.rfile.read(length))
+
+    def do_GET(self):
+        if self.path == "/health":
+            # pid 供 client 驗證「回應者就是它啟動的行程」,防孤兒 sidecar 假健康
+            self._reply(200, {
+                "status": "ok" if MODEL is not None else "loading",
+                "device": DEVICE,
+                "attn": ATTN,
+                "pid": os.getpid(),
+            })
+        else:
+            self._reply(404, {"error": "not found"})
+
+    def do_POST(self):
+        global _cancel_req_id
+        if self.path == "/cancel":
+            try:
+                req_id = str(self._read_json().get("req_id") or "")
+            except Exception as e:
+                self._reply(400, {"error": f"{type(e).__name__}: {e}"})
+                return
+            if req_id:
+                _cancel_req_id = req_id
+            self._reply(200, {"ok": True})
+            return
+        if self.path != "/transcribe":
+            self._reply(404, {"error": "not found"})
+            return
+        if MODEL is None:
+            self._reply(503, {"error": "model loading"})
+            return
+        try:
+            req = self._read_json()
+            path = req["path"]
+            if not os.path.isfile(path):
+                self._reply(400, {"error": f"file not found: {path}"})
+                return
+            text, cancelled = transcribe_path(
+                path,
+                req_id=str(req.get("req_id") or ""),
+                max_new_tokens=int(req.get("max_new_tokens") or 5120),
+            )
+            self._reply(200, {"text": text, "cancelled": cancelled})
+        except WindowTooLarge as e:
+            print(f"[sidecar] {e}", flush=True)
+            self._reply(503, {"error": str(e), "oom": True})
+        except Exception as e:  # 單一請求失敗不拖垮 server
+            print(f"[sidecar] transcribe 錯誤：{type(e).__name__}: {e}", flush=True)
+            self._reply(500, {"error": f"{type(e).__name__}: {e}"})
+
+    def log_message(self, fmt, *args):  # 安靜化 per-request 日誌
+        pass
+
+
+if __name__ == "__main__":
+    # 先 bind:port 被占(如孤兒 sidecar)時 1 秒內失敗,
+    # 而不是載完模型才發現
+    server = ThreadingHTTPServer(("127.0.0.1", ARGS.port), Handler)
+    print(f"[sidecar] listening on 127.0.0.1:{ARGS.port}", flush=True)
+    _load_model()
+    server.serve_forever()
