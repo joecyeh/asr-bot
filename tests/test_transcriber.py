@@ -388,3 +388,70 @@ def test_transcribe_with_vad_cancelled_during_vad_raises(monkeypatch):
         transcriber._transcribe_with_vad(
             object(), "x.wav", AppConfig(), cancel_event=cancel
         )
+
+
+# =====================================================
+# 引擎自帶語者分離（MOSS）路由
+# =====================================================
+
+class _SelfDiarizingModel:
+    """有 transcribe_long 的假引擎：整檔一次回傳帶語者的段落。"""
+
+    def __init__(self, segments):
+        self._segments = segments
+        self.calls = []
+
+    def transcribe_long(self, wav_path, cancel_event=None):
+        self.calls.append((wav_path, cancel_event))
+        return self._segments
+
+    def transcribe(self, *a, **k):
+        raise AssertionError("自帶切段的引擎不該走逐段 transcribe")
+
+
+def test_transcribe_file_routes_self_diarizing_engine(monkeypatch, tmp_path):
+    """有 transcribe_long 的引擎：整檔交給引擎，不做 VAD／pyannote，輸出帶語者標籤。"""
+    wav = tmp_path / "in.wav"
+    wav.write_bytes(b"fake")
+    monkeypatch.setattr(
+        vad_mod, "detect_speech_segments",
+        lambda *a, **k: pytest.fail("不該呼叫 VAD 逐段路徑"),
+    )
+    model = _SelfDiarizingModel([
+        ASRSegment(text="你好", start_time=1.0, end_time=2.0, speaker="Speaker 1"),
+        ASRSegment(text="Hi", start_time=2.5, end_time=3.0, speaker="Speaker 2"),
+    ])
+    config = AppConfig()
+    config.enable_speaker_labels = False  # 引擎自帶語者標籤，不看此旗標
+    import threading
+
+    cancel = threading.Event()
+    result = transcriber.transcribe_file(model, str(wav), config, cancel_event=cancel)
+
+    assert model.calls == [(str(wav), cancel)]  # cancel_event 要原樣傳給引擎
+    assert result.text == "你好Hi"
+    assert result.language == "zh"
+    assert result.formatted_text.splitlines() == [
+        "[Speaker 1] [00:01 - 00:02]  你好",
+        "[Speaker 2] [00:02 - 00:03]  Hi",
+    ]
+
+
+def test_transcribe_file_self_diarizing_without_timestamps_keeps_speakers(monkeypatch, tmp_path):
+    wav = tmp_path / "in.wav"
+    wav.write_bytes(b"fake")
+    model = _SelfDiarizingModel([
+        ASRSegment(text="你好", start_time=1.0, end_time=2.0, speaker="Speaker 1"),
+    ])
+    config = AppConfig(enable_timestamps=False)
+
+    result = transcriber.transcribe_file(model, str(wav), config)
+
+    assert result.formatted_text == "[Speaker 1]  你好"
+
+
+def test_transcribe_file_self_diarizing_empty_result(tmp_path):
+    wav = tmp_path / "in.wav"
+    wav.write_bytes(b"fake")
+    result = transcriber.transcribe_file(_SelfDiarizingModel([]), str(wav), AppConfig())
+    assert result.text == "" and result.formatted_text == ""

@@ -1,0 +1,216 @@
+"""sidecar/moss_server.py 的介面契約測試。
+
+模組在 import 時解析 argv 並 import transformers／soundfile（主環境沒有），
+故以 stub 模組 + 動態載入建立可測環境；MODEL／PROCESSOR 以假物件替換。
+"""
+import importlib.util
+import io
+import json
+import os
+import sys
+import types
+import wave
+
+import pytest
+
+_REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_SERVER = os.path.join(_REPO, "sidecar", "moss_server.py")
+
+
+@pytest.fixture
+def server(tmp_path, monkeypatch):
+    import numpy as np
+
+    # transformers stub：只需要 server 用到的四個名字
+    class _StoppingCriteria:
+        pass
+
+    tf = types.ModuleType("transformers")
+    tf.AutoModelForCausalLM = object
+    tf.AutoProcessor = object
+    tf.StoppingCriteria = _StoppingCriteria
+    tf.StoppingCriteriaList = list
+    monkeypatch.setitem(sys.modules, "transformers", tf)
+
+    sf = types.ModuleType("soundfile")
+
+    def _read(path, dtype="float32"):
+        with wave.open(path, "rb") as w:
+            frames = w.readframes(w.getnframes())
+            rate = w.getframerate()
+        audio = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+        return audio, rate
+
+    sf.read = _read
+    monkeypatch.setitem(sys.modules, "soundfile", sf)
+
+    monkeypatch.setattr(
+        sys, "argv", ["moss_server.py", "--model-dir", str(tmp_path), "--attn", "auto"],
+    )
+    spec = importlib.util.spec_from_file_location("moss_server_under_test", _SERVER)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    mod.DEVICE = "cpu"
+    return mod
+
+
+@pytest.fixture
+def tiny_wav(tmp_path):
+    p = tmp_path / "tiny.wav"
+    with wave.open(str(p), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"\x00\x00" * 1600)
+    return str(p)
+
+
+class _FakeTokenizer:
+    def decode(self, ids, skip_special_tokens=True):
+        return "[0.0][S01]你好[1.0]"
+
+
+class _FakeProcessor:
+    tokenizer = _FakeTokenizer()
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+        assert messages[0]["content"][0]["type"] == "audio"
+        return "<prompt>"
+
+    def __call__(self, text, audio, max_length, audio_kwargs, return_tensors):
+        import torch
+
+        assert len(audio) == 1 and audio[0].ndim == 1
+        return _Inputs(torch.ones(1, 3, dtype=torch.long))
+
+
+class _Inputs(dict):
+    def __init__(self, ids):
+        super().__init__(
+            input_ids=ids, attention_mask=ids, input_features=ids,
+            audio_feature_lengths=ids, audio_chunk_mapping=ids,
+        )
+
+    def to(self, device):
+        return self
+
+
+class _FakeModel:
+    """逐 token 產生，每步呼叫 stopping criteria——模擬 generate 的取消語意。"""
+
+    def __init__(self, n_tokens=5, on_step=None, raise_oom=False):
+        self.n_tokens = n_tokens
+        self.on_step = on_step
+        self.raise_oom = raise_oom
+        self.steps = 0
+
+    def generate(self, input_ids, stopping_criteria, max_new_tokens, **kwargs):
+        import torch
+
+        if self.raise_oom:
+            raise torch.cuda.OutOfMemoryError("CUDA out of memory")
+        ids = input_ids
+        for _ in range(min(self.n_tokens, max_new_tokens)):
+            self.steps += 1
+            ids = torch.cat([ids, torch.tensor([[7]])], dim=1)
+            if self.on_step:
+                self.on_step(self.steps)
+            if any(bool(c(ids, None).all()) for c in stopping_criteria):
+                break
+        return ids
+
+
+def _post(mod, path, body):
+    handler = mod.Handler.__new__(mod.Handler)
+    raw = json.dumps(body).encode()
+    handler.path = path
+    handler.rfile = io.BytesIO(raw)
+    handler.headers = {"Content-Length": str(len(raw))}
+    captured = {}
+    handler._reply = lambda code, payload: captured.update(code=code, payload=payload)
+    handler.do_POST()
+    return captured
+
+
+def test_resolve_attn(server, monkeypatch):
+    import importlib.util as iu
+
+    monkeypatch.setattr(iu, "find_spec", lambda name: object())
+    assert server.resolve_attn("auto", use_gpu=True) == "flash_attention_2"
+    monkeypatch.setattr(iu, "find_spec", lambda name: None)
+    assert server.resolve_attn("auto", use_gpu=True) == "sdpa"
+    assert server.resolve_attn("auto", use_gpu=False) == "sdpa"
+    # FA2 只支援 CUDA：CPU 明確指定也退 sdpa
+    assert server.resolve_attn("flash_attention_2", use_gpu=False) == "sdpa"
+    assert server.resolve_attn("sdpa", use_gpu=True) == "sdpa"
+
+
+def test_transcribe_completes_and_reports_not_cancelled(server, tiny_wav):
+    server.MODEL = _FakeModel(n_tokens=5)
+    server.PROCESSOR = _FakeProcessor()
+    out = _post(server, "/transcribe", {"path": tiny_wav, "req_id": "r1", "max_new_tokens": 100})
+    assert out["code"] == 200
+    assert out["payload"] == {"text": "[0.0][S01]你好[1.0]", "cancelled": False}
+    assert server.MODEL.steps == 5
+
+
+def test_cancel_stops_generation_at_next_token(server, tiny_wav):
+    """推論進行中收到 /cancel（同 req_id）→ 下一步就停，回傳 cancelled=true。"""
+    server.PROCESSOR = _FakeProcessor()
+
+    def on_step(step):
+        if step == 2:
+            assert _post(server, "/cancel", {"req_id": "r1"})["code"] == 200
+
+    server.MODEL = _FakeModel(n_tokens=50, on_step=on_step)
+    out = _post(server, "/transcribe", {"path": tiny_wav, "req_id": "r1", "max_new_tokens": 100})
+    assert out["code"] == 200
+    assert out["payload"]["cancelled"] is True
+    assert server.MODEL.steps == 2
+
+
+def test_cancel_with_other_req_id_is_ignored(server, tiny_wav):
+    """早到／晚到或別的請求的 /cancel 不得影響本請求。"""
+    server.PROCESSOR = _FakeProcessor()
+    assert _post(server, "/cancel", {"req_id": "stale"})["code"] == 200
+    server.MODEL = _FakeModel(n_tokens=4)
+    out = _post(server, "/transcribe", {"path": tiny_wav, "req_id": "r2", "max_new_tokens": 100})
+    assert out["payload"]["cancelled"] is False
+    assert server.MODEL.steps == 4
+
+
+def test_cancel_arriving_before_transcribe_takes_effect_on_first_step(server, tiny_wav):
+    """/cancel 比 /transcribe 早到（監看執行緒搶先）→ 第一步就停。"""
+    server.PROCESSOR = _FakeProcessor()
+    _post(server, "/cancel", {"req_id": "early"})
+    server.MODEL = _FakeModel(n_tokens=50)
+    out = _post(server, "/transcribe", {"path": tiny_wav, "req_id": "early", "max_new_tokens": 100})
+    assert out["payload"]["cancelled"] is True
+    assert server.MODEL.steps == 1
+
+
+def test_oom_maps_to_503_with_oom_flag_and_clears_cache(server, tiny_wav, monkeypatch):
+    order = []
+    monkeypatch.setattr(server.gc, "collect", lambda: order.append("gc"))
+    monkeypatch.setattr(server.torch.cuda, "empty_cache", lambda: order.append("empty_cache"))
+    server.PROCESSOR = _FakeProcessor()
+    server.MODEL = _FakeModel(raise_oom=True)
+
+    out = _post(server, "/transcribe", {"path": tiny_wav, "req_id": "r3", "max_new_tokens": 10})
+
+    assert out["code"] == 503
+    assert out["payload"]["oom"] is True
+    assert order == ["gc", "empty_cache"]
+    assert not server._infer_lock.locked()  # 例外路徑必須釋放推論鎖
+
+
+def test_post_rejects_missing_file_and_unknown_path(server):
+    server.MODEL = _FakeModel()
+    server.PROCESSOR = _FakeProcessor()
+    assert _post(server, "/transcribe", {"path": "/nope.wav", "req_id": "x"})["code"] == 400
+    assert _post(server, "/other", {})["code"] == 404
+
+
+def test_post_while_loading_is_503(server, tiny_wav):
+    server.MODEL = None
+    assert _post(server, "/transcribe", {"path": tiny_wav})["code"] == 503

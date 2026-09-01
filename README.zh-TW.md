@@ -14,6 +14,7 @@
 - **獨立 Sidecar**：已測試的 FireRed 環境使用 Python 3.11 與 torch 2.7.1，主程式則使用 Python 3.10 與 torch 2.6.0；Bot 透過 localhost HTTP 呼叫模型
 - **人聲增強（可選）**：Demucs 估計 vocal stem，再與原音混合，以降低人聲分離造成的失真；預設為 80% vocals + 20% original
 - **語者標籤（可選）**：使用 pyannote community-1 exclusive diarization 協助語者段落與轉錄片段對齊，並自動合併相鄰的同語者微段
+- **MOSS-Transcribe-Diarize 引擎（可選）**：[OpenMOSS 的 0.9B 模型](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize)一次推論同時輸出轉錄、語者標籤與時間戳；長錄音在靜音處切成重疊的視窗，跨視窗的語者編號保持一致，`/stop` 可在下一個 token 中斷進行中的視窗
 - **VAD 前處理**：Silero VAD 依靜音切段，門檻可調，過長語音會優先在靜音附近切開
 - **穩健性**：重複幻覺過濾、以原音或正規化音訊重試、無法辨識段落明確標記，以及依生命週期清除暫存檔
 - **Telegram Bot**：可選自架 Bot API、使用者白名單、FIFO 轉錄佇列、`/status` GPU／RAM 狀態，以及附音檔時長與處理時間的 `.txt` 逐字稿
@@ -70,8 +71,9 @@ flowchart TD
 - **主環境**：Python 3.10、torch 2.6.0 + CUDA 12.4
 - **FireRed sidecar**：Python 3.11、torch 2.7.1 + CUDA 12.6
 - **語者分離／人聲增強環境**：Python 3.11、torch 2.8.0 + CUDA 12.6、pyannote.audio 4.0.7、Demucs 4.1.0
+- **MOSS sidecar（可選）**：Python 3.12、torch 2.8.0 + CUDA 12.6、transformers 5.16.1；可選裝預編譯的 flash-attn 2.8.3
 - 建議 NVIDIA GPU 至少 8GB VRAM；CPU 可回退執行，但速度會慢很多
-- 安裝全部三個環境與模型權重約需 25GB 可用空間
+- 安裝三個核心環境與模型權重約需 25GB 可用空間（可選的 MOSS 環境與權重另需約 5GB）
 
 在 WSL2 中，請將 repository、虛擬環境、模型權重及 Telegram API 資料放在 ext4 檔案系統，不要放在 `/mnt/*`。
 
@@ -144,7 +146,47 @@ TorchCodec 是 pyannote 的相依套件，但本專案會將已解碼的 wavefor
 傳入 pyannote，執行時不會使用 TorchCodec；安裝 CPU wheel 可避免帶入不需要的
 CUDA 視訊解碼函式庫。
 
-### 4. 設定
+### 4. MOSS sidecar 環境（可選）
+
+[MOSS-Transcribe-Diarize](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize)
+需要 Python 3.12 與 transformers 5.x，故跑在獨立環境。sidecar 以
+`trust_remote_code` 直接從權重目錄載入模型，不需安裝上游 Python 套件。
+
+```bash
+uv venv --python 3.12 envs/venv_moss
+uv pip install --python envs/venv_moss/bin/python \
+    torch==2.8.0 torchaudio==2.8.0 \
+    --index-url https://download.pytorch.org/whl/cu126
+uv pip install --python envs/venv_moss/bin/python \
+    transformers==5.16.1 safetensors==0.6.2 "numpy>=1.26,<3" soundfile
+
+uvx --from "huggingface-hub==0.36.2" hf download \
+    OpenMOSS-Team/MOSS-Transcribe-Diarize \
+    --local-dir envs/pretrained_models/MOSS-Transcribe-Diarize
+```
+
+flash-attn 為可選。WSL2 通常沒有 `nvcc` 無法自行編譯，但
+[官方 release 頁面](https://github.com/Dao-AILab/flash-attention/releases)
+提供 Linux 預編譯 wheel；挑 torch 2.8／CUDA 12／Python 3.12／`cxx11abiTRUE`
+那一顆：
+
+```bash
+uv pip install --python envs/venv_moss/bin/python \
+    https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3.post1/flash_attn-2.8.3.post1%2Bcu12torch2.8cxx11abiTRUE-cp312-cp312-linux_x86_64.whl
+```
+
+RTX 4060 實測 FA2 的解碼速度比 `sdpa` 慢 20-30%、VRAM 峰值相同
+（5 分鐘窗 36 vs 50 token/s；20 分鐘窗 22 vs 27），因此 `MOSS_ATTN`
+預設為 `sdpa`，FA2 需自行開啟。
+
+本專案的 MOSS 用法：整檔依 Silero VAD 的靜音切成不超過 `MOSS_WINDOW_SEC`
+（預設 600 秒；VRAM 峰值約 3GB，1200 秒約 4.6GB）的視窗。相鄰視窗重疊
+30 秒，各視窗的 `[S01]`／`[S02]` 依時間重疊對回全域的 `Speaker N`；
+若某位語者整整 30 秒重疊區都沒說話，下一個視窗會給他新的編號。視窗推論
+CUDA OOM 時自動減半重試。選用此引擎時不論 `ENABLE_SPEAKER_LABELS`
+一律輸出語者標籤；輸出同 FireRed 經 OpenCC `s2twp` 轉台灣正體。
+
+### 5. 設定
 
 ```bash
 cp .env.example .env
@@ -156,8 +198,9 @@ cp .env.example .env
 - 公開部署前應設定 `TELEGRAM_ALLOWED_USER_IDS`；留空代表任何找到 Bot 的人都能使用。
 - Bot 模式設定 `HF_TOKEN` 及 `ENABLE_SPEAKER_LABELS=true` 可啟用語者標籤；CLI 可直接傳入 `--speaker-labels`。
 - 設定 `ENABLE_VOCAL_SEPARATION=true` 可啟用 Demucs 人聲增強。
+- 設定 `ASR_ENGINE=moss`（或執行中用 `/model moss` 切換）即可使用 MOSS；不需要 `HF_TOKEN`。
 
-### 5. 使用
+### 6. 使用
 
 ```bash
 # CLI：轉錄音檔
@@ -170,9 +213,9 @@ cp .env.example .env
 .venv/bin/python main.py --bot
 ```
 
-### 6. WSL2／Linux Docker 部署
+### 7. WSL2／Linux Docker 部署
 
-這份 Compose 設定會掛載主機上的虛擬環境與模型權重，不是完全自包含、可攜式的映像。請先完成步驟 1～4，再於 `.env` 設定 `TELEGRAM_API_ID`、`TELEGRAM_API_HASH` 與 `TELEGRAM_LOCAL_DIR`，並事先在 WSL ext4 檔案系統建立 `TELEGRAM_LOCAL_DIR`。
+這份 Compose 設定會掛載主機上的虛擬環境與模型權重，不是完全自包含、可攜式的映像。請先完成步驟 1～5，再於 `.env` 設定 `TELEGRAM_API_ID`、`TELEGRAM_API_HASH` 與 `TELEGRAM_LOCAL_DIR`，並事先在 WSL ext4 檔案系統建立 `TELEGRAM_LOCAL_DIR`。
 
 ```bash
 docker compose up -d --build
@@ -219,12 +262,16 @@ docker compose up -d telegram-bot-api
 ├── main.py                     # CLI／Bot 入口
 ├── sidecar/
 │   ├── firered_server.py       # FireRed 常駐 HTTP server
+│   ├── moss_server.py          # MOSS-Transcribe-Diarize 常駐 HTTP server
 │   ├── diar_runner.py          # pyannote community-1 語者分離
 │   └── vocal_separate.py       # Demucs 人聲增強
 ├── src/
 │   ├── asr_base.py             # ASR 模型介面
 │   ├── asr_model.py            # 引擎載入
+│   ├── sidecar_client.py       # sidecar 共用生命週期（啟動／健康檢查／重啟）
 │   ├── firered_model.py        # FireRed sidecar client
+│   ├── breeze_model.py         # Breeze-ASR-26 CT2（faster-whisper）
+│   ├── moss_model.py           # MOSS sidecar client：切窗＋跨窗語者對位
 │   ├── diarization.py          # 語者標籤封裝與段落合併
 │   ├── vad.py                  # Silero VAD
 │   ├── audio_utils.py          # 轉檔、人聲增強與暫存清理
@@ -244,5 +291,6 @@ docker compose up -d telegram-bot-api
 
 - **本專案程式碼**：MIT（見 [LICENSE](LICENSE)）
 - **FireRedASR2-AED**：Apache 2.0（[模型頁面](https://huggingface.co/FireRedTeam/FireRedASR2-AED)）
+- **MOSS-Transcribe-Diarize**：Apache 2.0（[模型頁面](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize)）
 - **pyannote/speaker-diarization-community-1**：CC-BY-4.0（[模型頁面](https://huggingface.co/pyannote/speaker-diarization-community-1)，需接受使用條件）
 - **Demucs**：MIT（[專案頁面](https://github.com/facebookresearch/demucs)）

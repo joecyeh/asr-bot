@@ -402,6 +402,11 @@ def transcribe_file(
         _check_cancelled(cancel_event)
 
         # 2. 選擇轉錄策略
+        if hasattr(model, "transcribe_long"):
+            # 自帶切段與語者分離的引擎（MOSS）：整檔交給引擎，
+            # 不走 VAD／pyannote 路徑；語者標籤一律輸出
+            return _transcribe_self_diarizing(model, asr_wav, config, cancel_event)
+
         if config.enable_speaker_labels:
             # 只把「語者分離」本身包進 try——ASR 階段的錯誤（OOM、磁碟滿等）
             # 不應被吞掉誤判成 diarization 失敗，然後整檔用 VAD 重跑一遍
@@ -445,6 +450,38 @@ def transcribe_file(
             cleanup_temp_files(*temp_audio)
         if is_temp:
             cleanup_temp_files(source_wav)
+
+
+def _transcribe_self_diarizing(
+    model,
+    wav_path: str,
+    config: AppConfig,
+    cancel_event=None,
+) -> TranscriptResult:
+    """引擎自帶語者分離（MOSS）：整檔轉錄後直接組出帶語者標籤的逐字稿。"""
+    logger = get_logger(__name__, config.log_level)
+
+    logger.info("正在執行語音辨識（引擎內建語者分離）...")
+    segments: list[ASRSegment] = model.transcribe_long(wav_path, cancel_event=cancel_event)
+    if not segments:
+        logger.warning("模型未回傳任何段落")
+        return TranscriptResult()
+
+    merged_text = _join_texts([s.text for s in segments])
+    speakers = {s.speaker for s in segments if s.speaker}
+    logger.info(
+        f"語音辨識完成：{len(speakers)} 位語者，共 {len(segments)} 個段落"
+    )
+    formatted_text = _format_transcript_with_timestamps(
+        merged_text, segments, include_speakers=True,
+        include_timestamps=config.enable_timestamps,
+    )
+    return TranscriptResult(
+        text=merged_text,
+        language="zh",
+        formatted_text=formatted_text,
+        time_stamps=segments,
+    )
 
 
 def _transcribe_with_diarization(

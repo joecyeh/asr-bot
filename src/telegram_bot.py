@@ -337,9 +337,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "📎 請傳送語音訊息或上傳音訊檔案，我會幫你轉成文字逐字稿。\n\n"
         "支援格式：m4a、mp3、ogg、flac、wav、opus 等\n"
         "⏱️ 逐字稿會附上時間戳記方便對照。\n"
-        "👥 可選：啟用語者標籤後會標註說話者。\n"
+        "👥 語者標籤：選 moss 模型會自動標註說話者；"
+        "其他模型需由管理員啟用。\n"
         "🖥️ /status 可查看伺服器狀態。\n"
-        "🔧 /model 可查看或切換語音辨識模型（firered / breeze）。"
+        "🔧 /model 可查看或切換語音辨識模型（firered / breeze / moss）。"
     )
 
 
@@ -352,7 +353,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "3️⃣ 稍等片刻，我會回傳逐字稿\n\n"
         "🖥️ /status — 查看目前檔案、等待件數與 GPU / RAM 狀態\n"
         "🔧 /model — 查看目前模型，並可用按鈕切換\n"
-        "🔧 /model <名稱> — 直接切換模型（firered / breeze）\n"
+        "🔧 /model <名稱> — 直接切換模型（firered / breeze / moss）\n"
         "⏹ /stop — 停止轉錄（按鈕選單檔，/stop all 停止全部）\n\n"
         "💡 逐字稿一律以 .txt 檔案回傳，並附上語言、音檔時長與"
         "包含排隊等待的總處理耗時。"
@@ -364,7 +365,7 @@ BOT_COMMANDS = [
     ("start", "顯示歡迎訊息與功能簡介"),
     ("help", "顯示使用說明"),
     ("status", "查看目前檔案、佇列與 GPU / RAM"),
-    ("model", "查看或切換 ASR 模型（firered / breeze）"),
+    ("model", "查看或切換 ASR 模型（firered / breeze / moss）"),
     ("stop", "停止轉錄（單檔或全部）"),
 ]
 
@@ -373,6 +374,7 @@ BOT_COMMANDS = [
 _MODEL_BUTTONS = [
     ("FireRed（普通話，準確度優先）", "firered"),
     ("Breeze-26（台灣國語／台語，速度優先）", "breeze"),
+    ("MOSS（自動標註語者＋時間戳）", "moss"),
 ]
 
 # 引擎顯示名稱（設定與 SUPPORTED_ENGINES 仍用 key；此表僅影響訊息呈現）
@@ -403,9 +405,13 @@ def _transcription_busy_notice() -> str | None:
 
 
 def _model_keyboard() -> InlineKeyboardMarkup:
-    """組出 /model 的模型切換按鈕。"""
+    """組出 /model 的模型切換按鈕（目前使用中的引擎標 ✅）。"""
+    current = _config.asr_engine.lower() if _config else ""
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(label, callback_data=f"model:{engine}")]
+        [InlineKeyboardButton(
+            ("✅ " if engine == current else "") + label,
+            callback_data=f"model:{engine}",
+        )]
         for label, engine in _MODEL_BUTTONS
     ])
 
@@ -693,6 +699,12 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         waiting = 0
 
     parts = [f"🤖 模型：{_engine_display(engine)}｜{state}"]
+    # 模型狀態：VRAM 數字要對得上（閒置釋放後 VRAM 掉到接近 0 是正常的），
+    # 切換雙重失敗後也要讓使用者知道現在傳檔會被退回
+    if _model is None and _config is not None:
+        parts.append("⚠️ 模型不可用（切換失敗後尚未恢復），請用 /model 重新載入")
+    elif _model_released_for_idle:
+        parts.append("💤 模型已閒置釋放 VRAM，下次轉錄自動重載")
     if work_text:
         parts.append(work_text)
         parts.append(f"📚 等待中：{waiting} 件")
@@ -888,7 +900,7 @@ async def _model_idle_release_loop() -> None:
         except asyncio.CancelledError:
             raise
         except Exception:
-            _get_logger().error("閒置釋放 FireRed sidecar 失敗", exc_info=True)
+            _get_logger().error("閒置釋放 ASR 模型失敗", exc_info=True)
 
 
 async def _process_audio(
@@ -1055,8 +1067,10 @@ async def _process_audio(
         engine_tag = (
             f"🤖 模型：{_engine_display(engine_used)}\n" if engine_used else ""
         )
+        # 字數算辨識出的文字，不含時間戳與語者標籤（逐段短句時那些會佔掉一半）
+        char_count = len(result.text.strip()) or len(output_text)
         await processing_msg.edit_text(
-            f"{lang_info}{engine_tag}✅ 轉錄完成（{len(output_text)} 字）\n"
+            f"{lang_info}{engine_tag}✅ 轉錄完成（{char_count} 字）\n"
             f"{stats_line}逐字稿檔案如下。"
         )
         with open(temp_output, "rb") as doc_file:
@@ -1065,7 +1079,7 @@ async def _process_audio(
                 filename=f"{stem}_逐字稿.txt",
                 caption="📝 完整逐字稿",
             )
-        logger.info(f"已回傳逐字稿檔案（{len(output_text)} 字）")
+        logger.info(f"已回傳逐字稿檔案（{char_count} 字）")
 
     except Exception as e:
         logger.error(f"處理音訊時發生錯誤：{e}", exc_info=True)
