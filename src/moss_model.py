@@ -21,6 +21,7 @@ import math
 import os
 import re
 import threading
+import time
 import uuid
 from collections import deque
 from contextlib import contextmanager
@@ -50,9 +51,10 @@ _OVERLAP_SEC = 30.0
 _EDGE_PAD_SEC = 1.0
 # OOM 縮窗的下限：再小重疊區就佔掉大半內容
 _MIN_WINDOW_SEC = 60.0
-# 輸出 token 上限：中文約 4 字/秒 + 每段時間戳與語者標籤約 10 token，
-# 取寬鬆值避免正常內容被截斷；命中上限只會發生在模型迴圈輸出時
-_MAX_NEW_TOKENS_PER_SEC = 10
+# 輸出 token 上限需涵蓋短應答的時間戳與語者標籤：教練課 5 分鐘原音
+# 實際需 3760 tokens，舊的 10/sec + 512 會在約 4:45 截斷。
+# 保留迴圈輸出的有限上限，同時讓密集對話可正常生成 EOS。
+_MAX_NEW_TOKENS_PER_SEC = 16
 _MAX_NEW_TOKENS_BASE = 512
 # 請求逾時：實測 RTX 4060 約 50 token/s（RTF ≈ 0.2），取 3 倍音長且不低於 15 分鐘
 _MIN_REQUEST_TIMEOUT_SEC = 900
@@ -314,6 +316,7 @@ class MossModel(SidecarModel):
         cfg = self._config
         info = torchaudio.info(wav_path)
         total_sec = info.num_frames / info.sample_rate
+        vad_started = time.perf_counter()
         speech = detect_speech_segments(
             wav_path,
             threshold=cfg.vad_threshold,
@@ -322,6 +325,7 @@ class MossModel(SidecarModel):
             merge_gap_sec=cfg.vad_merge_gap_sec,
             max_segment_duration_sec=cfg.vad_max_segment_duration_sec,
         )
+        self._logger.info(f"MOSS VAD 耗時：{time.perf_counter() - vad_started:.2f}s")
         _check_cancelled(cancel_event)
 
         window_sec = cfg.moss_window_sec
@@ -342,6 +346,7 @@ class MossModel(SidecarModel):
                 f"({w_start:.1f}s - {w_end:.1f}s, 長度 {w_end - w_start:.1f}s)"
             )
             try:
+                started = time.perf_counter()
                 local = self._transcribe_window(wav_path, w_start, w_end, cancel_event)
             except MossWindowTooLarge as e:
                 if window_sec / 2 < _MIN_WINDOW_SEC:
@@ -356,6 +361,11 @@ class MossModel(SidecarModel):
                 windows = deque(plan_windows(speech, w_start, total_sec, window_sec))
                 continue
 
+            elapsed = time.perf_counter() - started
+            self._logger.info(
+                f"MOSS 視窗完成：耗時 {elapsed:.1f}s，"
+                f"RTF={elapsed / (w_end - w_start):.3f}（越低越快）"
+            )
             cut = prev_end if prev_end is not None else -math.inf
             mapping, next_id = map_speakers(result, local, cut, next_id)
             for seg in local:
