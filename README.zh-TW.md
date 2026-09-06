@@ -225,7 +225,7 @@ cp .env.example .env
 - Bot 模式設定 `HF_TOKEN` 及 `ENABLE_SPEAKER_LABELS=true` 可啟用語者標籤；CLI 可直接傳入 `--speaker-labels`。
 - 設定 `ENABLE_VOCAL_SEPARATION=true` 可啟用 Demucs 人聲增強。
 - 設定 `ASR_ENGINE=moss`（或執行中用 `/model moss` 切換）即可使用 MOSS；不需要 `HF_TOKEN`。
-- `MOSS_DECODE=fast|hf` 選 MOSS 解碼路徑（見第 4 節）；`MOSS_WINDOW_SEC`、`MOSS_ATTN` 的說明在 `.env.example`。
+- `MOSS_DECODE=fast|hf` 選 MOSS 解碼路徑（見第 4 節）；`MOSS_WINDOW_SEC`、`MOSS_ATTN`、`MOSS_VRAM_MARGIN_MIB`（配置器上限，讓 WSL2 顯存用完時乾淨 OOM 縮窗而不是停擺）的說明在 `.env.example`。
 
 ### 6. 使用
 

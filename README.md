@@ -247,7 +247,7 @@ as needed:
 - Set `HF_TOKEN` and `ENABLE_SPEAKER_LABELS=true` to enable speaker labels in Bot mode. CLI users can instead pass `--speaker-labels`.
 - Set `ENABLE_VOCAL_SEPARATION=true` to enable Demucs-based vocal enhancement.
 - Set `ASR_ENGINE=moss` (or switch at runtime with `/model moss`) to use MOSS; it needs no `HF_TOKEN`.
-- `MOSS_DECODE=fast|hf` picks the MOSS decode path (see section 4); `MOSS_WINDOW_SEC` and `MOSS_ATTN` are documented in `.env.example`.
+- `MOSS_DECODE=fast|hf` picks the MOSS decode path (see section 4); `MOSS_WINDOW_SEC`, `MOSS_ATTN` and `MOSS_VRAM_MARGIN_MIB` (allocator cap so that running out of VRAM on WSL2 raises a clean OOM and halves the window instead of stalling) are documented in `.env.example`.
 
 ### 6. Usage
 
