@@ -140,22 +140,15 @@ def test_is_hallucination_loop_keeps_normal_speech():
     assert not transcriber._is_hallucination_loop("好好好，沒問題沒問題")
 
 
-def test_separation_catastrophic_gate(monkeypatch):
+def test_separation_catastrophic_gate():
     """混音 VAD 覆蓋驟減(<50% 且差 >30s)才回退;正常略縮不觸發。"""
-    import src.vad as vad_mod
 
     class _L:
         def info(self, *a): pass
         def warning(self, *a): pass
 
-    def fake_detect(path, **kw):
-        cov = {"mix_bad.wav": 40.0, "mix_ok.wav": 200.0, "orig.wav": 240.0}[path]
-        return [SpeechSegment(0.0, cov)]
-
-    monkeypatch.setattr(vad_mod, "detect_speech_segments", fake_detect)
-    config = AppConfig()
-    assert transcriber._separation_catastrophic("mix_bad.wav", "orig.wav", config, _L())
-    assert not transcriber._separation_catastrophic("mix_ok.wav", "orig.wav", config, _L())
+    assert transcriber._separation_catastrophic(40.0, 240.0, _L())
+    assert not transcriber._separation_catastrophic(200.0, 240.0, _L())
 
 
 def test_retry_uses_fallback_wav(monkeypatch, tmp_path):
@@ -220,38 +213,24 @@ def test_transcribe_file_passes_segment_params_to_diarization(monkeypatch):
     assert captured["max_duration_sec"] == 15.0
 
 
-def test_separation_catastrophic_short_file_total_loss(monkeypatch):
+def test_separation_catastrophic_short_file_total_loss():
     """短檔整段被錯殺:損失 20s 雖 <30s 絕對值,仍須按比例觸發回退。"""
-    import src.vad as vad_mod
 
     class _L:
         def info(self, *a): pass
         def warning(self, *a): pass
 
-    def fake_detect(path, **kw):
-        cov = {"mix0.wav": 0.0, "orig20.wav": 20.0}[path]
-        return [SpeechSegment(0.0, cov)] if cov > 0 else []
-
-    monkeypatch.setattr(vad_mod, "detect_speech_segments", fake_detect)
-    assert transcriber._separation_catastrophic("mix0.wav", "orig20.wav", AppConfig(), _L())
+    assert transcriber._separation_catastrophic(0.0, 20.0, _L())
 
 
-def test_separation_catastrophic_long_file_unchanged(monkeypatch):
+def test_separation_catastrophic_long_file_unchanged():
     """長檔小幅縮減不觸發(維持原行為:損失 20s < 30s)。"""
-    import src.vad as vad_mod
 
     class _L:
         def info(self, *a): pass
         def warning(self, *a): pass
 
-    def fake_detect(path, **kw):
-        cov = {"mix1380.wav": 1380.0, "orig1400.wav": 1400.0}[path]
-        return [SpeechSegment(0.0, cov)]
-
-    monkeypatch.setattr(vad_mod, "detect_speech_segments", fake_detect)
-    assert not transcriber._separation_catastrophic(
-        "mix1380.wav", "orig1400.wav", AppConfig(), _L()
-    )
+    assert not transcriber._separation_catastrophic(1380.0, 1400.0, _L())
 
 
 def test_vad_empty_mix_falls_back_to_original(monkeypatch, tmp_path):
@@ -401,8 +380,9 @@ class _SelfDiarizingModel:
         self._segments = segments
         self.calls = []
 
-    def transcribe_long(self, wav_path, cancel_event=None):
+    def transcribe_long(self, wav_path, cancel_event=None, speech=None):
         self.calls.append((wav_path, cancel_event))
+        self.speech = speech
         return self._segments
 
     def transcribe(self, *a, **k):
@@ -455,3 +435,112 @@ def test_transcribe_file_self_diarizing_empty_result(tmp_path):
     wav.write_bytes(b"fake")
     result = transcriber.transcribe_file(_SelfDiarizingModel([]), str(wav), AppConfig())
     assert result.text == "" and result.formatted_text == ""
+
+
+# =====================================================
+# 人聲分離：VAD 重用、sidecar 背景啟動
+# =====================================================
+
+class _SeparationHarness:
+    """把 transcribe_file 的人聲分離流程換成假件，記錄 VAD 呼叫與引擎收到的段落。"""
+
+    def __init__(self, monkeypatch, tmp_path, coverage):
+        import src.audio_utils as audio_mod
+
+        self.vad_calls = []
+        self.events = []
+        self.coverage = coverage  # path → 覆蓋秒數
+        hq = tmp_path / "hq.wav"
+        hq.write_bytes(b"hq")
+        mix = tmp_path / "mix.wav"
+        mix.write_bytes(b"mix")
+        orig = tmp_path / "orig.wav"
+        orig.write_bytes(b"orig")
+        self.mix, self.orig = str(mix), str(orig)
+
+        monkeypatch.setattr(audio_mod, "convert_to_wav_hq", lambda p: str(hq))
+
+        def fake_separate(hq_wav, python, model, mix_ratio):
+            self.events.append("demucs")
+            return self.mix, self.orig
+
+        monkeypatch.setattr(audio_mod, "separate_vocals", fake_separate)
+
+        def fake_detect(path, config):
+            self.vad_calls.append(path)
+            return [SpeechSegment(0.0, self.coverage[path])]
+
+        monkeypatch.setattr(transcriber, "_detect_speech", fake_detect)
+
+    def make_model(self, segments):
+        harness = self
+        model = _SelfDiarizingModel(segments)
+        model.close = lambda: harness.events.append("close")
+        model.start_in_background = lambda: harness.events.append("start_bg")
+        return model
+
+
+def test_separation_reuses_vad_and_starts_sidecar_in_background(monkeypatch, tmp_path):
+    """混音／原音 VAD 各恰好一次，混音段落直接交給引擎；Demucs 後立刻背景啟動 sidecar。"""
+    wav = tmp_path / "in.wav"
+    wav.write_bytes(b"fake")
+    h = _SeparationHarness(monkeypatch, tmp_path, coverage={str(wav): 100.0})
+    h.coverage[h.mix] = 95.0
+    model = h.make_model([ASRSegment(text="你好", start_time=1.0, end_time=2.0, speaker="Speaker 1")])
+
+    result = transcriber.transcribe_file(model, str(wav), AppConfig(enable_vocal_separation=True))
+
+    assert result.text == "你好"
+    assert sorted(h.vad_calls) == sorted([str(wav), h.mix])
+    assert model.calls[0][0] == h.mix
+    assert model.speech == [SpeechSegment(0.0, 95.0)]
+    assert h.events == ["close", "demucs", "start_bg"]
+
+
+def test_separation_catastrophic_reuses_original_vad(monkeypatch, tmp_path):
+    """災難回退：引擎拿到原音檔與對原音算的段落，不再跑第三次 VAD。"""
+    wav = tmp_path / "in.wav"
+    wav.write_bytes(b"fake")
+    h = _SeparationHarness(monkeypatch, tmp_path, coverage={str(wav): 240.0})
+    h.coverage[h.mix] = 40.0
+    model = h.make_model([ASRSegment(text="原音", start_time=1.0, end_time=2.0, speaker="Speaker 1")])
+
+    transcriber.transcribe_file(model, str(wav), AppConfig(enable_vocal_separation=True))
+
+    assert len(h.vad_calls) == 2
+    assert model.calls[0][0] == str(wav)
+    assert model.speech == [SpeechSegment(0.0, 240.0)]
+
+
+def test_separation_vad_failure_passes_and_lets_engine_detect(monkeypatch, tmp_path):
+    """品質檢查的 VAD 失敗 → 視為通過、用混音，但段落交 None 讓引擎自己算。"""
+    wav = tmp_path / "in.wav"
+    wav.write_bytes(b"fake")
+    h = _SeparationHarness(monkeypatch, tmp_path, coverage={})
+
+    def boom(path, config):
+        raise RuntimeError("vad broken")
+
+    monkeypatch.setattr(transcriber, "_detect_speech", boom)
+    model = h.make_model([ASRSegment(text="x", start_time=0.0, end_time=1.0, speaker="Speaker 1")])
+
+    transcriber.transcribe_file(model, str(wav), AppConfig(enable_vocal_separation=True))
+
+    assert model.calls[0][0] == h.mix
+    assert model.speech is None
+
+
+def test_transcribe_with_vad_skips_detection_when_speech_given(monkeypatch, tmp_path):
+    seg_file = _make_seg_file(tmp_path)
+    monkeypatch.setattr(
+        transcriber, "_detect_speech",
+        lambda *a, **k: pytest.fail("已給段落就不該再跑 VAD"),
+    )
+    monkeypatch.setattr(vad_mod, "extract_segment", lambda *a, **k: seg_file)
+    model = FakeModel(results=[ASRResult(text="你好", language="zh")])
+
+    result = transcriber._transcribe_with_vad(
+        model, "dummy.wav", AppConfig(), speech=[SpeechSegment(1.0, 3.0)]
+    )
+    assert result.text == "你好"
+    assert model.calls == 1

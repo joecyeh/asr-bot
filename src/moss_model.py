@@ -303,10 +303,14 @@ class MossModel(SidecarModel):
 
     # ---- 整檔 ----
 
-    def transcribe_long(self, wav_path: str, cancel_event=None) -> list[ASRSegment]:
+    def transcribe_long(
+        self, wav_path: str, cancel_event=None, speech=None
+    ) -> list[ASRSegment]:
         """
         整檔轉錄：VAD 規劃視窗 → 逐窗送 sidecar → 跨窗對齊語者編號。
 
+        speech：呼叫端已對同一檔案、同一組正式 VAD 參數算好的語音段落
+        （人聲分離品質檢查的結果），給了就不再跑一次 VAD。
         回傳依時間排序、帶全域語者標籤（Speaker N）的段落；無語音回空列表。
         """
         import torchaudio
@@ -316,16 +320,17 @@ class MossModel(SidecarModel):
         cfg = self._config
         info = torchaudio.info(wav_path)
         total_sec = info.num_frames / info.sample_rate
-        vad_started = time.perf_counter()
-        speech = detect_speech_segments(
-            wav_path,
-            threshold=cfg.vad_threshold,
-            min_speech_duration_ms=cfg.vad_min_speech_duration_ms,
-            min_silence_duration_ms=cfg.vad_min_silence_duration_ms,
-            merge_gap_sec=cfg.vad_merge_gap_sec,
-            max_segment_duration_sec=cfg.vad_max_segment_duration_sec,
-        )
-        self._logger.info(f"MOSS VAD 耗時：{time.perf_counter() - vad_started:.2f}s")
+        if speech is None:
+            vad_started = time.perf_counter()
+            speech = detect_speech_segments(
+                wav_path,
+                threshold=cfg.vad_threshold,
+                min_speech_duration_ms=cfg.vad_min_speech_duration_ms,
+                min_silence_duration_ms=cfg.vad_min_silence_duration_ms,
+                merge_gap_sec=cfg.vad_merge_gap_sec,
+                max_segment_duration_sec=cfg.vad_max_segment_duration_sec,
+            )
+            self._logger.info(f"MOSS VAD 耗時：{time.perf_counter() - vad_started:.2f}s")
         _check_cancelled(cancel_event)
 
         window_sec = cfg.moss_window_sec
