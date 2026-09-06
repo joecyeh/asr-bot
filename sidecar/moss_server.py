@@ -211,15 +211,22 @@ def _setup_fast_decode() -> None:
 
 
 def _fast_cache(max_len: int):
-    """取得（或建立）指定長度的 StaticCache 並歸零；重用物件避免重編。"""
+    """
+    取得（或建立）指定長度的 StaticCache 並歸零；同長度重用物件避免重編。
+
+    同時只留一個分桶：換桶前先釋放舊桶（連編譯結果一起，因 CUDA graph 樹抓著舊 cache），
+    否則 600 秒桶 2.3 GB＋較短尾窗的桶 1.4 GB 加權重會逼近 8 GB VRAM。換桶代價約 3 秒重編。
+    """
     from transformers import StaticCache
 
     cache = _fast_caches.get(max_len)
-    if cache is None:
-        cache = StaticCache(config=MODEL.config, max_cache_len=max_len)
-        _fast_caches[max_len] = cache
-    else:
+    if cache is not None:
         cache.reset()
+        return cache
+    if _fast_caches:
+        _release_gpu_unlocked()
+    cache = StaticCache(config=MODEL.config, max_cache_len=max_len)
+    _fast_caches[max_len] = cache
     return cache
 
 
@@ -274,17 +281,22 @@ def _release_gpu() -> None:
     但省下行程重啟與權重載入。實測搬權重到 CPU 來回約 10 秒，與重啟相當，故不搬。
     等進行中的推論結束後才釋放。
     """
-    global _fast_forward
     with _infer_lock:
-        _fast_caches.clear()
-        if DECODE == "fast":
-            try:
-                torch._dynamo.reset()
-            except AssertionError:
-                pass  # 本執行緒尚未編譯過（無 graph 可清），沒有東西要釋放
-            _fast_forward = torch.compile(MODEL.forward, mode="reduce-overhead", fullgraph=True)
-        gc.collect()
-        torch.cuda.empty_cache()
+        _release_gpu_unlocked()
+
+
+def _release_gpu_unlocked() -> None:
+    """_release_gpu 的本體；呼叫端須已持有 _infer_lock（或在推論流程內）。"""
+    global _fast_forward
+    _fast_caches.clear()
+    if DECODE == "fast":
+        try:
+            torch._dynamo.reset()
+        except AssertionError:
+            pass  # 本執行緒尚未編譯過（無 graph 可清），沒有東西要釋放
+        _fast_forward = torch.compile(MODEL.forward, mode="reduce-overhead", fullgraph=True)
+    gc.collect()
+    torch.cuda.empty_cache()
 
 
 def transcribe_path(wav_path: str, req_id: str, max_new_tokens: int) -> tuple[str, bool]:
@@ -346,8 +358,8 @@ def transcribe_path(wav_path: str, req_id: str, max_new_tokens: int) -> tuple[st
         finally:
             inputs = outputs = None
         if oom:
-            gc.collect()
-            torch.cuda.empty_cache()
+            # fast 路徑：連預配置 cache 與編譯結果一起放掉，client 縮窗重試才有空間
+            _release_gpu_unlocked()
             raise WindowTooLarge(
                 f"視窗 {len(audio) / SR:.0f}s 推論 CUDA OOM，請縮小 MOSS_WINDOW_SEC"
             )
