@@ -177,6 +177,21 @@ def test_fast_decode_dispatch_and_cancel_flag(server, tiny_wav, monkeypatch):
     assert out["payload"]["cancelled"] is True
 
 
+def test_release_endpoint_clears_fast_caches(server, monkeypatch):
+    """/release：清掉預配置 cache 池；模型未載入回 503。CPU 模式下不碰 CUDA。"""
+    server.MODEL = None
+    assert _post(server, "/release", {})["code"] == 503
+    server.MODEL = object()
+    server._fast_caches[4096] = object()
+    server.DEVICE = "cuda:0"
+    called = []
+    monkeypatch.setattr(server.torch.cuda, "empty_cache", lambda: called.append("empty"))
+    server.DECODE = "hf"
+    out = _post(server, "/release", {})
+    assert out["code"] == 200 and out["payload"] == {"ok": True}
+    assert server._fast_caches == {} and called == ["empty"]
+
+
 def test_transcribe_completes_and_reports_not_cancelled(server, tiny_wav):
     server.MODEL = _FakeModel(n_tokens=5)
     server.PROCESSOR = _FakeProcessor()
