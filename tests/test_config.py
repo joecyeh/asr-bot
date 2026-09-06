@@ -74,6 +74,9 @@ def test_load_config_accepts_moss_engine(monkeypatch):
     assert config.moss_attn == "flash_attention_2"  # 正規化為小寫
     monkeypatch.delenv("MOSS_ATTN")
     assert load_config().moss_attn == "sdpa"  # 預設 sdpa（實測比 FA2 快）
+    assert load_config().moss_decode == "hf"  # 預設 hf：fast 路徑輸出非位元相同，需明確選用
+    monkeypatch.setenv("MOSS_DECODE", " Fast ")
+    assert load_config().moss_decode == "fast"
 
 
 def test_load_config_rejects_bad_moss_settings(monkeypatch):
@@ -83,6 +86,10 @@ def test_load_config_rejects_bad_moss_settings(monkeypatch):
     monkeypatch.setenv("MOSS_WINDOW_SEC", "1200")
     monkeypatch.setenv("MOSS_ATTN", "eager")
     with pytest.raises(ValueError, match="MOSS_ATTN"):
+        load_config()
+    monkeypatch.setenv("MOSS_ATTN", "sdpa")
+    monkeypatch.setenv("MOSS_DECODE", "vllm")
+    with pytest.raises(ValueError, match="MOSS_DECODE"):
         load_config()
 
 

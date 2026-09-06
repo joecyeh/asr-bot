@@ -20,6 +20,7 @@ SUPPORTED_ENGINES = ("firered", "breeze", "moss")
 
 # MOSS sidecar 的 attention 實作選項（auto = 裝了 flash-attn 就用 FA2，否則 sdpa）
 MOSS_ATTN_CHOICES = ("sdpa", "flash_attention_2", "auto")
+MOSS_DECODE_CHOICES = ("hf", "fast")
 
 # 獨立環境的基底目錄（FireRed sidecar 與語者/人聲分離的 venv 及權重，
 # 隨專案放在 envs/，gitignored——這是生產依賴，不可刪除）。
@@ -82,6 +83,8 @@ class AppConfig:
     # RTX 4060 實測 FA2 解碼比 sdpa 慢 20-30%（5 分鐘窗 36 vs 50 token/s、
     # 20 分鐘窗 22 vs 27）、VRAM 峰值相同，故預設 sdpa
     moss_attn: str = "sdpa"
+    # 解碼路徑：hf = transformers generate()；fast = 自寫迴圈（flash kvcache + CUDA graph，快約 2 倍，輸出非位元相同）
+    moss_decode: str = "hf"
 
     # 人聲增強前處理（使用 Demucs，於 venv_diar 子行程執行）：
     # 從吵雜背景抽出人聲 stem 再送 VAD/ASR，改善小聲＋噪音情境
@@ -205,6 +208,11 @@ def _validate_config(config: "AppConfig") -> None:
             f"MOSS_ATTN 必須是 {' / '.join(MOSS_ATTN_CHOICES)} 其中之一，"
             f"目前為：{config.moss_attn!r}"
         )
+    if config.moss_decode not in MOSS_DECODE_CHOICES:
+        raise ValueError(
+            f"MOSS_DECODE 必須是 {' / '.join(MOSS_DECODE_CHOICES)} 其中之一，"
+            f"目前為：{config.moss_decode!r}"
+        )
 
 
 def load_config() -> AppConfig:
@@ -249,6 +257,7 @@ def load_config() -> AppConfig:
         moss_port=_env_int("MOSS_PORT", "8083"),
         moss_window_sec=_env_float("MOSS_WINDOW_SEC", "600"),
         moss_attn=os.getenv("MOSS_ATTN", "sdpa").strip().lower(),
+        moss_decode=os.getenv("MOSS_DECODE", "hf").strip().lower(),
         enable_vocal_separation=os.getenv("ENABLE_VOCAL_SEPARATION", "false").lower() == "true",
         demucs_model=os.getenv("DEMUCS_MODEL", "04573f0d"),
         vocal_mix_ratio=_env_float("VOCAL_MIX_RATIO", "0.8"),
