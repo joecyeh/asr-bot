@@ -21,6 +21,9 @@ torch.compile(reduce-overhead) 走 CUDA graph、每 16 步才同步檢查 EOS／
   POST /transcribe {"path", "req_id", "max_new_tokens"}
        → {"text": "<模型原始輸出：[start][Sxx]文字[end]…（簡體）>", "cancelled": bool}
        視窗塞不進 VRAM（CUDA OOM）→ 503 {"error", "oom": true}
+  POST /release → {"ok": true}
+       Demucs 期間讓出 VRAM：丟掉 fast 路徑預配置 cache、歸還快取池；權重留在 GPU，
+       不殺行程、保留編譯結果（下次 /transcribe 只需重錄 CUDA graph 約 1 秒）
   POST /cancel {"req_id"} → {"ok": true}
        設定取消旗標；對應 req_id 的 generate 於下一個 token 停止
        （回傳已產生的部分並標 cancelled=true）。req_id 不符時無作用。
@@ -123,7 +126,13 @@ def _load_model() -> None:
     )
 
 
-# 模型推論非執行緒安全，序列化
+# 所有 GPU 工作（推論、/release）固定在同一條專用執行緒上執行：
+# torch.compile 的 CUDA graph 樹是執行緒區域狀態，HTTP server 每個請求都是新執行緒，
+# 若直接在請求執行緒跑，每個請求都會重建／重錄 graph，_dynamo.reset() 也會找不到狀態而失敗。
+# 單工也自然序列化推論（模型非執行緒安全）。
+from concurrent.futures import ThreadPoolExecutor  # noqa: E402
+
+_gpu_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="moss-gpu")
 _infer_lock = threading.Lock()
 # /cancel 設定的目標 req_id。str 指派在 CPython 為原子操作，
 # generate 每步由 _CancelCriteria 讀取比對，不需再加鎖
@@ -256,6 +265,28 @@ def _fast_generate(inputs, prompt_len: int, max_new_tokens: int, req_id: str) ->
     return ids, cancelled
 
 
+def _release_gpu() -> None:
+    """
+    Demucs 期間讓出 VRAM：權重留在 GPU（約 2.1 GB），丟掉 fast 路徑的預配置 cache 與編譯結果。
+
+    CUDA graph 樹會把被原地改寫的 cache 張量當靜態輸入留住，只清 cache 池放不掉 VRAM，
+    必須連 torch._dynamo.reset() 一起做；下次 /transcribe 重新編譯（熱快取約 5 秒），
+    但省下行程重啟與權重載入。實測搬權重到 CPU 來回約 10 秒，與重啟相當，故不搬。
+    等進行中的推論結束後才釋放。
+    """
+    global _fast_forward
+    with _infer_lock:
+        _fast_caches.clear()
+        if DECODE == "fast":
+            try:
+                torch._dynamo.reset()
+            except AssertionError:
+                pass  # 本執行緒尚未編譯過（無 graph 可清），沒有東西要釋放
+            _fast_forward = torch.compile(MODEL.forward, mode="reduce-overhead", fullgraph=True)
+        gc.collect()
+        torch.cuda.empty_cache()
+
+
 def transcribe_path(wav_path: str, req_id: str, max_new_tokens: int) -> tuple[str, bool]:
     """轉錄單一 wav；回傳（模型原始輸出, 是否被 /cancel 中止）。"""
     started = time.perf_counter()
@@ -372,6 +403,14 @@ class Handler(BaseHTTPRequestHandler):
                 _cancel_req_id = req_id
             self._reply(200, {"ok": True})
             return
+        if self.path == "/release":
+            if MODEL is None:
+                self._reply(503, {"error": "model loading"})
+                return
+            if DEVICE.startswith("cuda"):
+                _gpu_worker.submit(_release_gpu).result()
+            self._reply(200, {"ok": True})
+            return
         if self.path != "/transcribe":
             self._reply(404, {"error": "not found"})
             return
@@ -384,11 +423,12 @@ class Handler(BaseHTTPRequestHandler):
             if not os.path.isfile(path):
                 self._reply(400, {"error": f"file not found: {path}"})
                 return
-            text, cancelled = transcribe_path(
+            text, cancelled = _gpu_worker.submit(
+                transcribe_path,
                 path,
-                req_id=str(req.get("req_id") or ""),
-                max_new_tokens=int(req.get("max_new_tokens") or 5120),
-            )
+                str(req.get("req_id") or ""),
+                int(req.get("max_new_tokens") or 5120),
+            ).result()
             self._reply(200, {"text": text, "cancelled": cancelled})
         except WindowTooLarge as e:
             print(f"[sidecar] {e}", flush=True)

@@ -479,3 +479,40 @@ def test_transcribe_long_skips_vad_when_speech_given(monkeypatch):
     )
     monkeypatch.setattr(model, "_transcribe_window", lambda *a, **k: [])
     assert model.transcribe_long("dummy.wav", speech=speech) == []
+
+
+# ---- release_gpu ----
+
+def test_release_gpu_posts_release_when_alive(monkeypatch):
+    events = []
+    model = _bg_model(monkeypatch, events)
+    model._ensure_alive()
+    posted = []
+    monkeypatch.setattr(model, "_post_json", lambda path, payload, timeout: posted.append(path) or {"ok": True})
+    monkeypatch.setattr(model, "close", lambda: events.append("close"))
+    model.release_gpu()
+    assert posted == ["/release"]
+    assert "close" not in events
+
+
+def test_release_gpu_noop_when_not_running(monkeypatch):
+    events = []
+    model = _bg_model(monkeypatch, events)  # 尚未啟動
+    posted = []
+    monkeypatch.setattr(model, "_post_json", lambda *a, **k: posted.append(a))
+    model.release_gpu()
+    assert posted == [] and events == []
+
+
+def test_release_gpu_falls_back_to_close_on_error(monkeypatch):
+    events = []
+    model = _bg_model(monkeypatch, events)
+    model._ensure_alive()
+
+    def boom(*a, **k):
+        raise OSError("sidecar gone")
+
+    monkeypatch.setattr(model, "_post_json", boom)
+    monkeypatch.setattr(model, "close", lambda: events.append("close"))
+    model.release_gpu()
+    assert events[-1] == "close"

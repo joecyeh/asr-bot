@@ -472,11 +472,13 @@ class _SeparationHarness:
 
         monkeypatch.setattr(transcriber, "_detect_speech", fake_detect)
 
-    def make_model(self, segments):
+    def make_model(self, segments, release_gpu=False):
         harness = self
         model = _SelfDiarizingModel(segments)
         model.close = lambda: harness.events.append("close")
         model.start_in_background = lambda: harness.events.append("start_bg")
+        if release_gpu:
+            model.release_gpu = lambda: harness.events.append("release_gpu")
         return model
 
 
@@ -495,6 +497,19 @@ def test_separation_reuses_vad_and_starts_sidecar_in_background(monkeypatch, tmp
     assert model.calls[0][0] == h.mix
     assert model.speech == [SpeechSegment(0.0, 95.0)]
     assert h.events == ["close", "demucs", "start_bg"]
+
+
+def test_separation_prefers_release_gpu_over_close(monkeypatch, tmp_path):
+    """引擎有 release_gpu（MOSS）：Demucs 前只釋放 VRAM 不殺 sidecar；沒有才 close()。"""
+    wav = tmp_path / "in.wav"
+    wav.write_bytes(b"fake")
+    h = _SeparationHarness(monkeypatch, tmp_path, coverage={str(wav): 100.0})
+    h.coverage[h.mix] = 95.0
+    model = h.make_model([ASRSegment(text="x", start_time=0.0, end_time=1.0, speaker="Speaker 1")], release_gpu=True)
+
+    transcriber.transcribe_file(model, str(wav), AppConfig(enable_vocal_separation=True))
+
+    assert h.events == ["release_gpu", "demucs", "start_bg"]
 
 
 def test_separation_catastrophic_reuses_original_vad(monkeypatch, tmp_path):
