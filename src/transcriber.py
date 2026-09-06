@@ -4,6 +4,7 @@
 整合 ASR 模型、VAD 與音訊工具，提供完整的轉錄流程。
 """
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import time
 from typing import Optional
@@ -137,28 +138,27 @@ _UNRECOGNIZED_MARK = "[低音量，無法辨識]"
 _MARK_MIN_DURATION_SEC = 1.0
 
 
-def _separation_catastrophic(mix_path: str, orig_path: str, config, logger) -> bool:
+def _detect_speech(wav_path: str, config: AppConfig) -> list:
+    """以正式 VAD 參數偵測語音段落（品質檢查與下游轉錄共用同一份結果）。"""
+    from .vad import detect_speech_segments
+
+    return detect_speech_segments(
+        wav_path,
+        threshold=config.vad_threshold,
+        min_speech_duration_ms=config.vad_min_speech_duration_ms,
+        min_silence_duration_ms=config.vad_min_silence_duration_ms,
+        merge_gap_sec=config.vad_merge_gap_sec,
+        max_segment_duration_sec=config.vad_max_segment_duration_sec,
+    )
+
+
+def _separation_catastrophic(mix_cov: float, orig_cov: float, logger) -> bool:
     """
     人聲分離的災難保險：分離後 VAD 語音總長驟減時全檔回退。
 
     門檻（覆蓋 <50% 且絕對少 30 秒以上）只攔災難級失敗——
     正常的分離本來就會使 VAD 略縮（背景人聲被移除），不可設太敏感。
     """
-    from .vad import detect_speech_segments
-
-    try:
-        mix_cov = sum(
-            s.duration_sec
-            for s in detect_speech_segments(mix_path, threshold=config.vad_threshold)
-        )
-        orig_cov = sum(
-            s.duration_sec
-            for s in detect_speech_segments(orig_path, threshold=config.vad_threshold)
-        )
-    except Exception as e:
-        logger.warning(f"分離品質檢查失敗，視為通過：{e}")
-        return False
-
     if orig_cov <= 0:
         return False
     # 絕對門檻與「原音一半」取小:短檔整段被錯殺(如 20s 全滅)也要觸發,
@@ -350,9 +350,15 @@ def transcribe_file(
     """
     logger = get_logger(__name__, config.log_level)
 
-    # 1. 轉換音訊格式
+    # 1. 轉換音訊格式（人聲分離開啟時，Demucs 用的 44.1k 高品質中繼檔並行產生）
     logger.info(f"開始處理音訊檔案：{file_path}")
     started = time.perf_counter()
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="asr-prep")
+    hq_future = None
+    if config.enable_vocal_separation:
+        from .audio_utils import convert_to_wav_hq
+
+        hq_future = pool.submit(convert_to_wav_hq, file_path)
     source_wav = convert_to_wav(file_path)
     logger.info(f"音訊轉檔耗時：{time.perf_counter() - started:.2f}s")
     is_temp = source_wav != file_path
@@ -365,6 +371,8 @@ def transcribe_file(
     asr_wav = source_wav
     diar_wav = source_wav
     retry_wav = None
+    # asr_wav 已算好的語音段落（人聲分離品質檢查的副產品），下游不必再跑 VAD
+    speech = None
     temp_audio: list[str] = []
 
     try:
@@ -373,19 +381,23 @@ def transcribe_file(
 
         # 1.5 人聲分離（可選）；任何失敗都回退原始音訊，不中斷流程
         if config.enable_vocal_separation:
-            from .audio_utils import convert_to_wav_hq, separate_vocals
+            from .audio_utils import separate_vocals
 
             logger.info("正在執行人聲分離（Demucs）...")
             separation_started = time.perf_counter()
+            orig_vad_future = None
             try:
                 # FireRed sidecar 讓路：Demucs 需大量 VRAM，兩者並存會 OOM。
-                # 分離完成後首次轉錄請求會自動重啟 sidecar。
+                # 分離完成後立刻在背景重啟 sidecar，與品質檢查的 VAD 重疊。
                 if hasattr(model, "close"):
                     model.close()
 
                 # Demucs 需要高品質輸入（44.1kHz stereo），不可吃 16k mono
-                hq_wav = convert_to_wav_hq(file_path)
+                hq_wav = hq_future.result()
                 temp_audio.append(hq_wav)
+                # Demucs（GPU 子行程）期間 CPU 閒著：先對原音跑品質檢查用的 VAD。
+                # source_wav 與 runner 產出的 orig16 是同一段音訊，只差重取樣路徑
+                orig_vad_future = pool.submit(_detect_speech, source_wav, config)
                 mix_path, orig16_path = separate_vocals(
                     hq_wav,
                     config.diar_python,
@@ -393,15 +405,36 @@ def transcribe_file(
                     mix_ratio=config.vocal_mix_ratio,
                 )
                 temp_audio.extend([mix_path, orig16_path])
+                if hasattr(model, "start_in_background"):
+                    model.start_in_background()
 
-                if _separation_catastrophic(mix_path, orig16_path, config, logger):
+                # Silero 模型有內部狀態，不可兩條執行緒同時跑：先等原音那次
+                try:
+                    orig_speech = orig_vad_future.result()
+                    mix_speech = _detect_speech(mix_path, config)
+                except Exception as e:
+                    logger.warning(f"分離品質檢查失敗，視為通過：{e}")
+                    orig_speech = mix_speech = None
+                    catastrophic = False
+                else:
+                    catastrophic = _separation_catastrophic(
+                        sum(s.duration_sec for s in mix_speech),
+                        sum(s.duration_sec for s in orig_speech),
+                        logger,
+                    )
+
+                if catastrophic:
                     logger.warning("人聲分離品質災難門檻觸發，全檔回退原始音訊")
+                    speech = orig_speech  # 對 source_wav 算的，與 asr_wav 一致
                 else:
                     asr_wav = mix_path
                     diar_wav = orig16_path
                     retry_wav = orig16_path
+                    speech = mix_speech
             except Exception as e:
                 logger.warning(f"人聲分離失敗，改用原始音訊：{e}")
+                if orig_vad_future is not None:
+                    orig_vad_future.cancel()
             finally:
                 logger.info(f"人聲增強階段耗時：{time.perf_counter() - separation_started:.2f}s")
 
@@ -411,7 +444,9 @@ def transcribe_file(
         if hasattr(model, "transcribe_long"):
             # 自帶切段與語者分離的引擎（MOSS）：整檔交給引擎，
             # 不走 VAD／pyannote 路徑；語者標籤一律輸出
-            return _transcribe_self_diarizing(model, asr_wav, config, cancel_event)
+            return _transcribe_self_diarizing(
+                model, asr_wav, config, cancel_event, speech=speech
+            )
 
         if config.enable_speaker_labels:
             # 只把「語者分離」本身包進 try——ASR 階段的錯誤（OOM、磁碟滿等）
@@ -445,13 +480,14 @@ def transcribe_file(
         if config.enable_vad:
             return _transcribe_with_vad(
                 model, asr_wav, config,
-                retry_wav=retry_wav, cancel_event=cancel_event,
+                retry_wav=retry_wav, cancel_event=cancel_event, speech=speech,
             )
         else:
             _check_cancelled(cancel_event)
             return _transcribe_direct(model, asr_wav, config)
 
     finally:
+        pool.shutdown(wait=False)
         if temp_audio:
             cleanup_temp_files(*temp_audio)
         if is_temp:
@@ -464,12 +500,15 @@ def _transcribe_self_diarizing(
     wav_path: str,
     config: AppConfig,
     cancel_event=None,
+    speech=None,
 ) -> TranscriptResult:
     """引擎自帶語者分離（MOSS）：整檔轉錄後直接組出帶語者標籤的逐字稿。"""
     logger = get_logger(__name__, config.log_level)
 
     logger.info("正在執行語音辨識（引擎內建語者分離）...")
-    segments: list[ASRSegment] = model.transcribe_long(wav_path, cancel_event=cancel_event)
+    segments: list[ASRSegment] = model.transcribe_long(
+        wav_path, cancel_event=cancel_event, speech=speech
+    )
     if not segments:
         logger.warning("模型未回傳任何段落")
         return TranscriptResult()
@@ -626,21 +665,13 @@ def _transcribe_with_vad(
     config: AppConfig,
     retry_wav: str | None = None,
     cancel_event=None,
+    speech=None,
 ) -> TranscriptResult:
-    """使用 VAD 前處理後逐段轉錄。"""
-    from .vad import detect_speech_segments
-
+    """使用 VAD 前處理後逐段轉錄；speech 給了（品質檢查已算過）就不再跑 VAD。"""
     logger = get_logger(__name__, config.log_level)
 
     # 1. VAD 偵測語音段落
-    segments = detect_speech_segments(
-        wav_path,
-        threshold=config.vad_threshold,
-        min_speech_duration_ms=config.vad_min_speech_duration_ms,
-        min_silence_duration_ms=config.vad_min_silence_duration_ms,
-        merge_gap_sec=config.vad_merge_gap_sec,
-        max_segment_duration_sec=config.vad_max_segment_duration_sec,
-    )
+    segments = speech if speech is not None else _detect_speech(wav_path, config)
     # VAD 期間被取消：空段落路徑會直接 return，不經逐段迴圈的檢查點，
     # 在此先攔——否則會誤報「未偵測到語音」而非「已取消」
     _check_cancelled(cancel_event)

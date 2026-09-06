@@ -19,6 +19,7 @@ import os
 import socket
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -36,6 +37,10 @@ class SidecarModel(ASRModelBase):
     _log_filename = "sidecar.log"
     _port_env_name = "PORT"
     _startup_timeout_sec = 180
+    # 背景啟動執行緒與其失敗原因（見 start_in_background）；
+    # 類別層級預設讓未經 __init__ 的實例（測試）也有一致狀態
+    _start_thread: threading.Thread | None = None
+    _start_error: BaseException | None = None
 
     def __init__(self, config: AppConfig, port: int):
         self._config = config
@@ -176,8 +181,45 @@ class SidecarModel(ASRModelBase):
         self._terminate_proc()
         self._start_sidecar()
 
+    def start_in_background(self) -> None:
+        """
+        在背景執行緒啟動 sidecar，讓載入時間與後續的 CPU 工作（VAD 等）重疊。
+
+        已在跑或已有啟動執行緒時不動作。啟動失敗不在這裡拋——例外存起來，
+        由下一次 _ensure_alive 記 warning 後改走同步啟動（沿用原有錯誤路徑）。
+        """
+        if self._proc and self._proc.poll() is None:
+            return
+        if self._start_thread is not None:
+            return
+
+        def run():
+            try:
+                self._start_sidecar()
+            except BaseException as e:
+                self._start_error = e
+
+        self._start_error = None
+        self._start_thread = threading.Thread(
+            target=run, daemon=True, name=f"{self._display_name}-sidecar-start"
+        )
+        self._start_thread.start()
+
+    def _join_background_start(self) -> None:
+        """等背景啟動結束；失敗只記 warning，呼叫端據 _proc 狀態決定是否同步啟動。"""
+        if self._start_thread is None:
+            return
+        self._start_thread.join()
+        self._start_thread = None
+        if self._start_error is not None:
+            self._logger.warning(
+                f"{self._display_name} sidecar 背景啟動失敗：{self._start_error}"
+            )
+            self._start_error = None
+
     def _ensure_alive(self) -> bool:
         """sidecar 死掉時重啟。回傳是否執行了重啟。"""
+        self._join_background_start()
         if self._proc and self._proc.poll() is None:
             return False
         self._logger.warning(
@@ -191,6 +233,7 @@ class SidecarModel(ASRModelBase):
         # 拋例外——否則切換路徑上的 atexit 累積修正會在異常路徑失效；
         # 之後若經 _ensure_alive 重啟，_start_sidecar 會重新註冊
         try:
+            self._join_background_start()
             self._terminate_proc()
             if self._log_handle:
                 self._log_handle.close()

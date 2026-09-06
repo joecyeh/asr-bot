@@ -392,3 +392,90 @@ def test_http_oom_maps_to_window_too_large():
     exc2 = model._http_error(err2)
     assert not isinstance(exc2, MossWindowTooLarge)
     assert "boom" in str(exc2)
+
+
+# ---------- 背景啟動 ----------
+
+def _alive_proc():
+    return type("Proc", (), {"poll": lambda self: None})()
+
+
+def _bg_model(monkeypatch, events, fail=False):
+    from src.sidecar_client import SidecarModel
+
+    monkeypatch.setattr(MossModel, "_check_prerequisites", lambda self: None)
+
+    def start(self):
+        events.append("start")
+        if fail:
+            raise RuntimeError("boom")
+        self._proc = _alive_proc()
+
+    monkeypatch.setattr(MossModel, "_start_sidecar", start)
+    model = MossModel.__new__(MossModel)
+    SidecarModel.__init__(model, AppConfig(enable_vocal_separation=True), 8083)
+    return model
+
+
+def test_start_in_background_starts_once_and_ensure_alive_joins(monkeypatch):
+    events = []
+    model = _bg_model(monkeypatch, events)
+    model.start_in_background()
+    model.start_in_background()  # 已有執行緒：不重複
+    assert model._ensure_alive() is False  # join 後已活著，不再啟動
+    assert events == ["start"]
+    model.start_in_background()  # 已在跑：不動作
+    assert events == ["start"]
+
+
+def test_start_in_background_failure_falls_back_to_sync_start(monkeypatch):
+    events = []
+    model = _bg_model(monkeypatch, events, fail=True)
+    model.start_in_background()
+    model._join_background_start()
+    assert model._proc is None
+
+    def sync_start(self):
+        events.append("sync")
+        self._proc = _alive_proc()
+
+    monkeypatch.setattr(MossModel, "_start_sidecar", sync_start)
+    assert model._ensure_alive() is True
+    assert events == ["start", "sync"]
+
+
+def test_close_waits_for_background_start(monkeypatch):
+    """close 要先等背景啟動結束再收行程，否則執行緒會在 close 後才把 sidecar 生出來。"""
+    events = []
+    gate = threading.Event()
+
+    def slow_start(self):
+        gate.wait(5)
+        events.append("start")
+        self._proc = _alive_proc()
+
+    monkeypatch.setattr(MossModel, "_check_prerequisites", lambda self: None)
+    monkeypatch.setattr(MossModel, "_start_sidecar", slow_start)
+    monkeypatch.setattr(MossModel, "_terminate_proc", lambda self: events.append("terminate"))
+    from src.sidecar_client import SidecarModel
+
+    model = MossModel.__new__(MossModel)
+    SidecarModel.__init__(model, AppConfig(enable_vocal_separation=True), 8083)
+    model.start_in_background()
+    gate.set()
+    model.close()
+    assert events == ["start", "terminate"]
+
+
+def test_transcribe_long_skips_vad_when_speech_given(monkeypatch):
+    import src.vad as vad_mod
+    from src.vad import SpeechSegment
+
+    speech = [SpeechSegment(0.0, 50.0)]
+    model = _make_long_model(monkeypatch, speech, total_sec=50.0)
+    monkeypatch.setattr(
+        vad_mod, "detect_speech_segments",
+        lambda *a, **k: pytest.fail("已給段落就不該再跑 VAD"),
+    )
+    monkeypatch.setattr(model, "_transcribe_window", lambda *a, **k: [])
+    assert model.transcribe_long("dummy.wav", speech=speech) == []
