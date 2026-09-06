@@ -26,24 +26,36 @@ used from the command line or as a Telegram Bot.
 
 ---
 
-## 📊 Model Selection Snapshot
+## 📊 Engine Snapshot
 
-In July 2026, three engines were evaluated on 3 hours 21 minutes of private
-Taiwan Mandarin recordings using the same 2,041 Silero VAD segments. The test
-ran on an RTX 4060 8GB.
+Re-measured in September 2026 with the engines this repository ships today, on
+3 hours 21 minutes of private Taiwan Mandarin recordings (three files, two
+speakers). FireRed and Breeze receive the same 2,041 Silero VAD segments through
+the bot's own engine classes; MOSS transcribes each whole file through its own
+600 s windowing. RTX 4060 8 GB on WSL2, vocal enhancement off, model load and a
+one-segment warm-up excluded.
 
-| Engine | ASR time | RTF ↓ | Segments with non-empty output | Peak allocated VRAM |
-|--------|---------:|----:|-------------------------------:|--------------------:|
-| Breeze-ASR-25 | 53:39 | 0.267 | 100.0% | 4.73GB |
-| SenseVoice-Small | 1:13 | 0.006 | 100.0% | 1.03GB |
-| **FireRedASR2-AED** | **5:42** | **0.028** | **90.6%** | **2.78GB** |
+| Engine | ASR time | RTF ↓ | Output | Peak GPU memory |
+|--------|---------:|----:|-------:|----------------:|
+| **FireRedASR2-AED** (sidecar, one segment per request) | **9:43** | **0.048** | **90.5% of segments non-empty** | **2.69 GB** |
+| Breeze-ASR-26 (CTranslate2 fp16, beam 5) | 47:28 | 0.236 | 100% of segments non-empty | 4.36 GB |
+| MOSS-Transcribe-Diarize (600 s windows, `fast` decode) | 29:17 † | 0.146 † | 4,855 speaker-labelled segments | 6.02 GB |
 
-FireRed was selected because sampled side-by-side review found the most
-plausible Chinese output and the fewest obvious hallucinations on quiet or
-ambiguous segments. This was a qualitative private-data evaluation without a
-reference transcript, so CER/WER was not calculated and the result is not
-independently reproducible. Non-empty output rate is not an accuracy metric.
-RTF excludes model loading and optional pre-processing.
+† Excludes a 30-minute stall in one window: total GPU usage reached the card's
+limit and WSL2 spilled to system memory instead of raising CUDA OOM; the
+request timed out and the retry took 115 s. Measured wall time was 59:23.
+The sidecar now caps its allocator (`MOSS_VRAM_MARGIN_MIB`) so this becomes a
+clean OOM and window-halving retry; see
+[docs/performance-notes.md](docs/performance-notes.md).
+
+FireRed stays the default engine: the July 2026 side-by-side review found the
+most plausible Chinese output and the fewest obvious hallucinations on quiet or
+ambiguous segments, and it is by far the cheapest. MOSS is the engine to pick
+when speaker labels and timestamps in one pass matter more than speed and VRAM.
+This is a private-data evaluation without a reference transcript, so CER/WER
+was not calculated and the result is not independently reproducible; non-empty
+output rate is not an accuracy metric. The tool is
+[`scripts/benchmark_engines.py`](scripts/README.md).
 
 ---
 
