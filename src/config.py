@@ -83,7 +83,13 @@ class AppConfig:
     # RTX 4060 實測 FA2 解碼比 sdpa 慢 20-30%（5 分鐘窗 36 vs 50 token/s、
     # 20 分鐘窗 22 vs 27）、VRAM 峰值相同，故預設 sdpa
     moss_attn: str = "sdpa"
-    # 解碼路徑：hf = transformers generate()；fast = 自寫迴圈（flash kvcache + CUDA graph，快約 2 倍，輸出非位元相同）
+    # MOSS 解碼路徑（環境變數 MOSS_DECODE），可選值：
+    #   fast（預設）：sidecar 自寫的解碼迴圈（flash-attn kvcache kernel + CUDA graph）。
+    #       600 秒視窗生成約 2 倍快，10 分鐘檔本機端到端 264→128 秒。需要 CUDA 與 flash-attn，
+    #       缺任一者 sidecar 自動退回 hf。輸出與 hf 文字相似度約 99%，差異為近乎平手的用字
+    #       （和／跟、語助詞有無），同一輸入跨行程可能有極少量差異。
+    #   hf：transformers generate()。輸出位元固定、可完全重現，速度約慢一倍。
+    #       需要對照結果、懷疑 fast 輸出異常、或想省 VRAM 時切回 hf。
     moss_decode: str = "fast"
 
     # 人聲增強前處理（使用 Demucs，於 venv_diar 子行程執行）：

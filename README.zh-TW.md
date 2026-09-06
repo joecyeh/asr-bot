@@ -179,6 +179,16 @@ RTX 4060 實測 FA2 的解碼速度比 `sdpa` 慢 20-30%、VRAM 峰值相同
 （5 分鐘窗 36 vs 50 token/s；20 分鐘窗 22 vs 27），因此 `MOSS_ATTN`
 預設為 `sdpa`，FA2 需自行開啟。
 
+不過預設的解碼路徑會用到 flash-attn。`MOSS_DECODE` 決定 sidecar 怎麼產生 token：
+
+| 值 | 做什麼 | 什麼時候用 |
+|---|---|---|
+| `fast`（預設） | 自寫解碼迴圈：flash-attn 的 KV cache kernel 加 CUDA graph。600 秒視窗生成約 2 倍快（RTX 4060 上 10 分鐘檔端到端 264 秒→128 秒）。需要 CUDA 與 flash-attn，缺任一者自動退回 `hf`。輸出與 `hf` 約 99% 相同，差異是近乎平手的用字；同一輸入跨行程可能有極少量差異。 | 日常使用 |
+| `hf` | 純 `transformers` `generate()`。輸出位元固定可重現，速度約慢一倍。 | 要對照結果、懷疑 `fast` 輸出異常、或想省 VRAM |
+
+MOSS sidecar 在多檔之間常駐。開啟 Demucs 人聲增強時，它只釋放 VRAM
+（權重留在 RAM）而不結束行程，第二檔起省掉重新載入模型。
+
 本專案的 MOSS 用法：整檔依 Silero VAD 的靜音切成不超過 `MOSS_WINDOW_SEC`
 （預設 600 秒；VRAM 峰值約 3GB，1200 秒約 4.6GB）的視窗。相鄰視窗重疊
 30 秒，各視窗的 `[S01]`／`[S02]` 依時間重疊對回全域的 `Speaker N`；
@@ -199,6 +209,7 @@ cp .env.example .env
 - Bot 模式設定 `HF_TOKEN` 及 `ENABLE_SPEAKER_LABELS=true` 可啟用語者標籤；CLI 可直接傳入 `--speaker-labels`。
 - 設定 `ENABLE_VOCAL_SEPARATION=true` 可啟用 Demucs 人聲增強。
 - 設定 `ASR_ENGINE=moss`（或執行中用 `/model moss` 切換）即可使用 MOSS；不需要 `HF_TOKEN`。
+- `MOSS_DECODE=fast|hf` 選 MOSS 解碼路徑（見第 4 節）；`MOSS_WINDOW_SEC`、`MOSS_ATTN` 的說明在 `.env.example`。
 
 ### 6. 使用
 

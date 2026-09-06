@@ -377,3 +377,13 @@ def test_release_reports_failure_when_compiled_state_cannot_reset(server, monkey
     monkeypatch.setattr(server.torch, "compile", lambda *a, **k: None)
     out = _post(server, "/release", {})  # 未編譯過：斷言視為正常
     assert out["code"] == 200
+
+
+def test_resolve_decode_falls_back_to_hf_without_cuda_or_flash_attn(server, monkeypatch):
+    """預設 fast 不能讓沒裝 flash-attn 或沒 GPU 的人啟動失敗：退回 hf。"""
+    assert server.resolve_decode("hf", True) == "hf"
+    assert server.resolve_decode("fast", False) == "hf"
+    monkeypatch.setattr(server.importlib.util, "find_spec", lambda name: None)
+    assert server.resolve_decode("fast", True) == "hf"
+    monkeypatch.setattr(server.importlib.util, "find_spec", lambda name: object())
+    assert server.resolve_decode("fast", True) == "fast"
