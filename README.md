@@ -305,6 +305,20 @@ has a 10-minute login wait.
 
 ---
 
+## 🧪 Development
+
+```bash
+.venv/bin/python -m pytest -q      # unit tests; CPU only, no GPU or weights required
+```
+
+The tests stub the sidecars and the Telegram API, so they run in a few seconds
+and the same suite runs in GitHub Actions on every push and pull request. GPU
+behaviour (decode speed, VRAM, multi-file residency) is covered by the tools in
+[`scripts/`](scripts/README.md); their findings are collected in
+[`docs/performance-notes.md`](docs/performance-notes.md).
+
+---
+
 ## 📁 Project Layout
 
 ```text
@@ -329,11 +343,21 @@ has a 10-minute login wait.
 │   ├── config.py               # Configuration loading and validation
 │   ├── logger.py               # Logging
 │   └── telegram_bot.py         # Telegram Bot
-├── tests/                      # pytest tests
+├── tests/                      # pytest unit tests (CPU only, no model weights needed)
+├── scripts/                    # Benchmark tools (see scripts/README.md)
+├── docs/
+│   ├── performance-notes.md    # Where the time goes and what was changed (zh-TW, EN summary)
+│   └── research/               # Preprocessing and model-selection research (zh-TW)
+├── .github/workflows/ci.yml    # Unit tests on push / pull request
 ├── Dockerfile                  # Thin WSL2/Linux runtime image
 ├── docker-compose.yml          # Local Telegram API + ASR bot
 └── requirements.txt            # Main-environment dependencies
 ```
+
+Not in the repository: `envs/` (isolated Python environments and model
+weights), `data/` (your recordings, transcripts and benchmark output) and
+`.env`. `.gitignore` also excludes every audio format and `transcript*.txt`
+so a private recording cannot be committed by accident.
 
 ---
 

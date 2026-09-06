@@ -272,6 +272,19 @@ docker compose up -d telegram-bot-api
 
 ---
 
+## 🧪 開發
+
+```bash
+.venv/bin/python -m pytest -q      # 單元測試；純 CPU，不需 GPU 或權重
+```
+
+測試以假件取代 sidecar 與 Telegram API，幾秒內跑完；同一套測試在 GitHub Actions
+上每次 push／PR 都會跑。GPU 相關行為（解碼速度、VRAM、多檔常駐）由
+[`scripts/`](scripts/README.md) 的工具量測，結果整理在
+[`docs/performance-notes.md`](docs/performance-notes.md)。
+
+---
+
 ## 📁 專案結構
 
 ```text
@@ -296,11 +309,20 @@ docker compose up -d telegram-bot-api
 │   ├── config.py               # 設定載入與驗證
 │   ├── logger.py               # 日誌
 │   └── telegram_bot.py         # Telegram Bot
-├── tests/                      # pytest 測試
+├── tests/                      # pytest 單元測試（純 CPU，不需模型權重）
+├── scripts/                    # 基準測試工具（見 scripts/README.md）
+├── docs/
+│   ├── performance-notes.md    # 時間花在哪、改了什麼、沒採用什麼
+│   └── research/               # 前處理與模型選型研究
+├── .github/workflows/ci.yml    # push／PR 自動跑單元測試
 ├── Dockerfile                  # WSL2／Linux 薄運行時映像
 ├── docker-compose.yml          # Local Telegram API + ASR Bot
 └── requirements.txt            # 主環境依賴
 ```
+
+不在版控內：`envs/`（獨立 Python 環境與模型權重）、`data/`（你的錄音、逐字稿與
+基準輸出）與 `.env`。`.gitignore` 另外排除所有音訊格式與 `逐字稿*.txt`，避免
+私人錄音被誤 commit。
 
 ---
 
