@@ -516,3 +516,12 @@ def test_release_gpu_falls_back_to_close_on_error(monkeypatch):
     monkeypatch.setattr(model, "close", lambda: events.append("close"))
     model.release_gpu()
     assert events[-1] == "close"
+
+
+def test_sidecar_command_passes_decode_and_vram_margin():
+    cfg = AppConfig(asr_engine="moss", moss_decode="hf", moss_vram_margin_mib=256)
+    model = MossModel.__new__(MossModel)
+    model._config = cfg
+    cmd = model._sidecar_command()
+    assert cmd[cmd.index("--decode") + 1] == "hf"
+    assert cmd[cmd.index("--vram-margin-mib") + 1] == "256"

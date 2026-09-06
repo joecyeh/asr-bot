@@ -75,6 +75,13 @@ def test_load_config_accepts_moss_engine(monkeypatch):
     monkeypatch.delenv("MOSS_ATTN")
     assert load_config().moss_attn == "sdpa"  # 預設 sdpa（實測比 FA2 快）
     assert load_config().moss_decode == "fast"  # 預設 fast：E08–E11 驗證後切換；hf 為位元固定的保守路徑
+    assert load_config().moss_vram_margin_mib == 512
+    monkeypatch.setenv("MOSS_VRAM_MARGIN_MIB", "0")
+    assert load_config().moss_vram_margin_mib == 0
+    monkeypatch.setenv("MOSS_VRAM_MARGIN_MIB", "-1")
+    with pytest.raises(ValueError):
+        load_config()
+    monkeypatch.delenv("MOSS_VRAM_MARGIN_MIB")
     monkeypatch.setenv("MOSS_DECODE", " Fast ")
     assert load_config().moss_decode == "fast"
 

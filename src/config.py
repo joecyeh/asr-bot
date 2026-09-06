@@ -92,6 +92,9 @@ class AppConfig:
     #   hf：transformers generate()。輸出位元固定、可完全重現，速度約慢一倍。
     #       需要對照結果、懷疑 fast 輸出異常、或想省 VRAM 時切回 hf。
     moss_decode: str = "fast"
+    # sidecar 啟動時把 torch 配置器上限設為「整卡剩餘顯存 − 此額度（MiB）」。WSL2 下顯存用完
+    # 不會報 OOM 而是溢到系統記憶體停擺；有上限才會走 OOM→視窗減半重試。0 = 不設上限
+    moss_vram_margin_mib: int = 512
 
     # 人聲增強前處理（使用 Demucs，於 venv_diar 子行程執行）：
     # 從吵雜背景抽出人聲 stem 再送 VAD/ASR，改善小聲＋噪音情境
@@ -215,6 +218,8 @@ def _validate_config(config: "AppConfig") -> None:
             f"MOSS_ATTN 必須是 {' / '.join(MOSS_ATTN_CHOICES)} 其中之一，"
             f"目前為：{config.moss_attn!r}"
         )
+    if config.moss_vram_margin_mib < 0:
+        raise ValueError(f"MOSS_VRAM_MARGIN_MIB 不可為負數，目前為：{config.moss_vram_margin_mib}")
     if config.moss_decode not in MOSS_DECODE_CHOICES:
         raise ValueError(
             f"MOSS_DECODE 必須是 {' / '.join(MOSS_DECODE_CHOICES)} 其中之一，"
@@ -265,6 +270,7 @@ def load_config() -> AppConfig:
         moss_window_sec=_env_float("MOSS_WINDOW_SEC", "600"),
         moss_attn=os.getenv("MOSS_ATTN", "sdpa").strip().lower(),
         moss_decode=os.getenv("MOSS_DECODE", "fast").strip().lower(),
+        moss_vram_margin_mib=int(os.getenv("MOSS_VRAM_MARGIN_MIB", "512")),
         enable_vocal_separation=os.getenv("ENABLE_VOCAL_SEPARATION", "false").lower() == "true",
         demucs_model=os.getenv("DEMUCS_MODEL", "04573f0d"),
         vocal_mix_ratio=_env_float("VOCAL_MIX_RATIO", "0.8"),

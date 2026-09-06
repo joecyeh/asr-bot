@@ -212,6 +212,7 @@ class MossModel(SidecarModel):
             "--model-dir", cfg.moss_model_dir,
             "--attn", cfg.moss_attn,
             "--decode", cfg.moss_decode,
+            "--vram-margin-mib", str(cfg.moss_vram_margin_mib),
         ]
 
     def _on_ready(self, info: dict) -> None:

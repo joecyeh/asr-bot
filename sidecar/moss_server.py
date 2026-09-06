@@ -48,6 +48,8 @@ def parse_args():
     parser.add_argument("--model-dir", required=True, help="MOSS-Transcribe-Diarize 權重目錄")
     parser.add_argument("--attn", default="auto", choices=ATTN_CHOICES)
     parser.add_argument("--decode", default="fast", choices=DECODE_CHOICES)
+    parser.add_argument("--vram-margin-mib", type=int, default=512,
+                        help="啟動時整卡剩餘顯存扣掉這個額度當作本行程上限；0 = 不設上限")
     return parser.parse_args()
 
 
@@ -112,11 +114,44 @@ def resolve_attn(choice: str, use_gpu: bool) -> str:
     return choice
 
 
+def apply_vram_budget(margin_mib: int) -> int:
+    """
+    把 torch 配置器的上限設為「啟動時整卡剩餘 − margin」，回傳預算（bytes；0 = 未設）。
+
+    WSL2／WDDM 下顯存用完不會報 CUDA OOM，而是溢到系統記憶體、推論近乎停擺
+    （實測一個 600 秒視窗卡 30 分鐘直到客戶端逾時）。配置器上限讓超額配置在向驅動
+    要記憶體之前就丟 torch.cuda.OutOfMemoryError，走既有的釋放→503→客戶端縮窗重試。
+    上限含 CUDA graph 私有池；基準是整卡總量，所以要用剩餘量把 Windows 端已佔的扣掉。
+    """
+    if margin_mib <= 0:
+        return 0
+    free, total = torch.cuda.mem_get_info()
+    budget = free - margin_mib * 2**20
+    if budget <= 0:
+        print(f"[sidecar] 剩餘顯存 {free / 2**20:.0f} MiB 不足保留額度 {margin_mib} MiB，不設上限", flush=True)
+        return 0
+    torch.cuda.set_per_process_memory_fraction(budget / total)
+    print(
+        f"[sidecar] VRAM 上限 {budget / 2**30:.2f} GiB（整卡 {total / 2**30:.2f}，啟動時已用 "
+        f"{(total - free) / 2**30:.2f}，保留 {margin_mib} MiB）",
+        flush=True,
+    )
+    return budget
+
+
+def _cudagraph_pool_bytes() -> int:
+    """CUDA graph 私有池目前向驅動保留的量（memory_snapshot 依 pool id 分組）。"""
+    return sum(seg["total_size"] for seg in torch.cuda.memory_snapshot()
+               if tuple(seg.get("segment_pool_id", (0, 0))) != (0, 0))
+
+
 def _load_model() -> None:
     global MODEL, PROCESSOR, DEVICE, ATTN, DECODE
     print("[sidecar] 載入 MOSS-Transcribe-Diarize...", flush=True)
     t0 = time.perf_counter()
     use_gpu = torch.cuda.is_available()
+    if use_gpu:
+        apply_vram_budget(ARGS.vram_margin_mib)
     attn = resolve_attn(ARGS.attn, use_gpu)
     device = "cuda:0" if use_gpu else "cpu"
     # bf16 只在 CUDA；CPU 走 fp32（FA2 亦不支援 CPU，見 resolve_attn）
@@ -404,7 +439,9 @@ def transcribe_path(wav_path: str, req_id: str, max_new_tokens: int) -> tuple[st
         f"前處理 {prepared - started:.2f}s，生成 {generation_sec:.2f}s，"
         f"{len(generated)} tokens，{len(generated) / max(generation_sec, 1e-9):.1f} token/s，"
         f"cancelled={criteria.triggered}"
-        + (f"，峰值 VRAM {torch.cuda.max_memory_allocated() / 1024**3:.2f} GiB" if use_gpu else ""),
+        + (f"，峰值 VRAM 已配置 {torch.cuda.max_memory_allocated() / 1024**3:.2f} GiB／"
+           f"保留 {torch.cuda.max_memory_reserved() / 1024**3:.2f} GiB"
+           f"（graph 池 {_cudagraph_pool_bytes() / 1024**3:.2f} GiB）" if use_gpu else ""),
         flush=True,
     )
     return raw, criteria.triggered
