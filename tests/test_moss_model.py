@@ -57,6 +57,27 @@ def test_moss_registered_in_supported_engines():
     assert "moss" in SUPPORTED_ENGINES
 
 
+@pytest.mark.parametrize("separate", [False, True])
+def test_vocal_separation_defers_sidecar_until_first_use(monkeypatch, separate):
+    from src.sidecar_client import SidecarModel
+
+    events = []
+    monkeypatch.setattr(MossModel, "_check_prerequisites", lambda self: events.append("check"))
+
+    def start(self):
+        events.append("start")
+        self._proc = type("Proc", (), {"poll": lambda self: None})()
+
+    monkeypatch.setattr(MossModel, "_start_sidecar", start)
+    config = AppConfig(enable_vocal_separation=separate)
+    model = MossModel.__new__(MossModel)
+    SidecarModel.__init__(model, config, config.moss_port)
+    assert events == (["check"] if separate else ["start"])
+    model._ensure_alive()
+    model._ensure_alive()
+    assert events.count("start") == 1
+
+
 # ---------- 輸出解析 ----------
 
 def test_parse_moss_output_extracts_segments():

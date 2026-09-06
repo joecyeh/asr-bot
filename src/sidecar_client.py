@@ -44,7 +44,15 @@ class SidecarModel(ASRModelBase):
         self._base_url = f"http://127.0.0.1:{port}"
         self._proc: subprocess.Popen | None = None
         self._log_handle = None
-        self._start_sidecar()
+        if config.enable_vocal_separation:
+            # Demucs 開始前一定會 close()；延後載入避免啟動時先載一次，
+            # 尚未推論就卸載，再於前處理結束後重載。
+            self._check_prerequisites()
+            self._logger.info(
+                f"{self._display_name} 將在人聲增強完成、首次轉錄時載入"
+            )
+        else:
+            self._start_sidecar()
         # atexit 由 _start_sidecar／close 配對管理（unregister+register），
         # 避免 /model 反覆切換時 bound method 無上限累積、實例無法回收
 

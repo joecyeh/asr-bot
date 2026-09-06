@@ -143,6 +143,7 @@ def _load_audio(wav_path: str) -> np.ndarray:
 
 def transcribe_path(wav_path: str, req_id: str, max_new_tokens: int) -> tuple[str, bool]:
     """轉錄單一 wav；回傳（模型原始輸出, 是否被 /cancel 中止）。"""
+    started = time.perf_counter()
     audio = _load_audio(wav_path)
     messages = [{
         "role": "user",
@@ -175,6 +176,7 @@ def transcribe_path(wav_path: str, req_id: str, max_new_tokens: int) -> tuple[st
                     return_tensors="pt",
                 ).to(DEVICE)
                 prompt_len = int(inputs["attention_mask"][0].sum().item())
+                prepared = time.perf_counter()
                 outputs = MODEL.generate(
                     input_ids=inputs["input_ids"],
                     attention_mask=inputs["attention_mask"],
@@ -199,6 +201,15 @@ def transcribe_path(wav_path: str, req_id: str, max_new_tokens: int) -> tuple[st
             )
 
     raw = PROCESSOR.tokenizer.decode(generated, skip_special_tokens=True).strip()
+    finished = time.perf_counter()
+    generation_sec = finished - prepared
+    print(
+        f"[sidecar] MOSS 完成：音訊 {len(audio) / SR:.1f}s，"
+        f"前處理 {prepared - started:.2f}s，生成 {generation_sec:.2f}s，"
+        f"{len(generated)} tokens，{len(generated) / max(generation_sec, 1e-9):.1f} token/s，"
+        f"cancelled={criteria.triggered}",
+        flush=True,
+    )
     return raw, criteria.triggered
 
 
