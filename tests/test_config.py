@@ -74,7 +74,7 @@ def test_load_config_accepts_moss_engine(monkeypatch):
     assert config.moss_attn == "flash_attention_2"  # 正規化為小寫
     monkeypatch.delenv("MOSS_ATTN")
     assert load_config().moss_attn == "sdpa"  # 預設 sdpa（實測比 FA2 快）
-    assert load_config().moss_decode == "hf"  # 預設 hf：fast 路徑輸出非位元相同，需明確選用
+    assert load_config().moss_decode == "fast"  # 預設 fast：E08–E11 驗證後切換；hf 為位元固定的保守路徑
     monkeypatch.setenv("MOSS_DECODE", " Fast ")
     assert load_config().moss_decode == "fast"
 
