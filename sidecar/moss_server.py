@@ -22,11 +22,11 @@ torch.compile(reduce-overhead) 走 CUDA graph、每 16 步才同步檢查 EOS／
        → {"text": "<模型原始輸出：[start][Sxx]文字[end]…（簡體）>", "cancelled": bool}
        視窗塞不進 VRAM（CUDA OOM）→ 503 {"error", "oom": true}
   POST /release → {"ok": true}
-       Demucs 期間讓出 VRAM：丟掉 fast 路徑預配置 cache、歸還快取池；權重留在 GPU，
-       不殺行程、保留編譯結果（下次 /transcribe 只需重錄 CUDA graph 約 1 秒）
+       Demucs 期間讓出 VRAM：丟掉 fast 路徑的預配置 cache 與編譯結果、歸還快取池；
+       權重留在 GPU、不殺行程（下次 /transcribe 需重新編譯，見 _release_gpu）
   POST /cancel {"req_id"} → {"ok": true}
-       設定取消旗標；對應 req_id 的 generate 於下一個 token 停止
-       （回傳已產生的部分並標 cancelled=true）。req_id 不符時無作用。
+       設定取消旗標；對應 req_id 的解碼於下一個檢查點停止（hf 每個 token、
+       fast 每 16 個 token），回傳已產生的部分並標 cancelled=true。req_id 不符時無作用。
 """
 
 import argparse

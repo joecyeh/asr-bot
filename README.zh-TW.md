@@ -14,7 +14,7 @@
 - **獨立 Sidecar**：已測試的 FireRed 環境使用 Python 3.11 與 torch 2.7.1，主程式則使用 Python 3.10 與 torch 2.6.0；Bot 透過 localhost HTTP 呼叫模型
 - **人聲增強（可選）**：Demucs 估計 vocal stem，再與原音混合，以降低人聲分離造成的失真；預設為 80% vocals + 20% original
 - **語者標籤（可選）**：使用 pyannote community-1 exclusive diarization 協助語者段落與轉錄片段對齊，並自動合併相鄰的同語者微段
-- **MOSS-Transcribe-Diarize 引擎（可選）**：[OpenMOSS 的 0.9B 模型](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize)一次推論同時輸出轉錄、語者標籤與時間戳；長錄音在靜音處切成重疊的視窗，跨視窗的語者編號保持一致，`/stop` 可在下一個 token 中斷進行中的視窗
+- **MOSS-Transcribe-Diarize 引擎（可選）**：[OpenMOSS 的 0.9B 模型](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize)一次推論同時輸出轉錄、語者標籤與時間戳；長錄音在靜音處切成重疊的視窗，跨視窗的語者編號保持一致，`/stop` 不必等整窗跑完，會在下一個取消檢查點中斷（`hf` 每個 token、`fast` 每 16 個 token）
 - **VAD 前處理**：Silero VAD 依靜音切段，門檻可調，過長語音會優先在靜音附近切開
 - **穩健性**：重複幻覺過濾、以原音或正規化音訊重試、無法辨識段落明確標記，以及依生命週期清除暫存檔
 - **Telegram Bot**：可選自架 Bot API、使用者白名單、FIFO 轉錄佇列、`/status` GPU／RAM 狀態，以及附音檔時長與處理時間的 `.txt` 逐字稿
@@ -42,9 +42,13 @@ flowchart TD
     Audio(["音訊檔案（m4a/mp3/ogg/...）"]) --> Wav["轉換為 WAV"]
     Wav --> CheckSep{"啟用人聲增強？"}
     CheckSep -- "是" --> Demucs["Demucs：預設 80% vocals + 20% original"]
-    CheckSep -- "否" --> CheckDia
-    Demucs --> CheckDia{"啟用語者標籤？"}
+    CheckSep -- "否" --> CheckSelf
+    Demucs --> CheckSelf{"引擎自帶語者分離？（MOSS）"}
 
+    CheckSelf -- "是" --> Moss["依 VAD 靜音切窗（≤MOSS_WINDOW_SEC，重疊 30 秒）"]
+    Moss --> OutDia
+
+    CheckSelf -- "否" --> CheckDia{"啟用語者標籤？"}
     CheckDia -- "是" --> Dia["pyannote community-1 exclusive diarization"]
     Dia --> Merge["合併相鄰同語者段落（間隔 ≤0.35s、總長 ≤20s）"]
     Merge --> DiaASR["逐一轉錄語者段落"]
@@ -186,8 +190,8 @@ RTX 4060 實測 FA2 的解碼速度比 `sdpa` 慢 20-30%、VRAM 峰值相同
 | `fast`（預設） | 自寫解碼迴圈：flash-attn 的 KV cache kernel 加 CUDA graph。600 秒視窗生成約 2 倍快（RTX 4060 上 10 分鐘檔端到端 264 秒→128 秒）。需要 CUDA 與 flash-attn，缺任一者自動退回 `hf`。輸出與 `hf` 約 99% 相同，差異是近乎平手的用字；同一輸入跨行程可能有極少量差異。 | 日常使用 |
 | `hf` | 純 `transformers` `generate()`。輸出位元固定可重現，速度約慢一倍。 | 要對照結果、懷疑 `fast` 輸出異常、或想省 VRAM |
 
-MOSS sidecar 在多檔之間常駐。開啟 Demucs 人聲增強時，它只釋放 VRAM
-（權重留在 RAM）而不結束行程，第二檔起省掉重新載入模型。
+MOSS sidecar 在多檔之間常駐。開啟 Demucs 人聲增強時，它只丟掉預配置的 cache
+與編譯結果（權重留在 GPU）而不結束行程，第二檔起省掉重啟行程與重新載入模型。
 
 本專案的 MOSS 用法：整檔依 Silero VAD 的靜音切成不超過 `MOSS_WINDOW_SEC`
 （預設 600 秒；VRAM 峰值約 3GB，1200 秒約 4.6GB）的視窗。相鄰視窗重疊
@@ -251,6 +255,8 @@ docker compose logs -f asr-bot
 | `/start` | 歡迎訊息與功能簡介 |
 | `/help` | 使用說明 |
 | `/status` | 目前檔案、佇列、GPU、RAM 與模型狀態 |
+| `/model` | 查看或切換 ASR 引擎（按鈕，或 `/model firered\|breeze\|moss`） |
+| `/stop` | 停止轉錄（按鈕，或 `/stop all` 停止全部） |
 
 ### 自架 Telegram Bot API
 

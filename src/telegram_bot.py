@@ -256,7 +256,7 @@ async def _run_transcription_worker(
     """
     global _model_released_for_idle
     # idle 釋放後，模型的 transcribe() 會在 worker 內自動重載
-    # （FireRed 重啟 sidecar；Breeze 重載 CT2 模型）。
+    # （FireRed / MOSS 重啟 sidecar；Breeze 重載 CT2 模型）。
     _model_released_for_idle = False
     worker_task = asyncio.create_task(
         asyncio.to_thread(
@@ -420,7 +420,7 @@ async def _switch_model(target: str, edit) -> None:
     """
     執行模型切換（/model 指令與按鈕 callback 共用）。
 
-    在 _transcribe_lock 內先卸載舊模型（含 close()：FireRed 要收 sidecar、
+    在 _transcribe_lock 內先卸載舊模型（含 close()：FireRed / MOSS 要收 sidecar、
     Breeze 要釋放 CT2 模型，GPU 同時放不下兩個模型）、再載入新模型；
     載入失敗回退原模型。切換為 runtime 狀態，不寫回 .env——
     重啟後回到 .env 的 ASR_ENGINE。
@@ -810,7 +810,7 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def handle_stop_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    """處理 /stop inline keyboard 按鈕的 callback（callback data：stop:<seq>|all）。"""
+    """處理 /stop 按鈕 callback（data：stop:<nonce>:<seq> 或 stop:<nonce>:all:<max_seq>）。"""
     logger = _get_logger()
     query = update.callback_query
 
@@ -845,7 +845,7 @@ async def handle_stop_callback(
 async def _release_model_if_idle() -> bool:
     """
     已達 idle timeout 且完全沒有音檔工作時，安全釋放模型 VRAM
-    （FireRed 關 sidecar、Breeze 釋放 CT2 模型；下次轉錄自動重載）。
+    （FireRed / MOSS 關 sidecar、Breeze 釋放 CT2 模型；下次轉錄自動重載）。
 
     先做快速檢查，再取得和推論相同的 lock 後重查一次，避免檢查結束到
     close 之間剛好有音檔開始。回傳這次是否真的執行了釋放。

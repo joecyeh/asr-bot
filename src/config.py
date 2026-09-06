@@ -45,7 +45,7 @@ class AppConfig:
     # 自架 server 的共享檔案目錄（主機側路徑，對應容器內 /var/lib/telegram-bot-api）
     telegram_local_dir: str = ""
 
-    # ASR 引擎（僅 firered；見 SUPPORTED_ENGINES 註解）
+    # ASR 引擎（firered / breeze / moss；見 SUPPORTED_ENGINES 註解）
     asr_engine: str = "firered"
     enable_timestamps: bool = True
 
@@ -60,7 +60,7 @@ class AppConfig:
     firered_model_dir: str = f"{_FIRERED_BASE}/pretrained_models/FireRedASR2-AED"
     firered_port: int = 8082
     # Bot 閒置多久後關閉 sidecar 釋放 VRAM；0 = 永不自動釋放
-    # （對 breeze 引擎同樣生效：閒置時釋放 CT2 模型）
+    # （所有引擎皆生效：firered / moss 關 sidecar，breeze 釋放 CT2 模型）
     firered_idle_timeout_sec: float = 1200.0
 
     # Breeze-ASR-26 CT2 設定（faster-whisper；HF repo id 或本地路徑，
@@ -81,7 +81,8 @@ class AppConfig:
     moss_window_sec: float = 600.0
     # attention 實作：sdpa / flash_attention_2 / auto（裝了 flash-attn 就用 FA2）。
     # RTX 4060 實測 FA2 解碼比 sdpa 慢 20-30%（5 分鐘窗 36 vs 50 token/s、
-    # 20 分鐘窗 22 vs 27）、VRAM 峰值相同，故預設 sdpa
+    # 20 分鐘窗 22 vs 27）、VRAM 峰值相同，故預設 sdpa。上述為 hf 解碼路徑實測；
+    # moss_decode=fast 時語言模型改走自寫的 flash kvcache，本設定只影響 Whisper 編碼器
     moss_attn: str = "sdpa"
     # MOSS 解碼路徑（環境變數 MOSS_DECODE），可選值：
     #   fast（預設）：sidecar 自寫的解碼迴圈（flash-attn kvcache kernel + CUDA graph）。
