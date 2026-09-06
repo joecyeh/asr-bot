@@ -85,6 +85,7 @@ _FAST_CHECK_EVERY = 16
 _fast_seqlens = None      # int32[1]，目前有效 KV 長度（flash cache_seqlens）；原地更新供 CUDA graph
 _fast_forward = None      # torch.compile 過的 MODEL.forward
 _fast_caches: dict = {}   # max_cache_len → StaticCache（重用，避免每次請求換物件觸發重編）
+_fast_compiled = False    # 本程序（GPU 執行緒）是否已跑過編譯後的 forward；/release 據此判斷 reset 失敗是否真的異常
 
 
 def resolve_attn(choice: str, use_gpu: bool) -> str:
@@ -234,7 +235,11 @@ def _fast_generate(inputs, prompt_len: int, max_new_tokens: int, req_id: str) ->
     """自寫貪婪解碼；回傳（生成 token 序列（含 EOS）, 是否被取消）。呼叫端已在 inference_mode/autocast 內。"""
     import math
 
+    global _fast_compiled
     eos_id = MODEL.generation_config.eos_token_id
+    if _cancel_req_id == req_id:
+        # /cancel 早於 prefill 抵達：連 prefill 都省
+        return torch.empty(0, dtype=torch.long), True
     max_len = math.ceil((prompt_len + max_new_tokens) / _FAST_CACHE_BUCKET) * _FAST_CACHE_BUCKET
     cache = _fast_cache(max_len)
     out = MODEL(
@@ -247,8 +252,10 @@ def _fast_generate(inputs, prompt_len: int, max_new_tokens: int, req_id: str) ->
     _fast_seqlens.fill_(prompt_len)
     pos = torch.tensor([prompt_len], device=DEVICE)
     toks = [tok]
+    checked = 0  # toks[:checked] 已經檢查過 EOS；prefill 產生的第一個 token 也要看
     cancelled = False
     while len(toks) < max_new_tokens:
+        _fast_compiled = True
         for _ in range(_FAST_CHECK_EVERY):
             _fast_seqlens.add_(1)
             out = _fast_forward(input_ids=tok, past_key_values=cache, cache_position=pos,
@@ -259,7 +266,8 @@ def _fast_generate(inputs, prompt_len: int, max_new_tokens: int, req_id: str) ->
             if len(toks) >= max_new_tokens:
                 break
         # 每 _FAST_CHECK_EVERY 步只同步一次：EOS 與取消都在這裡看
-        recent = torch.cat(toks[-_FAST_CHECK_EVERY:]).flatten().tolist()
+        recent = torch.cat(toks[checked:]).flatten().tolist()
+        checked = len(toks)
         if eos_id in recent:
             break
         if _cancel_req_id == req_id:
@@ -287,13 +295,17 @@ def _release_gpu() -> None:
 
 def _release_gpu_unlocked() -> None:
     """_release_gpu 的本體；呼叫端須已持有 _infer_lock（或在推論流程內）。"""
-    global _fast_forward
+    global _fast_forward, _fast_compiled
     _fast_caches.clear()
     if DECODE == "fast":
         try:
             torch._dynamo.reset()
         except AssertionError:
-            pass  # 本執行緒尚未編譯過（無 graph 可清），沒有東西要釋放
+            # 本執行緒尚未編譯過時 CUDA graph 樹的 TLS 不存在，reset 會斷言——這是正常的「無東西可清」。
+            # 已編譯過還斷言就是真的釋放失敗：往上拋，讓 /release 回錯誤、client 改走關閉 sidecar
+            if _fast_compiled:
+                raise
+        _fast_compiled = False
         _fast_forward = torch.compile(MODEL.forward, mode="reduce-overhead", fullgraph=True)
     gc.collect()
     torch.cuda.empty_cache()
@@ -302,6 +314,8 @@ def _release_gpu_unlocked() -> None:
 def transcribe_path(wav_path: str, req_id: str, max_new_tokens: int) -> tuple[str, bool]:
     """轉錄單一 wav；回傳（模型原始輸出, 是否被 /cancel 中止）。"""
     started = time.perf_counter()
+    if DEVICE.startswith("cuda"):
+        torch.cuda.reset_peak_memory_stats()
     audio = _load_audio(wav_path)
     messages = [{
         "role": "user",
@@ -371,7 +385,8 @@ def transcribe_path(wav_path: str, req_id: str, max_new_tokens: int) -> tuple[st
         f"[sidecar] MOSS 完成：音訊 {len(audio) / SR:.1f}s，"
         f"前處理 {prepared - started:.2f}s，生成 {generation_sec:.2f}s，"
         f"{len(generated)} tokens，{len(generated) / max(generation_sec, 1e-9):.1f} token/s，"
-        f"cancelled={criteria.triggered}",
+        f"cancelled={criteria.triggered}"
+        + (f"，峰值 VRAM {torch.cuda.max_memory_allocated() / 1024**3:.2f} GiB" if use_gpu else ""),
         flush=True,
     )
     return raw, criteria.triggered
@@ -419,8 +434,13 @@ class Handler(BaseHTTPRequestHandler):
             if MODEL is None:
                 self._reply(503, {"error": "model loading"})
                 return
-            if DEVICE.startswith("cuda"):
-                _gpu_worker.submit(_release_gpu).result()
+            try:
+                if DEVICE.startswith("cuda"):
+                    _gpu_worker.submit(_release_gpu).result()
+            except Exception as e:  # 釋放失敗要讓 client 知道（它會改為關閉 sidecar）
+                print(f"[sidecar] /release 失敗：{type(e).__name__}: {e}", flush=True)
+                self._reply(500, {"error": f"{type(e).__name__}: {e}"})
+                return
             self._reply(200, {"ok": True})
             return
         if self.path != "/transcribe":
