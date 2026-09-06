@@ -192,6 +192,33 @@ def test_release_endpoint_clears_fast_caches(server, monkeypatch):
     assert server._fast_caches == {} and called == ["empty"]
 
 
+def test_fast_cache_keeps_single_bucket(server, monkeypatch):
+    """換桶時先釋放舊桶（含編譯結果），同桶重用並歸零。"""
+    import types
+
+    made = []
+
+    class _Cache:
+        def __init__(self, config, max_cache_len):
+            self.max_cache_len = max_cache_len
+            self.resets = 0
+            made.append(max_cache_len)
+
+        def reset(self):
+            self.resets += 1
+
+    tf = sys.modules["transformers"]
+    tf.StaticCache = _Cache
+    server.MODEL = types.SimpleNamespace(config=None)
+    released = []
+    monkeypatch.setattr(server, "_release_gpu_unlocked", lambda: released.append(True) or server._fast_caches.clear())
+    a = server._fast_cache(4096)
+    assert server._fast_cache(4096) is a and a.resets == 1 and released == []
+    b = server._fast_cache(8192)
+    assert released == [True] and list(server._fast_caches) == [8192] and b is not a
+    server._fast_caches.clear()
+
+
 def test_transcribe_completes_and_reports_not_cancelled(server, tiny_wav):
     server.MODEL = _FakeModel(n_tokens=5)
     server.PROCESSOR = _FakeProcessor()
