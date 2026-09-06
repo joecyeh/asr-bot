@@ -378,6 +378,11 @@ def transcribe_path(wav_path: str, req_id: str, max_new_tokens: int) -> tuple[st
                 f"視窗 {len(audio) / SR:.0f}s 推論 CUDA OOM，請縮小 MOSS_WINDOW_SEC"
             )
 
+    if use_gpu and DECODE == "fast":
+        # 視窗之間把配置器閒置區塊還給驅動（幾乎零成本）。注意：一小時檔實測這不會降低
+        # 視窗「進行中」的 GPU 總用量峰值（7.5 GB：權重 1.7 + cache 2.2 + prefill 暫存 +
+        # CUDA graph 私有池／碎片約 1 GB + Windows 端 1.5 GB），只讓視窗間的足跡較小
+        torch.cuda.empty_cache()
     raw = PROCESSOR.tokenizer.decode(generated, skip_special_tokens=True).strip()
     finished = time.perf_counter()
     generation_sec = finished - prepared
