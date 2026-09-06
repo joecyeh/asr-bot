@@ -5,6 +5,7 @@
 """
 
 from dataclasses import dataclass
+import time
 from typing import Optional
 
 from .asr_base import ASRModelBase, ASRResult, ASRSegment
@@ -351,7 +352,9 @@ def transcribe_file(
 
     # 1. 轉換音訊格式
     logger.info(f"開始處理音訊檔案：{file_path}")
+    started = time.perf_counter()
     source_wav = convert_to_wav(file_path)
+    logger.info(f"音訊轉檔耗時：{time.perf_counter() - started:.2f}s")
     is_temp = source_wav != file_path
 
     # 三路音訊（人聲分離關閉時三者相同）：
@@ -373,6 +376,7 @@ def transcribe_file(
             from .audio_utils import convert_to_wav_hq, separate_vocals
 
             logger.info("正在執行人聲分離（Demucs）...")
+            separation_started = time.perf_counter()
             try:
                 # FireRed sidecar 讓路：Demucs 需大量 VRAM，兩者並存會 OOM。
                 # 分離完成後首次轉錄請求會自動重啟 sidecar。
@@ -398,6 +402,8 @@ def transcribe_file(
                     retry_wav = orig16_path
             except Exception as e:
                 logger.warning(f"人聲分離失敗，改用原始音訊：{e}")
+            finally:
+                logger.info(f"人聲增強階段耗時：{time.perf_counter() - separation_started:.2f}s")
 
         _check_cancelled(cancel_event)
 
@@ -450,6 +456,7 @@ def transcribe_file(
             cleanup_temp_files(*temp_audio)
         if is_temp:
             cleanup_temp_files(source_wav)
+        logger.info(f"轉錄流程結束，總耗時：{time.perf_counter() - started:.2f}s")
 
 
 def _transcribe_self_diarizing(
