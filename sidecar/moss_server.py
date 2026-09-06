@@ -88,6 +88,19 @@ _fast_caches: dict = {}   # max_cache_len → StaticCache（重用，避免每�
 _fast_compiled = False    # 本程序（GPU 執行緒）是否已跑過編譯後的 forward；/release 據此判斷 reset 失敗是否真的異常
 
 
+def resolve_decode(choice: str, use_gpu: bool) -> str:
+    """fast 需要 CUDA 與 flash-attn（kvcache kernel）；缺一就退回 hf，只印警告不中止。"""
+    if choice != "fast":
+        return choice
+    if not use_gpu:
+        print("[sidecar] --decode fast 只支援 CUDA，改用 hf", flush=True)
+        return "hf"
+    if importlib.util.find_spec("flash_attn") is None:
+        print("[sidecar] --decode fast 需要 flash-attn 套件（未安裝），改用 hf；安裝方式見 README", flush=True)
+        return "hf"
+    return "fast"
+
+
 def resolve_attn(choice: str, use_gpu: bool) -> str:
     """auto：裝了 flash-attn 且有 GPU 就用 FA2，否則 sdpa；FA2 只支援 CUDA 半精度。"""
     if choice == "auto":
@@ -118,7 +131,7 @@ def _load_model() -> None:
     PROCESSOR = AutoProcessor.from_pretrained(ARGS.model_dir, trust_remote_code=True)
     DEVICE = device
     ATTN = attn
-    DECODE = ARGS.decode if use_gpu else "hf"  # 快速路徑只在 CUDA 上（flash-attn／CUDA graph）
+    DECODE = resolve_decode(ARGS.decode, use_gpu)
     if DECODE == "fast":
         _setup_fast_decode()
     print(

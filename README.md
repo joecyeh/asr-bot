@@ -195,6 +195,18 @@ On an RTX 4060 the FA2 path decoded 20–30% slower than `sdpa` at the same peak
 VRAM (5-minute window: 36 vs 50 tokens/s; 20-minute window: 22 vs 27), so
 `MOSS_ATTN` defaults to `sdpa` and FA2 is opt-in.
 
+flash-attn is, however, what the default decode path uses. `MOSS_DECODE`
+selects how the sidecar generates tokens:
+
+| Value | What it does | When to use |
+|---|---|---|
+| `fast` (default) | Custom decode loop: flash-attn KV-cache kernel + CUDA graphs. About 2× faster generation on a 600s window (10-minute file end-to-end 264s → 128s on an RTX 4060). Needs CUDA and flash-attn; falls back to `hf` automatically if either is missing. Output is ~99% identical to `hf`; the differences are near-tie word choices, and the same input can differ slightly across processes. | Everyday use |
+| `hf` | Plain `transformers` `generate()`. Bit-for-bit reproducible, about half the speed. | Comparing outputs, debugging odd `fast` results, or saving VRAM |
+
+The MOSS sidecar stays resident between files. When Demucs vocal enhancement is
+enabled it releases its VRAM (weights stay in RAM) instead of exiting, so the
+second file onward skips the model reload.
+
 How MOSS is used here: the whole file is windowed at Silero VAD silences into
 chunks of at most `MOSS_WINDOW_SEC` (default 600s; peak VRAM ≈ 3GB, ≈ 4.6GB
 at 1200s). Adjacent windows overlap by 30s and the per-window `[S01]`/`[S02]`
@@ -218,6 +230,7 @@ as needed:
 - Set `HF_TOKEN` and `ENABLE_SPEAKER_LABELS=true` to enable speaker labels in Bot mode. CLI users can instead pass `--speaker-labels`.
 - Set `ENABLE_VOCAL_SEPARATION=true` to enable Demucs-based vocal enhancement.
 - Set `ASR_ENGINE=moss` (or switch at runtime with `/model moss`) to use MOSS; it needs no `HF_TOKEN`.
+- `MOSS_DECODE=fast|hf` picks the MOSS decode path (see section 4); `MOSS_WINDOW_SEC` and `MOSS_ATTN` are documented in `.env.example`.
 
 ### 6. Usage
 
