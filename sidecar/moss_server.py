@@ -7,10 +7,17 @@ bot 主行程透過 localhost HTTP 呼叫。只用標準函式庫 + transformers
 
 用法：
   venv_moss/bin/python sidecar/moss_server.py \\
-      --port 8083 --model-dir <權重目錄> [--attn auto|sdpa|flash_attention_2]
+      --port 8083 --model-dir <權重目錄> [--attn auto|sdpa|flash_attention_2] \\
+      [--decode hf|fast]
+
+--decode fast：繞過 transformers generate() 的自寫貪婪解碼——語言模型 attention
+換成 flash_attn_with_kvcache（custom op）、StaticCache 依 4096 分桶預配置並重用、
+torch.compile(reduce-overhead) 走 CUDA graph、每 16 步才同步檢查 EOS／取消。
+600 秒視窗實測生成快約 2 倍；輸出與 hf 路徑非位元相同（bf16 累加順序，貪婪
+解碼近平手 token 會分岔，文字相似度約 99%）。prefill 與 Whisper 編碼器不變。
 
 介面：
-  GET  /health → {"status": "ok"|"loading", "device", "attn", "pid"}
+  GET  /health → {"status": "ok"|"loading", "device", "attn", "decode", "pid"}
   POST /transcribe {"path", "req_id", "max_new_tokens"}
        → {"text": "<模型原始輸出：[start][Sxx]文字[end]…（簡體）>", "cancelled": bool}
        視窗塞不進 VRAM（CUDA OOM）→ 503 {"error", "oom": true}
@@ -29,6 +36,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ATTN_CHOICES = ("auto", "sdpa", "flash_attention_2")
+DECODE_CHOICES = ("hf", "fast")
 
 
 def parse_args():
@@ -36,6 +44,7 @@ def parse_args():
     parser.add_argument("--port", type=int, default=8083)
     parser.add_argument("--model-dir", required=True, help="MOSS-Transcribe-Diarize 權重目錄")
     parser.add_argument("--attn", default="auto", choices=ATTN_CHOICES)
+    parser.add_argument("--decode", default="hf", choices=DECODE_CHOICES)
     return parser.parse_args()
 
 
@@ -64,6 +73,15 @@ MODEL = None
 PROCESSOR = None
 DEVICE = "loading"
 ATTN = "?"
+DECODE = "?"
+
+# --decode fast 的狀態（_setup_fast_decode 建立）
+_FAST_ATTN_NAME = "moss_fast"
+_FAST_CACHE_BUCKET = 4096
+_FAST_CHECK_EVERY = 16
+_fast_seqlens = None      # int32[1]，目前有效 KV 長度（flash cache_seqlens）；原地更新供 CUDA graph
+_fast_forward = None      # torch.compile 過的 MODEL.forward
+_fast_caches: dict = {}   # max_cache_len → StaticCache（重用，避免每次請求換物件觸發重編）
 
 
 def resolve_attn(choice: str, use_gpu: bool) -> str:
@@ -78,7 +96,7 @@ def resolve_attn(choice: str, use_gpu: bool) -> str:
 
 
 def _load_model() -> None:
-    global MODEL, PROCESSOR, DEVICE, ATTN
+    global MODEL, PROCESSOR, DEVICE, ATTN, DECODE
     print("[sidecar] 載入 MOSS-Transcribe-Diarize...", flush=True)
     t0 = time.perf_counter()
     use_gpu = torch.cuda.is_available()
@@ -96,8 +114,11 @@ def _load_model() -> None:
     PROCESSOR = AutoProcessor.from_pretrained(ARGS.model_dir, trust_remote_code=True)
     DEVICE = device
     ATTN = attn
+    DECODE = ARGS.decode if use_gpu else "hf"  # 快速路徑只在 CUDA 上（flash-attn／CUDA graph）
+    if DECODE == "fast":
+        _setup_fast_decode()
     print(
-        f"[sidecar] 模型就緒（{DEVICE}，attn={ATTN}，{time.perf_counter() - t0:.1f}s）",
+        f"[sidecar] 模型就緒（{DEVICE}，attn={ATTN}，decode={DECODE}，{time.perf_counter() - t0:.1f}s）",
         flush=True,
     )
 
@@ -141,6 +162,100 @@ def _load_audio(wav_path: str) -> np.ndarray:
     return np.ascontiguousarray(audio, dtype=np.float32)
 
 
+def _setup_fast_decode() -> None:
+    """註冊 flash kvcache custom op 與自訂 attention，並編譯逐步 forward。"""
+    global _fast_seqlens, _fast_forward
+    from flash_attn import flash_attn_with_kvcache
+    from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+    F = torch.nn.functional
+    _fast_seqlens = torch.zeros(1, dtype=torch.int32, device=DEVICE)
+
+    # flash_attn 的 kvcache kernel 是 pybind 擴充，dynamo 不會追蹤；包成 custom op
+    @torch.library.custom_op("moss::flash_kvcache", mutates_args=())
+    def flash_kvcache(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
+                      seqlens: torch.Tensor, scale: float) -> torch.Tensor:
+        return flash_attn_with_kvcache(q, k, v, cache_seqlens=seqlens, softmax_scale=scale)
+
+    @flash_kvcache.register_fake
+    def _(q, k, v, seqlens, scale):
+        return torch.empty_like(q)
+
+    def fast_attention(module, query, key, value, attention_mask, scaling=None, dropout=0.0, **kwargs):
+        # query [B,H,S,D]；key/value 為 StaticCache 回傳的整條預配置張量 [B,KV,Lmax,D]
+        if query.shape[2] > 1:  # prefill：只取前 S 個位置，走 sdpa 因果路徑（與 hf 路徑同 kernel）
+            n = query.shape[2]
+            out = F.scaled_dot_product_attention(
+                query, key[:, :, :n], value[:, :, :n], is_causal=True, enable_gqa=True, scale=scaling
+            )
+            return out.transpose(1, 2).contiguous(), None
+        out = flash_kvcache(
+            query.transpose(1, 2).contiguous(), key.transpose(1, 2), value.transpose(1, 2),
+            _fast_seqlens, float(scaling),
+        )
+        return out, None
+
+    ALL_ATTENTION_FUNCTIONS.register(_FAST_ATTN_NAME, fast_attention)
+    # 只換語言模型；Whisper 編碼器維持 sdpa。名稱不在 HF mask 對照表 → 不建 mask
+    MODEL.model.language_model.config._attn_implementation = _FAST_ATTN_NAME
+    _fast_forward = torch.compile(MODEL.forward, mode="reduce-overhead", fullgraph=True)
+
+
+def _fast_cache(max_len: int):
+    """取得（或建立）指定長度的 StaticCache 並歸零；重用物件避免重編。"""
+    from transformers import StaticCache
+
+    cache = _fast_caches.get(max_len)
+    if cache is None:
+        cache = StaticCache(config=MODEL.config, max_cache_len=max_len)
+        _fast_caches[max_len] = cache
+    else:
+        cache.reset()
+    return cache
+
+
+def _fast_generate(inputs, prompt_len: int, max_new_tokens: int, req_id: str) -> tuple[torch.Tensor, bool]:
+    """自寫貪婪解碼；回傳（生成 token 序列（含 EOS）, 是否被取消）。呼叫端已在 inference_mode/autocast 內。"""
+    import math
+
+    eos_id = MODEL.generation_config.eos_token_id
+    max_len = math.ceil((prompt_len + max_new_tokens) / _FAST_CACHE_BUCKET) * _FAST_CACHE_BUCKET
+    cache = _fast_cache(max_len)
+    out = MODEL(
+        input_ids=inputs["input_ids"], attention_mask=None,
+        input_features=inputs["input_features"], audio_feature_lengths=inputs["audio_feature_lengths"],
+        audio_chunk_mapping=inputs["audio_chunk_mapping"], past_key_values=cache,
+        cache_position=torch.arange(prompt_len, device=DEVICE), use_cache=True, logits_to_keep=1,
+    )
+    tok = out.logits[:, -1].argmax(-1, keepdim=True)
+    _fast_seqlens.fill_(prompt_len)
+    pos = torch.tensor([prompt_len], device=DEVICE)
+    toks = [tok]
+    cancelled = False
+    while len(toks) < max_new_tokens:
+        for _ in range(_FAST_CHECK_EVERY):
+            _fast_seqlens.add_(1)
+            out = _fast_forward(input_ids=tok, past_key_values=cache, cache_position=pos,
+                                use_cache=True, logits_to_keep=1)
+            pos.add_(1)
+            tok = out.logits[:, -1].argmax(-1, keepdim=True)
+            toks.append(tok)
+            if len(toks) >= max_new_tokens:
+                break
+        # 每 _FAST_CHECK_EVERY 步只同步一次：EOS 與取消都在這裡看
+        recent = torch.cat(toks[-_FAST_CHECK_EVERY:]).flatten().tolist()
+        if eos_id in recent:
+            break
+        if _cancel_req_id == req_id:
+            cancelled = True
+            break
+    ids = torch.cat(toks).flatten().cpu()
+    hits = (ids == eos_id).nonzero()
+    if len(hits):
+        ids = ids[: int(hits[0]) + 1]
+    return ids, cancelled
+
+
 def transcribe_path(wav_path: str, req_id: str, max_new_tokens: int) -> tuple[str, bool]:
     """轉錄單一 wav；回傳（模型原始輸出, 是否被 /cancel 中止）。"""
     started = time.perf_counter()
@@ -177,17 +292,23 @@ def transcribe_path(wav_path: str, req_id: str, max_new_tokens: int) -> tuple[st
                 ).to(DEVICE)
                 prompt_len = int(inputs["attention_mask"][0].sum().item())
                 prepared = time.perf_counter()
-                outputs = MODEL.generate(
-                    input_ids=inputs["input_ids"],
-                    attention_mask=inputs["attention_mask"],
-                    input_features=inputs["input_features"],
-                    audio_feature_lengths=inputs["audio_feature_lengths"],
-                    audio_chunk_mapping=inputs["audio_chunk_mapping"],
-                    max_new_tokens=max_new_tokens,
-                    do_sample=False,
-                    stopping_criteria=StoppingCriteriaList([criteria]),
-                )
-                generated = outputs[0][prompt_len:].cpu()
+                if DECODE == "fast":
+                    outputs = None
+                    generated, criteria.triggered = _fast_generate(
+                        inputs, prompt_len, max_new_tokens, req_id
+                    )
+                else:
+                    outputs = MODEL.generate(
+                        input_ids=inputs["input_ids"],
+                        attention_mask=inputs["attention_mask"],
+                        input_features=inputs["input_features"],
+                        audio_feature_lengths=inputs["audio_feature_lengths"],
+                        audio_chunk_mapping=inputs["audio_chunk_mapping"],
+                        max_new_tokens=max_new_tokens,
+                        do_sample=False,
+                        stopping_criteria=StoppingCriteriaList([criteria]),
+                    )
+                    generated = outputs[0][prompt_len:].cpu()
         except torch.cuda.OutOfMemoryError:
             # 不在 except 內清理：traceback 仍握著半成品張量
             oom = True
@@ -233,6 +354,7 @@ class Handler(BaseHTTPRequestHandler):
                 "status": "ok" if MODEL is not None else "loading",
                 "device": DEVICE,
                 "attn": ATTN,
+                "decode": DECODE,
                 "pid": os.getpid(),
             })
         else:

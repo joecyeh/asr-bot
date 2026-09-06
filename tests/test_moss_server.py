@@ -145,6 +145,38 @@ def test_resolve_attn(server, monkeypatch):
     assert server.resolve_attn("sdpa", use_gpu=True) == "sdpa"
 
 
+def test_decode_flag_defaults_to_hf(server):
+    """--decode 預設 hf：fast 路徑輸出非位元相同，必須明確選用。"""
+    assert server.ARGS.decode == "hf"
+    assert server.DECODE_CHOICES == ("hf", "fast")
+
+
+def test_fast_decode_dispatch_and_cancel_flag(server, tiny_wav, monkeypatch):
+    """DECODE=fast 時 transcribe 走 _fast_generate，不呼叫 generate；取消旗標與 token 原樣回傳。"""
+    import torch
+
+    class _NoGenerate:
+        def generate(self, *a, **k):
+            raise AssertionError("fast 路徑不該呼叫 generate")
+
+    server.MODEL = _NoGenerate()
+    server.PROCESSOR = _FakeProcessor()
+    server.DECODE = "fast"
+    calls = []
+
+    def fake_fast(inputs, prompt_len, max_new_tokens, req_id):
+        calls.append((prompt_len, max_new_tokens, req_id))
+        return torch.tensor([7, 7, 151645]), req_id == "cancel-me"
+
+    monkeypatch.setattr(server, "_fast_generate", fake_fast)
+    out = _post(server, "/transcribe", {"path": tiny_wav, "req_id": "r1", "max_new_tokens": 100})
+    assert out["code"] == 200
+    assert out["payload"] == {"text": "[0.0][S01]你好[1.0]", "cancelled": False}
+    assert calls == [(3, 100, "r1")]
+    out = _post(server, "/transcribe", {"path": tiny_wav, "req_id": "cancel-me", "max_new_tokens": 100})
+    assert out["payload"]["cancelled"] is True
+
+
 def test_transcribe_completes_and_reports_not_cancelled(server, tiny_wav):
     server.MODEL = _FakeModel(n_tokens=5)
     server.PROCESSOR = _FakeProcessor()
