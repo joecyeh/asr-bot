@@ -209,12 +209,13 @@ class MossModel(SidecarModel):
             "--port", str(cfg.moss_port),
             "--model-dir", cfg.moss_model_dir,
             "--attn", cfg.moss_attn,
+            "--decode", cfg.moss_decode,
         ]
 
     def _on_ready(self, info: dict) -> None:
         self._logger.info(
             f"MOSS sidecar 就緒（device={info.get('device')}，"
-            f"attn={info.get('attn')}）✓"
+            f"attn={info.get('attn')}，decode={info.get('decode')}）✓"
         )
 
     def _make_http_error(self, code: int, body: dict, reason) -> RuntimeError:
