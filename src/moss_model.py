@@ -9,8 +9,8 @@ MOSS 一次推論同時輸出轉錄、語者標籤與時間戳（格式 [start][
 - 相鄰視窗重疊 _OVERLAP_SEC：各視窗的 [Sxx] 編號互相獨立，用重疊區的
   時間對位把它們對回全域的「Speaker N」
 - 視窗推論 CUDA OOM 時視窗長度減半、重排後續視窗再試
-- /stop：轉錄中的視窗透過 sidecar /cancel 於下一個 token 停止，
-  不必等整窗跑完
+- /stop：轉錄中的視窗透過 sidecar /cancel 中止（hf 每個 token 檢查一次、
+  fast 每 16 個 token 一次），不必等整窗跑完
 - 輸出經 OpenCC s2twp 轉台灣正體；沿用 transcriber 的幻覺迴圈過濾
 
 sidecar 生命週期與請求錯誤分類由 SidecarModel 基底處理（Python 3.12 +

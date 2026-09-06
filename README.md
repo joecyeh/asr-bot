@@ -19,7 +19,7 @@ used from the command line or as a Telegram Bot.
 - **Isolated sidecar**: the tested FireRed environment uses Python 3.11 and torch 2.7.1, while the main application uses Python 3.10 and torch 2.6.0; the bot calls the model over localhost HTTP
 - **Vocal enhancement (optional)**: Demucs estimates the vocal stem, then mixes it with the original signal (80% vocals + 20% original by default) to reduce separation artifacts
 - **Speaker labels (optional)**: pyannote community-1 exclusive diarization is used to reconcile speaker segments with transcript chunks; adjacent same-speaker micro-segments are merged automatically
-- **MOSS-Transcribe-Diarize engine (optional)**: [OpenMOSS's 0.9B model](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) produces transcript, speaker labels, and timestamps in a single pass; long recordings are windowed at silence with overlapping windows so speaker numbers stay consistent across the file, and `/stop` interrupts a running window at the next token
+- **MOSS-Transcribe-Diarize engine (optional)**: [OpenMOSS's 0.9B model](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) produces transcript, speaker labels, and timestamps in a single pass; long recordings are windowed at silence with overlapping windows so speaker numbers stay consistent across the file, and `/stop` interrupts a running window at the next cancel checkpoint (every token on the `hf` path, every 16 tokens on `fast`) instead of waiting for the window to finish
 - **VAD pre-processing**: Silero VAD performs silence-based segmentation with a tunable threshold and splits overlong speech near silence
 - **Robustness**: repetitive-hallucination filtering, retry with the original or normalized audio, explicit markers for unrecognized segments, and lifecycle-based temporary-file cleanup
 - **Telegram Bot**: optional self-hosted Bot API, user whitelist, FIFO processing queue, `/status` for GPU/RAM, and transcript delivery as `.txt` files with duration and processing-time statistics
@@ -54,9 +54,13 @@ flowchart TD
     Audio(["Audio file (m4a/mp3/ogg/...)"]) --> Wav["Convert to WAV"]
     Wav --> CheckSep{"Vocal enhancement enabled?"}
     CheckSep -- "yes" --> Demucs["Demucs: 80% vocals + 20% original (default)"]
-    CheckSep -- "no" --> CheckDia
-    Demucs --> CheckDia{"Speaker labels enabled?"}
+    CheckSep -- "no" --> CheckSelf
+    Demucs --> CheckSelf{"Engine diarizes on its own? (MOSS)"}
 
+    CheckSelf -- "yes" --> Moss["Window at VAD silences (≤MOSS_WINDOW_SEC, 30s overlap)"]
+    Moss --> OutDia
+
+    CheckSelf -- "no" --> CheckDia{"Speaker labels enabled?"}
     CheckDia -- "yes" --> Dia["pyannote community-1 exclusive diarization"]
     Dia --> Merge["Merge adjacent same-speaker segments (≤0.35s gap, ≤20s)"]
     Merge --> DiaASR["Transcribe each speaker segment"]
@@ -204,8 +208,9 @@ selects how the sidecar generates tokens:
 | `hf` | Plain `transformers` `generate()`. Bit-for-bit reproducible, about half the speed. | Comparing outputs, debugging odd `fast` results, or saving VRAM |
 
 The MOSS sidecar stays resident between files. When Demucs vocal enhancement is
-enabled it releases its VRAM (weights stay in RAM) instead of exiting, so the
-second file onward skips the model reload.
+enabled it drops its preallocated cache and compiled graphs instead of exiting
+(the weights stay on the GPU), so the second file onward skips the process
+restart and the model reload.
 
 How MOSS is used here: the whole file is windowed at Silero VAD silences into
 chunks of at most `MOSS_WINDOW_SEC` (default 600s; peak VRAM ≈ 3GB, ≈ 4.6GB
@@ -276,6 +281,8 @@ time: their polling loops will compete for updates.
 | `/start` | Welcome message and feature overview |
 | `/help` | Usage instructions |
 | `/status` | Current file, queue, GPU, RAM, and model status |
+| `/model` | Show the current engine, or switch it (buttons, or `/model firered\|breeze\|moss`) |
+| `/stop` | Stop a transcription (buttons, or `/stop all`) |
 
 ### Self-hosted Telegram Bot API
 
