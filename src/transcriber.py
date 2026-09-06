@@ -355,11 +355,29 @@ def transcribe_file(
     started = time.perf_counter()
     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="asr-prep")
     hq_future = None
+    temp_audio: list[str] = []
+
+    def discard_unused_hq() -> None:
+        """背景 44.1k 轉檔的產物若沒被採用（轉檔失敗／早期取消），等它完成後刪掉，不留 600 MB 級殘檔。"""
+        if hq_future is None:
+            return
+        try:
+            path = hq_future.result()
+        except Exception:
+            return  # convert_to_wav_hq 失敗時自己會清掉部分寫入的檔案
+        if path not in temp_audio:
+            cleanup_temp_files(path)
+
     if config.enable_vocal_separation:
         from .audio_utils import convert_to_wav_hq
 
         hq_future = pool.submit(convert_to_wav_hq, file_path)
-    source_wav = convert_to_wav(file_path)
+    try:
+        source_wav = convert_to_wav(file_path)
+    except BaseException:
+        discard_unused_hq()
+        pool.shutdown(wait=False)
+        raise
     logger.info(f"音訊轉檔耗時：{time.perf_counter() - started:.2f}s")
     is_temp = source_wav != file_path
 
@@ -373,7 +391,6 @@ def transcribe_file(
     retry_wav = None
     # asr_wav 已算好的語音段落（人聲分離品質檢查的副產品），下游不必再跑 VAD
     speech = None
-    temp_audio: list[str] = []
 
     try:
         # 轉檔期間可能已被取消：進入昂貴的前處理（Demucs 等）前先檢查
@@ -398,8 +415,12 @@ def transcribe_file(
                 hq_wav = hq_future.result()
                 temp_audio.append(hq_wav)
                 # Demucs（GPU 子行程）期間 CPU 閒著：先對原音跑品質檢查用的 VAD。
-                # source_wav 與 runner 產出的 orig16 是同一段音訊，只差重取樣路徑
-                orig_vad_future = pool.submit(_detect_speech, source_wav, config)
+                # source_wav 與 runner 產出的 orig16 是同一段音訊，只差重取樣路徑。
+                # 只在 source_wav 是我們轉出的 16k mono 時才這樣做：使用者直接上傳的 .wav
+                # 會原樣回傳，VAD 整檔載入原始取樣率（一小時 48k 立體聲約 1.4 GB RAM）
+                # 與 Demucs、常駐 sidecar 同時存在太危險，改回 Demucs 後對 orig16 跑
+                if is_temp:
+                    orig_vad_future = pool.submit(_detect_speech, source_wav, config)
                 mix_path, orig16_path = separate_vocals(
                     hq_wav,
                     config.diar_python,
@@ -412,7 +433,11 @@ def transcribe_file(
 
                 # Silero 模型有內部狀態，不可兩條執行緒同時跑：先等原音那次
                 try:
-                    orig_speech = orig_vad_future.result()
+                    orig_speech = (
+                        orig_vad_future.result()
+                        if orig_vad_future is not None
+                        else _detect_speech(orig16_path, config)
+                    )
                     mix_speech = _detect_speech(mix_path, config)
                 except Exception as e:
                     logger.warning(f"分離品質檢查失敗，視為通過：{e}")
@@ -427,7 +452,8 @@ def transcribe_file(
 
                 if catastrophic:
                     logger.warning("人聲分離品質災難門檻觸發，全檔回退原始音訊")
-                    speech = orig_speech  # 對 source_wav 算的，與 asr_wav 一致
+                    # 背景那次是對 source_wav 算的，與 asr_wav 一致才可重用
+                    speech = orig_speech if orig_vad_future is not None else None
                 else:
                     asr_wav = mix_path
                     diar_wav = orig16_path
@@ -436,7 +462,12 @@ def transcribe_file(
             except Exception as e:
                 logger.warning(f"人聲分離失敗，改用原始音訊：{e}")
                 if orig_vad_future is not None:
-                    orig_vad_future.cancel()
+                    # cancel() 停不了已開始的工作，而 Silero 模型有內部狀態：
+                    # 必須等它做完才能讓下游再跑 VAD。它算的正是 source_wav，直接重用
+                    try:
+                        speech = orig_vad_future.result()
+                    except Exception as vad_err:
+                        logger.warning(f"原音 VAD 失敗，交由下游重算：{vad_err}")
             finally:
                 logger.info(f"人聲增強階段耗時：{time.perf_counter() - separation_started:.2f}s")
 
@@ -489,6 +520,7 @@ def transcribe_file(
             return _transcribe_direct(model, asr_wav, config)
 
     finally:
+        discard_unused_hq()
         pool.shutdown(wait=False)
         if temp_audio:
             cleanup_temp_files(*temp_audio)
