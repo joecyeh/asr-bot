@@ -59,6 +59,8 @@ _MAX_NEW_TOKENS_BASE = 512
 # 請求逾時：實測 RTX 4060 約 50 token/s（RTF ≈ 0.2），取 3 倍音長且不低於 15 分鐘
 _MIN_REQUEST_TIMEOUT_SEC = 900
 _REQUEST_TIMEOUT_RATIO = 3.0
+# /release 會等進行中的推論結束（一般在兩個檔案之間呼叫，實際幾乎立即）
+_RELEASE_TIMEOUT_SEC = 120
 
 # 模型輸出格式：[start][Sxx]文字[end]，段落間直接相連（可能夾空白／換行）
 _SEGMENT_RE = re.compile(
@@ -217,6 +219,22 @@ class MossModel(SidecarModel):
             f"MOSS sidecar 就緒（device={info.get('device')}，"
             f"attn={info.get('attn')}，decode={info.get('decode')}）✓"
         )
+
+    def release_gpu(self) -> None:
+        """
+        Demucs 前讓出 VRAM 但不殺 sidecar：POST /release 丟掉預配置 cache 與編譯結果，
+        權重留在 GPU（約 2 GB，與 Demucs 約 1 GB 共存）。省下每檔的行程重啟與權重載入；
+        fast 路徑下次請求只需重新編譯約 3 秒。sidecar 沒在跑就不動作；/release 失敗則退回 close()。
+        """
+        self._join_background_start()
+        if not (self._proc and self._proc.poll() is None):
+            return
+        try:
+            # 會等進行中的推論結束，逾時給寬
+            self._post_json("/release", {}, timeout=_RELEASE_TIMEOUT_SEC)
+        except Exception as e:
+            self._logger.warning(f"MOSS /release 失敗，改為關閉 sidecar：{e}")
+            self.close()
 
     def _make_http_error(self, code: int, body: dict, reason) -> RuntimeError:
         if body.get("oom"):

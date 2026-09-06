@@ -387,9 +387,11 @@ def transcribe_file(
             separation_started = time.perf_counter()
             orig_vad_future = None
             try:
-                # FireRed sidecar 讓路：Demucs 需大量 VRAM，兩者並存會 OOM。
-                # 分離完成後立刻在背景重啟 sidecar，與品質檢查的 VAD 重疊。
-                if hasattr(model, "close"):
+                # 讓出 VRAM 給 Demucs：MOSS 有 release_gpu（權重留 GPU，只丟 cache／編譯結果，
+                # 不殺行程）；FireRed 等只能 close()，分離完成後在背景重啟，與品質檢查的 VAD 重疊。
+                if hasattr(model, "release_gpu"):
+                    model.release_gpu()
+                elif hasattr(model, "close"):
                     model.close()
 
                 # Demucs 需要高品質輸入（44.1kHz stereo），不可吃 16k mono
