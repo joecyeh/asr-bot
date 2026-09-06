@@ -387,3 +387,16 @@ def test_resolve_decode_falls_back_to_hf_without_cuda_or_flash_attn(server, monk
     assert server.resolve_decode("fast", True) == "hf"
     monkeypatch.setattr(server.importlib.util, "find_spec", lambda name: object())
     assert server.resolve_decode("fast", True) == "fast"
+
+
+def test_apply_vram_budget_uses_free_minus_margin(server, monkeypatch):
+    """上限 = 啟動時剩餘 − 保留額度（以整卡總量為分母）；額度 0 或剩餘不足則不設。"""
+    calls = []
+    monkeypatch.setattr(server.torch.cuda, "mem_get_info", lambda: (6 * 2**30, 8 * 2**30), raising=False)
+    monkeypatch.setattr(server.torch.cuda, "set_per_process_memory_fraction",
+                        lambda f: calls.append(f), raising=False)
+    assert server.apply_vram_budget(0) == 0 and calls == []
+    assert server.apply_vram_budget(7000) == 0 and calls == []  # 剩餘 6 GiB 扣不起 7000 MiB
+    budget = server.apply_vram_budget(1024)
+    assert budget == 5 * 2**30
+    assert calls == [pytest.approx(5 / 8)]
