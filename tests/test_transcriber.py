@@ -444,12 +444,19 @@ def test_transcribe_file_self_diarizing_empty_result(tmp_path):
 class _SeparationHarness:
     """把 transcribe_file 的人聲分離流程換成假件，記錄 VAD 呼叫與引擎收到的段落。"""
 
-    def __init__(self, monkeypatch, tmp_path, coverage):
+    def __init__(self, monkeypatch, tmp_path, coverage, converted=True):
         import src.audio_utils as audio_mod
 
         self.vad_calls = []
         self.events = []
         self.coverage = coverage  # path → 覆蓋秒數
+        # converted=True：輸入經 ffmpeg 轉成 16k（is_temp），背景原音 VAD 對 src16 做
+        self.src16 = None
+        if converted:
+            src16 = tmp_path / "src16.wav"
+            src16.write_bytes(b"s16")
+            self.src16 = str(src16)
+            monkeypatch.setattr(transcriber, "convert_to_wav", lambda p: self.src16)
         hq = tmp_path / "hq.wav"
         hq.write_bytes(b"hq")
         mix = tmp_path / "mix.wav"
@@ -486,14 +493,15 @@ def test_separation_reuses_vad_and_starts_sidecar_in_background(monkeypatch, tmp
     """混音／原音 VAD 各恰好一次，混音段落直接交給引擎；Demucs 後立刻背景啟動 sidecar。"""
     wav = tmp_path / "in.wav"
     wav.write_bytes(b"fake")
-    h = _SeparationHarness(monkeypatch, tmp_path, coverage={str(wav): 100.0})
+    h = _SeparationHarness(monkeypatch, tmp_path, coverage={})
+    h.coverage[h.src16] = 100.0
     h.coverage[h.mix] = 95.0
     model = h.make_model([ASRSegment(text="你好", start_time=1.0, end_time=2.0, speaker="Speaker 1")])
 
     result = transcriber.transcribe_file(model, str(wav), AppConfig(enable_vocal_separation=True))
 
     assert result.text == "你好"
-    assert sorted(h.vad_calls) == sorted([str(wav), h.mix])
+    assert sorted(h.vad_calls) == sorted([h.src16, h.mix])
     assert model.calls[0][0] == h.mix
     assert model.speech == [SpeechSegment(0.0, 95.0)]
     assert h.events == ["close", "demucs", "start_bg"]
@@ -503,7 +511,8 @@ def test_separation_prefers_release_gpu_over_close(monkeypatch, tmp_path):
     """引擎有 release_gpu（MOSS）：Demucs 前只釋放 VRAM 不殺 sidecar；沒有才 close()。"""
     wav = tmp_path / "in.wav"
     wav.write_bytes(b"fake")
-    h = _SeparationHarness(monkeypatch, tmp_path, coverage={str(wav): 100.0})
+    h = _SeparationHarness(monkeypatch, tmp_path, coverage={})
+    h.coverage[h.src16] = 100.0
     h.coverage[h.mix] = 95.0
     model = h.make_model([ASRSegment(text="x", start_time=0.0, end_time=1.0, speaker="Speaker 1")], release_gpu=True)
 
@@ -516,14 +525,15 @@ def test_separation_catastrophic_reuses_original_vad(monkeypatch, tmp_path):
     """災難回退：引擎拿到原音檔與對原音算的段落，不再跑第三次 VAD。"""
     wav = tmp_path / "in.wav"
     wav.write_bytes(b"fake")
-    h = _SeparationHarness(monkeypatch, tmp_path, coverage={str(wav): 240.0})
+    h = _SeparationHarness(monkeypatch, tmp_path, coverage={})
+    h.coverage[h.src16] = 240.0
     h.coverage[h.mix] = 40.0
     model = h.make_model([ASRSegment(text="原音", start_time=1.0, end_time=2.0, speaker="Speaker 1")])
 
     transcriber.transcribe_file(model, str(wav), AppConfig(enable_vocal_separation=True))
 
     assert len(h.vad_calls) == 2
-    assert model.calls[0][0] == str(wav)
+    assert model.calls[0][0] == h.src16
     assert model.speech == [SpeechSegment(0.0, 240.0)]
 
 
@@ -559,3 +569,104 @@ def test_transcribe_with_vad_skips_detection_when_speech_given(monkeypatch, tmp_
     )
     assert result.text == "你好"
     assert model.calls == 1
+
+
+def test_separation_failure_waits_for_background_vad_and_reuses_it(monkeypatch, tmp_path):
+    """Demucs 失敗：不可讓下游與還在跑的原音 VAD 同時用 Silero；等它做完並重用（asr_wav 就是 source_wav）。"""
+    import threading
+
+    import src.audio_utils as audio_mod
+
+    wav = tmp_path / "in.m4a"
+    wav.write_bytes(b"fake")
+    src16 = tmp_path / "src16.wav"
+    src16.write_bytes(b"x")
+    hq = tmp_path / "hq.wav"
+    hq.write_bytes(b"hq")
+    monkeypatch.setattr(transcriber, "convert_to_wav", lambda p: str(src16))
+    monkeypatch.setattr(audio_mod, "convert_to_wav_hq", lambda p: str(hq))
+
+    vad_started = threading.Event()
+    vad_release = threading.Event()
+    calls = []
+
+    def slow_detect(path, config):
+        calls.append(path)
+        vad_started.set()
+        vad_release.wait(5)
+        return [SpeechSegment(0.0, 7.0)]
+
+    monkeypatch.setattr(transcriber, "_detect_speech", slow_detect)
+
+    def failing_separate(*a, **k):
+        vad_started.wait(5)
+        raise RuntimeError("demucs boom")
+
+    monkeypatch.setattr(audio_mod, "separate_vocals", failing_separate)
+    # 主流程若沒等 VAD 就往下走，這裡會在 VAD 仍在跑時被呼叫
+    model = _SelfDiarizingModel([ASRSegment(text="x", start_time=0.0, end_time=1.0, speaker="Speaker 1")])
+
+    def transcribe_long(wav_path, cancel_event=None, speech=None):
+        assert not (vad_started.is_set() and not vad_release.is_set()) or speech is not None
+        model.speech = speech
+        model.calls.append((wav_path, cancel_event))
+        return model._segments
+
+    model.transcribe_long = transcribe_long
+    threading.Timer(0.2, vad_release.set).start()
+    transcriber.transcribe_file(model, str(wav), AppConfig(enable_vocal_separation=True))
+
+    assert calls == [str(src16)]  # 只跑一次 VAD，且是背景那次
+    assert model.calls[0][0] == str(src16)
+    assert model.speech == [SpeechSegment(0.0, 7.0)]
+
+
+def test_hq_temp_is_removed_when_main_conversion_fails(monkeypatch, tmp_path):
+    """16k 轉檔失敗時，背景已產生的 44.1k 中繼檔不可殘留。"""
+    import src.audio_utils as audio_mod
+
+    hq = tmp_path / "asr_hq_x" / "in_hq.wav"
+    hq.parent.mkdir()
+    hq.write_bytes(b"hq")
+    monkeypatch.setattr(audio_mod, "convert_to_wav_hq", lambda p: str(hq))
+
+    def broken(p):
+        raise RuntimeError("ffmpeg failed")
+
+    monkeypatch.setattr(transcriber, "convert_to_wav", broken)
+    with pytest.raises(RuntimeError):
+        transcriber.transcribe_file(FakeModel(), str(tmp_path / "in.m4a"), AppConfig(enable_vocal_separation=True))
+    assert not hq.exists()
+
+
+def test_hq_temp_is_removed_on_early_cancel(monkeypatch, tmp_path):
+    """轉檔後立刻被 /stop：尚未納入 temp_audio 的 44.1k 中繼檔也要清掉。"""
+    import threading
+
+    import src.audio_utils as audio_mod
+
+    hq = tmp_path / "asr_hq_y" / "in_hq.wav"
+    hq.parent.mkdir()
+    hq.write_bytes(b"hq")
+    monkeypatch.setattr(audio_mod, "convert_to_wav_hq", lambda p: str(hq))
+    monkeypatch.setattr(transcriber, "convert_to_wav", lambda p: p)
+    cancel = threading.Event()
+    cancel.set()
+    with pytest.raises(transcriber.TranscriptionCancelled):
+        transcriber.transcribe_file(FakeModel(), str(tmp_path / "in.wav"), AppConfig(enable_vocal_separation=True), cancel_event=cancel)
+    assert not hq.exists()
+
+
+def test_separation_with_raw_wav_input_runs_orig_vad_after_demucs(monkeypatch, tmp_path):
+    """使用者直接上傳 .wav（不經轉檔）：不在 Demucs 期間整檔載入原始取樣率做 VAD，改對 orig16 做。"""
+    wav = tmp_path / "in.wav"
+    wav.write_bytes(b"fake")
+    h = _SeparationHarness(monkeypatch, tmp_path, coverage={}, converted=False)
+    h.coverage[h.orig] = 100.0
+    h.coverage[h.mix] = 95.0
+    model = h.make_model([ASRSegment(text="x", start_time=0.0, end_time=1.0, speaker="Speaker 1")])
+
+    transcriber.transcribe_file(model, str(wav), AppConfig(enable_vocal_separation=True))
+
+    assert sorted(h.vad_calls) == sorted([h.orig, h.mix])
+    assert model.speech == [SpeechSegment(0.0, 95.0)]

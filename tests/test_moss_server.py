@@ -288,3 +288,92 @@ def test_post_rejects_missing_file_and_unknown_path(server):
 def test_post_while_loading_is_503(server, tiny_wav):
     server.MODEL = None
     assert _post(server, "/transcribe", {"path": tiny_wav})["code"] == 503
+
+
+# ---------- fast 解碼迴圈邊界 ----------
+
+def _fast_loop_harness(server, scripted_tokens, eos=5, vocab=8):
+    """用假 forward 跑真的 _fast_generate：scripted_tokens[i] 是第 i 步（含 prefill 為第 0 步）要輸出的 token。"""
+    import types
+
+    import torch
+
+    tf = sys.modules["transformers"]
+
+    class _Cache:
+        def __init__(self, config, max_cache_len):
+            self.max_cache_len = max_cache_len
+
+        def reset(self):
+            pass
+
+    tf.StaticCache = _Cache
+    calls = {"forward": 0}
+
+    def logits_for(step):
+        tok = scripted_tokens[min(step, len(scripted_tokens) - 1)]
+        return types.SimpleNamespace(logits=torch.nn.functional.one_hot(torch.tensor([[tok]]), vocab).float())
+
+    def prefill(**kw):
+        return logits_for(0)
+
+    def fast_forward(**kw):
+        calls["forward"] += 1
+        return logits_for(calls["forward"])
+
+    server.MODEL = types.SimpleNamespace(config=None, generation_config=types.SimpleNamespace(eos_token_id=eos))
+    server.MODEL.__call__ = prefill
+    server.MODEL = type("M", (), {"config": None, "generation_config": types.SimpleNamespace(eos_token_id=eos),
+                                  "__call__": staticmethod(prefill)})()
+    server._fast_forward = fast_forward
+    server._fast_seqlens = torch.zeros(1, dtype=torch.int32)
+    server.DEVICE = "cpu"
+    server._fast_caches.clear()
+    inputs = {"input_ids": torch.ones(1, 3, dtype=torch.long), "input_features": None,
+              "audio_feature_lengths": None, "audio_chunk_mapping": None}
+    return inputs, calls
+
+
+@pytest.mark.parametrize("eos_at, expect_len", [(0, 1), (1, 2), (16, 17), (17, 18)])
+def test_fast_generate_stops_at_first_eos_including_prefill_token(server, eos_at, expect_len):
+    scripted = [7] * 40
+    scripted[eos_at] = 5
+    inputs, calls = _fast_loop_harness(server, scripted)
+    ids, cancelled = server._fast_generate(inputs, prompt_len=3, max_new_tokens=40, req_id="r")
+    assert ids.tolist() == [7] * eos_at + [5]
+    assert len(ids) == expect_len and not cancelled
+    # 最多多跑一批（16 步）就該停，不可跑到上限
+    assert calls["forward"] < eos_at + 17
+
+
+def test_fast_generate_respects_max_new_tokens_and_cancel(server):
+    inputs, calls = _fast_loop_harness(server, [7] * 100)
+    ids, cancelled = server._fast_generate(inputs, prompt_len=3, max_new_tokens=17, req_id="r")
+    assert len(ids) == 17 and calls["forward"] == 16 and not cancelled
+    server._cancel_req_id = "r"
+    inputs, calls = _fast_loop_harness(server, [7] * 100)
+    ids, cancelled = server._fast_generate(inputs, prompt_len=3, max_new_tokens=100, req_id="r")
+    assert cancelled and calls["forward"] == 0 and len(ids) == 0  # 取消早於 prefill：不跑
+    server._cancel_req_id = None
+
+
+def test_release_reports_failure_when_compiled_state_cannot_reset(server, monkeypatch):
+    """已編譯過卻 reset 失敗 → /release 回 500，client 才會改走關閉 sidecar。"""
+    import types
+
+    server.MODEL = types.SimpleNamespace(forward=lambda **k: None)
+    server.DEVICE = "cuda:0"
+    server.DECODE = "fast"
+    server._fast_compiled = True
+
+    def boom():
+        raise AssertionError("tls missing")
+
+    monkeypatch.setattr(server.torch._dynamo, "reset", boom, raising=False)
+    monkeypatch.setattr(server.torch.cuda, "empty_cache", lambda: None)
+    out = _post(server, "/release", {})
+    assert out["code"] == 500
+    server._fast_compiled = False
+    monkeypatch.setattr(server.torch, "compile", lambda *a, **k: None)
+    out = _post(server, "/release", {})  # 未編譯過：斷言視為正常
+    assert out["code"] == 200
