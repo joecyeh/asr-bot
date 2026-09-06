@@ -145,9 +145,9 @@ def test_resolve_attn(server, monkeypatch):
     assert server.resolve_attn("sdpa", use_gpu=True) == "sdpa"
 
 
-def test_decode_flag_defaults_to_hf(server):
-    """--decode 預設 hf：fast 路徑輸出非位元相同，必須明確選用。"""
-    assert server.ARGS.decode == "hf"
+def test_decode_flag_defaults_to_fast(server):
+    """--decode 預設 fast（E08–E11 驗證後切換）；hf 為位元固定的保守路徑。"""
+    assert server.ARGS.decode == "fast"
     assert server.DECODE_CHOICES == ("hf", "fast")
 
 

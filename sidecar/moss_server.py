@@ -47,7 +47,7 @@ def parse_args():
     parser.add_argument("--port", type=int, default=8083)
     parser.add_argument("--model-dir", required=True, help="MOSS-Transcribe-Diarize 權重目錄")
     parser.add_argument("--attn", default="auto", choices=ATTN_CHOICES)
-    parser.add_argument("--decode", default="hf", choices=DECODE_CHOICES)
+    parser.add_argument("--decode", default="fast", choices=DECODE_CHOICES)
     return parser.parse_args()
 
 
