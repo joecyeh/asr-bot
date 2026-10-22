@@ -46,8 +46,7 @@ one-segment warm-up excluded.
 limit and WSL2 spilled to system memory instead of raising CUDA OOM; the
 request timed out and the retry took 115 s. Measured wall time was 59:23.
 The sidecar now caps its allocator (`MOSS_VRAM_MARGIN_MIB`) so this becomes a
-clean OOM and window-halving retry; see
-[docs/performance-notes.md](docs/performance-notes.md).
+clean OOM and window-halving retry.
 
 FireRed stays the default engine: the July 2026 side-by-side review found the
 most plausible Chinese output and the fewest obvious hallucinations on quiet or
@@ -380,8 +379,7 @@ bot set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` in `.env` (copy `token_id` /
 The tests stub the sidecars and the Telegram API, so they run in a few seconds
 and the same suite runs in GitHub Actions on every push and pull request. GPU
 behaviour (decode speed, VRAM, multi-file residency) is covered by the tools in
-[`scripts/`](scripts/README.md); their findings are collected in
-[`docs/performance-notes.md`](docs/performance-notes.md).
+[`scripts/`](scripts/README.md).
 
 ---
 
@@ -415,9 +413,6 @@ behaviour (decode speed, VRAM, multi-file residency) is covered by the tools in
 │   └── telegram_bot.py         # Telegram Bot
 ├── tests/                      # pytest unit tests (CPU only, no model weights needed)
 ├── scripts/                    # Benchmark tools (see scripts/README.md)
-├── docs/
-│   ├── performance-notes.md    # Where the time goes and what was changed (zh-TW, EN summary)
-│   └── research/               # Preprocessing and model-selection research (zh-TW)
 ├── .github/workflows/ci.yml    # Unit tests on push / pull request
 ├── Dockerfile                  # Thin WSL2/Linux runtime image
 ├── docker-compose.yml          # Local Telegram API + ASR bot

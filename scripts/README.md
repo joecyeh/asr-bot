@@ -1,7 +1,7 @@
 # Benchmark tools
 
-Reproducible measurement tools used for the numbers in
-[docs/performance-notes.md](../docs/performance-notes.md). None of them change
+Reproducible measurement tools behind the engine numbers in the main README.
+None of them change
 the bot's production settings. All need a CUDA GPU and the local model weights;
 run them while no other GPU job is active.
 
