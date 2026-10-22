@@ -156,10 +156,7 @@ def run_bot():
 
     # 顯示設定
     engine_desc = {
-        "firered": f"FireRedASR2-AED sidecar，權重：{config.firered_model_dir}",
-        "breeze": f"Breeze-ASR-26 CT2，模型：{config.breeze_model}",
-        "moss": f"MOSS-Transcribe-Diarize sidecar，權重：{config.moss_model_dir}",
-        "modal": "MOSS-Transcribe-Diarize 跑在 Modal 雲端 GPU（modal_app.py）",
+        "modal": "FireRed text and MOSS speakers in parallel on Modal GPUs (modal_app.py)",
     }.get(config.asr_engine.lower(), "")
     logger.info(
         f"ASR 引擎：{config.asr_engine}"
@@ -186,7 +183,10 @@ def run_bot():
 
 def main():
     parser = argparse.ArgumentParser(
-        description="ASR 語音轉文字工具（FireRedASR2-AED / Breeze-ASR-26 / MOSS-Transcribe-Diarize）",
+        description=(
+            "ASR 語音轉文字工具（FireRedASR2-AED 轉文字、MOSS-Transcribe-Diarize 分說話者，"
+            "在 GPU 容器上平行執行）"
+        ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 使用範例：

@@ -257,6 +257,20 @@ def test_two_jobs_in_one_container_load_the_model_once(monkeypatch):
     assert harness.loads == 1
 
 
+def test_container_loads_with_parallel_engine_constant():
+    from src.config import CONTAINER_ENGINE
+
+    engines = []
+    state = PipelineState(
+        AppConfig(asr_engine=CONTAINER_ENGINE),
+        lambda config: engines.append(config.asr_engine) or object(),
+    )
+
+    state.get_model()
+
+    assert engines == ["firered+moss"]
+
+
 # --- 批次 8：容器內 GPU 快照 ---
 
 

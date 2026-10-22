@@ -9,7 +9,7 @@ import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.asr_base import ASRSegment
-from src.config import AppConfig, SUPPORTED_ENGINES
+from src.config import AppConfig
 from src.moss_model import (
     MossModel,
     MossWindowTooLarge,
@@ -51,10 +51,6 @@ def _bare_model(config=None):
     model._proc = None
     model._log_handle = None
     return model
-
-
-def test_moss_registered_in_supported_engines():
-    assert "moss" in SUPPORTED_ENGINES
 
 
 @pytest.mark.parametrize("separate", [False, True])

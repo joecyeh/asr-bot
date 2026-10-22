@@ -50,25 +50,9 @@ def test_load_config_normalizes_api_base_url(monkeypatch):
     assert config.telegram_api_base_url == "http://localhost:8081"
 
 
-def test_load_config_accepts_firered_engine(monkeypatch):
-    monkeypatch.setenv("ASR_ENGINE", "firered")
-    config = load_config()
-    assert config.asr_engine == "firered"
-    assert config.firered_port == 8082
-
-
-def test_load_config_accepts_breeze_engine(monkeypatch):
-    monkeypatch.setenv("ASR_ENGINE", "breeze")
-    config = load_config()
-    assert config.asr_engine == "breeze"
-    assert config.breeze_model == "paulpengtw/faster-whisper-Breeze-ASR-26"
-
-
-def test_load_config_accepts_moss_engine(monkeypatch):
-    monkeypatch.setenv("ASR_ENGINE", "moss")
+def test_load_config_reads_moss_settings(monkeypatch):
     monkeypatch.setenv("MOSS_ATTN", "Flash_Attention_2")
     config = load_config()
-    assert config.asr_engine == "moss"
     assert config.moss_port == 8083
     assert config.moss_window_sec == 600.0
     assert config.moss_attn == "flash_attention_2"  # 正規化為小寫
@@ -90,6 +74,33 @@ def test_load_config_accepts_modal_engine(monkeypatch):
     monkeypatch.setenv("ASR_ENGINE", "modal")
     config = load_config()
     assert config.asr_engine == "modal"
+
+
+@pytest.mark.parametrize("engine", ["firered", "breeze", "moss"])
+def test_load_config_rejects_removed_local_engines(monkeypatch, engine):
+    monkeypatch.setenv("ASR_ENGINE", engine)
+    with pytest.raises(ValueError) as excinfo:
+        load_config()
+    message = str(excinfo.value)
+    assert "modal" in message
+    assert "本機不跑模型" in message
+    assert "multi-engine-final" in message
+
+
+def test_engine_defaults_to_modal(monkeypatch):
+    import src.config as config_mod
+
+    # The main checkout's .env may set ASR_ENGINE; keep load_dotenv out of it
+    monkeypatch.setattr(config_mod, "load_dotenv", lambda: None)
+    monkeypatch.delenv("ASR_ENGINE")
+    assert load_config().asr_engine == "modal"
+    assert AppConfig().asr_engine == "modal"
+
+
+def test_container_engine_constant():
+    from src.config import CONTAINER_ENGINE
+
+    assert CONTAINER_ENGINE == "firered+moss"
 
 
 def test_load_config_rejects_bad_moss_settings(monkeypatch):
@@ -164,3 +175,27 @@ def test_load_config_rejects_invalid_firered_idle_timeout(monkeypatch):
         monkeypatch.setenv("FIRERED_IDLE_TIMEOUT_SEC", bad)
         with pytest.raises(ValueError, match="FIRERED_IDLE_TIMEOUT_SEC"):
             load_config()
+
+
+def test_load_model_builds_parallel_engine_for_container_engine(monkeypatch):
+    from src.asr_model import load_model
+    from src.config import CONTAINER_ENGINE
+
+    class _FakeParallelEngine:
+        def __init__(self, config):
+            self.config = config
+
+    monkeypatch.setattr("src.parallel_engine.ParallelEngine", _FakeParallelEngine)
+    config = AppConfig(asr_engine=CONTAINER_ENGINE)
+
+    engine = load_model(config)
+
+    assert isinstance(engine, _FakeParallelEngine)
+    assert engine.config is config
+
+
+def test_load_model_rejects_removed_engine():
+    from src.asr_model import load_model
+
+    with pytest.raises(ValueError):
+        load_model(AppConfig(asr_engine="breeze"))
