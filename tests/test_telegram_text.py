@@ -247,3 +247,37 @@ def test_static_texts_have_no_html_special_chars():
 def test_progress_shows_a_received_step_even_if_not_planned():
     lines = _render([("上傳中（5 MB）", 0), ("人聲分離", 4)], plan=tt.progress_plan(False)).splitlines()
     assert lines[-5:] == ["✅ 上傳 5 MB　0:04", "✅ 啟動 GPU", "✅ 轉檔", "⏳ 人聲分離", "▫️ 語音辨識"]
+
+
+# --- 第 1 輪審查 ---
+
+
+def test_progress_retry_clears_previous_part_count():
+    events = _FULL_EVENTS + [
+        ("語音辨識", 100), ("語音辨識 第 3／8 段", 160),
+        ("轉檔", 200), ("人聲分離", 204), ("語音辨識", 280),  # 容器崩潰後重跑
+    ]
+    assert _render(events).splitlines()[-1] == "⏳ 語音辨識"
+    assert tt.progress_step_label(events) == "語音辨識"
+
+
+def test_summary_speed_rounds_before_choosing_format_and_hides_tiny_values():
+    assert "（10 倍速）" in tt.render_summary("a", 996, 100, 1, 0, "", "moss")
+    assert "⏱️ 處理時間：40 秒" in tt.render_summary("a", 1.5, 40, 1, 0, "", "moss").splitlines()
+
+
+def test_too_long_rounds_minutes_up_so_length_exceeds_limit():
+    assert "長度 4 小時 1 分，上限 4 小時。" in tt.too_long("v.ogg", 14430, 14400)
+
+
+def test_unknown_model_truncates_long_input():
+    text = tt.unknown_model("x" * 4000)
+    assert "x" * 30 + "…" in text and len(text) < 100
+
+
+def test_summary_lists_queue_wait_separately():
+    text = tt.render_summary("a", 600, 60, 3000, 2, "繁體中文", "moss", queue_sec=1200)
+    assert "⏱️ 處理時間：1 分（10 倍速）" in text.splitlines()
+    assert "⏳ 排隊：20 分" in text.splitlines()
+    assert "排隊" not in tt.render_summary("a", 600, 60, 3000, 2, "", "moss", queue_sec=9)
+

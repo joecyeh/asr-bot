@@ -7,6 +7,7 @@ Telegram 送給使用者的文字（純函式，不碰 Telegram API）。
 建議放最後一行並以 💡 開頭。
 """
 
+import math
 import re
 from html import escape
 
@@ -69,9 +70,11 @@ MODEL_UNAVAILABLE = (
 
 
 def too_long(name: str, duration_sec: float, limit_sec: float) -> str:
+    # 1 小時以上不顯示秒：分鐘無條件進位，才不會出現「長度 4 小時，上限 4 小時」
+    shown = math.ceil(duration_sec / 60) * 60 if duration_sec >= 3600 else duration_sec
     return (
         f"{title_line('⚠️', '音檔太長', name)}\n"
-        f"長度 {format_duration_zh(duration_sec)}，上限 {format_duration_zh(limit_sec)}。\n"
+        f"長度 {format_duration_zh(shown)}，上限 {format_duration_zh(limit_sec)}。\n"
         "💡 請切成較短的檔案分次上傳，或在主機上用 CLI 處理。"
     )
 
@@ -148,6 +151,8 @@ def _progress_state(events):
         unknown = None
         if current is not None and step != current:
             ends.setdefault(current, at)
+            # 換步驟就清掉段數：容器崩潰重跑時，新一輪的語音辨識不沿用上一輪的 k／n
+            part = None
         starts.setdefault(step, at)
         if detail is not None:
             details[step] = detail
@@ -217,17 +222,28 @@ def render_summary(
     speaker_count: int,
     language: str,
     engine: str,
+    queue_sec: float | None = None,
 ) -> str:
-    """完成訊息；倍速 = 音檔長度 ÷ 處理時間，兩者缺一就不寫；缺的明細整列省略。"""
+    """
+    完成訊息；缺的明細整列省略。
+
+    處理時間從輪到這一件開始算，倍速 = 音檔長度 ÷ 處理時間（兩者缺一就不寫）；
+    之前的接收與排隊另列一行，滿 10 秒才寫——混在一起的話，排隊越久倍速越難看。
+    """
     lines = [title_line("✅", "轉錄完成", name), ""]
     if duration_sec is not None:
         lines.append(f"🎧 音檔長度：{format_duration_zh(duration_sec)}")
     if elapsed_sec is not None:
         line = f"⏱️ 處理時間：{format_duration_zh(elapsed_sec)}"
-        if duration_sec is not None and elapsed_sec > 0:
-            speed = duration_sec / elapsed_sec
-            line += f"（{speed:.1f} 倍速）" if speed < 10 else f"（{round(speed)} 倍速）"
+        # 先四捨五入到一位小數再決定寫法（9.96 → 10 倍速）；不到 0.1 倍不寫
+        speed = round(duration_sec / elapsed_sec, 1) if duration_sec and elapsed_sec > 0 else 0
+        if speed >= 10:
+            line += f"（{round(speed)} 倍速）"
+        elif speed >= 0.1:
+            line += f"（{speed:.1f} 倍速）"
         lines.append(line)
+    if queue_sec is not None and queue_sec >= 10:
+        lines.append(f"⏳ 排隊：{format_duration_zh(queue_sec)}")
     lines.append(f"📝 字數：{char_count:,} 字")
     if speaker_count:
         lines.append(f"👥 語者：{speaker_count} 位")
@@ -358,7 +374,9 @@ def switch_double_failed(target: str, old: str) -> str:
 
 
 def unknown_model(name: str) -> str:
-    return f"⚠️ 沒有「{escape(name)}」這個模型\n可用：{ENGINES_TEXT}"
+    # 只帶出前 30 字：輸入接近 4096 字時，整則回覆會超過 Telegram 上限而被拒收
+    shown = name if len(name) <= 30 else name[:30] + "…"
+    return f"⚠️ 沒有「{escape(shown)}」這個模型\n可用：{ENGINES_TEXT}"
 
 
 # --- /stop ---

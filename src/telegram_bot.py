@@ -174,6 +174,7 @@ class _TranscriptionStatus:
         self._lock = asyncio.Lock()
         self._finished = False
         self.duration_sec: float | None = None
+        self.started_at: float | None = None  # 輪到這一件（進轉錄席位）的時間
         self._plan: list[str] | None = None  # None＝本機引擎
         self._events: list[tuple[str, float]] = []
 
@@ -190,6 +191,7 @@ class _TranscriptionStatus:
 
     async def begin(self, remote: bool, enable_vocal_separation: bool) -> None:
         """進入轉錄席位：遠端引擎排好步驟清單，本機引擎顯示固定文字。"""
+        self.started_at = monotonic()
         async with self._lock:
             if self._finished:
                 return
@@ -197,10 +199,12 @@ class _TranscriptionStatus:
             await _edit_transcription_status(self._message, self._render())
 
     async def stage(self, text: str) -> None:
+        # 進鎖前取時間：鎖裡可能還在等前一筆 Telegram 編輯，等待不該算進前一步的耗時
+        at = monotonic()
         async with self._lock:
             if self._finished:
                 return
-            self._events.append((text, monotonic()))
+            self._events.append((text, at))
             await _edit_transcription_status(self._message, self._render())
 
     async def finish(self, text: str) -> None:
@@ -1065,8 +1069,11 @@ async def _process_audio(
                 f.write("\n")
 
         stem = os.path.splitext(file_name)[0] if file_name else "transcript"
-        # 從開始接收算到逐字稿準備完成，包含下載、檢查、排隊與實際轉錄。
-        elapsed_sec = monotonic() - process_start
+        # 處理時間從輪到這一件算到逐字稿備妥；之前的接收、檢查與排隊另列
+        now = monotonic()
+        started = status.started_at if status.started_at is not None else process_start
+        elapsed_sec = now - started
+        queue_sec = started - process_start
         # 字數算辨識出的文字，不含時間戳與語者標籤（逐段短句時那些會佔掉一半）
         char_count = len(result.text.strip()) or len(output_text)
         speakers = {
@@ -1082,6 +1089,7 @@ async def _process_audio(
                 len(speakers),
                 lang_display,
                 _engine_display(engine_used) if engine_used else "",
+                queue_sec=queue_sec,
             )
         )
         with open(temp_output, "rb") as doc_file:
