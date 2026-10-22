@@ -335,9 +335,11 @@ def render_status(
 
 # 按鈕文字（按鈕不解析 HTML）；鍵是引擎設定值
 MODEL_BUTTON_LABELS = {
-    "firered": "FireRed · 普通話，準確度優先",
-    "breeze": "Breeze-26 · 台灣國語／台語，速度優先",
-    "modal": "MOSS · 標註說話者與時間",
+    # 依 README 引擎快照（2026-09 實測）：FireRed 最快、小聲段落最穩；Breeze 最慢；
+    # 每個引擎都有時間戳，MOSS 的特點是自己分辨說話者
+    "firered": "FireRed · 國語，最快、小聲段落最穩",
+    "breeze": "Breeze-26 · 台灣國語／台語／中英夾雜，較慢",
+    "modal": "MOSS · 自動分辨說話者",
 }
 
 

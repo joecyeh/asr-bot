@@ -1606,7 +1606,7 @@ def test_model_keyboard_marks_current_engine(monkeypatch):
     labels = [btn.text for row in tb._model_keyboard().inline_keyboard for btn in row]
 
     assert [lbl.startswith("✅ ") for lbl in labels] == [False, False, True]
-    assert labels[2] == "✅ MOSS · 標註說話者與時間"
+    assert labels[2] == "✅ MOSS · 自動分辨說話者"
 
 
 def test_cmd_status_reports_idle_released_model(monkeypatch):
@@ -2333,9 +2333,9 @@ def test_cmd_model_menu_and_switch_texts(monkeypatch):
 
     assert menu.message.replies[0] == "🤖 <b>辨識模型</b>\n目前使用：moss\n\n點按鈕切換："
     assert labels == [
-        "FireRed · 普通話，準確度優先",
-        "Breeze-26 · 台灣國語／台語，速度優先",
-        "✅ MOSS · 標註說話者與時間",
+        "FireRed · 國語，最快、小聲段落最穩",
+        "Breeze-26 · 台灣國語／台語／中英夾雜，較慢",
+        "✅ MOSS · 自動分辨說話者",
     ]
     assert switch.message.replies[0] == (
         "⏳ 正在切換到 breeze-26…\n第一次使用要下載模型，可能需要幾分鐘。"
