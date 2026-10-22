@@ -15,8 +15,8 @@ import modal
 from src.remote_contract import (
     APP_NAME,
     CACHE_MOUNT,
-    CONTAINER_MEMORY_MB,
     CACHE_VOLUME_NAME,
+    CONTAINER_MEMORY_MB,
     FUNCTION_NAME,
     MODELS_MOUNT,
     MODELS_VOLUME_NAME,

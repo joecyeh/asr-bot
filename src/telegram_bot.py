@@ -35,7 +35,13 @@ from telegram.ext import (
 from .asr_model import load_model
 from .audio_utils import cleanup_stale_temp_files, cleanup_temp_files, is_supported_audio
 from .config import AppConfig, SUPPORTED_ENGINES
-from .gpu_status import NvidiaSmiNoOutput, format_gpu_rows, format_ram_line, query_nvidia_smi
+from .gpu_status import (
+    NvidiaSmiNoOutput,
+    format_gpu_rows,
+    format_ram_line,
+    query_nvidia_smi,
+    read_meminfo_mb,
+)
 from .logger import get_logger
 from . import telegram_text as tt
 from .remote_contract import CONTAINER_MEMORY_MB, SCALEDOWN_WINDOW_SEC
@@ -662,25 +668,26 @@ def _remote_gpu_status_text(query) -> str:
     return "🖥️ GPU：未開機（不計費）"
 
 
-def _uses_remote_engine() -> bool:
-    """轉錄跑在遠端：/status 只能顯示那台的狀況，不放本機硬體。"""
-    if hasattr(_model, "remote_gpu_status"):
-        return True
-    return _config is not None and _config.asr_engine.lower() == "modal"
+def _hardware_status_texts() -> tuple[str, str]:
+    """
+    /status 的 (GPU 區塊, RAM 列)：一律是正在跑這個音檔的那台電腦。
+
+    遠端引擎時整塊來自容器（RAM 已在 GPU 區塊裡），不放 bot 主機的硬體；遠端或本機在
+    開頭只判斷一次——查遠端最久要 10 秒，期間 /model 切換會改全域，分兩次判斷會混到兩台。
+    """
+    model = _model
+    engine = _config.asr_engine.lower() if _config is not None else ""
+    remote_query = getattr(model, "remote_gpu_status", None)
+    if remote_query is not None:
+        return _remote_gpu_status_text(remote_query), ""
+    # 遠端引擎還在載入，或切換失敗後模型不可用：還不能查，也不能拿本機硬體充數
+    if engine == "modal":
+        return "🖥️ GPU：未就緒", ""
+    return _gpu_status_text(), _ram_status_text()
 
 
 def _gpu_status_text() -> str:
-    """
-    以 nvidia-smi 組出 GPU 狀態文字；無 GPU 或查詢失敗時回傳對應說明。
-
-    遠端引擎改查遠端 GPU：本機顯卡沒在跑轉錄，顯示它只會誤導。
-    """
-    remote_query = getattr(_model, "remote_gpu_status", None)
-    if remote_query is not None:
-        return _remote_gpu_status_text(remote_query)
-    # 遠端引擎還在載入，或切換失敗後模型不可用：還不能查，也不能拿本機顯卡充數
-    if _uses_remote_engine():
-        return "🖥️ GPU：未就緒"
+    """以本機 nvidia-smi 組出 GPU 狀態文字；無 GPU 或查詢失敗時回傳對應說明。"""
     try:
         return format_gpu_rows(query_nvidia_smi(timeout_sec=15))
     except FileNotFoundError:
@@ -694,13 +701,7 @@ def _gpu_status_text() -> str:
 def _ram_status_text() -> str:
     """讀 /proc/meminfo 組出主機 RAM 狀態文字；失敗時回傳空字串。"""
     try:
-        info = {}
-        with open("/proc/meminfo", encoding="utf-8") as f:
-            for line in f:
-                key, _, rest = line.partition(":")
-                info[key] = int(rest.strip().split()[0])  # kB
-        total_mb = info["MemTotal"] / 1024
-        return format_ram_line(total_mb - info["MemAvailable"] / 1024, total_mb)
+        return format_ram_line(*read_meminfo_mb())
     except Exception:
         return ""
 
@@ -710,10 +711,8 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if await _reject_if_unauthorized(update):
         return
 
-    # 查詢丟 worker thread，不卡 event loop。/status 看的是跑這個音檔的電腦：
-    # 遠端引擎的 RAM 已在 GPU 區塊裡（容器的），不放 bot 主機的
-    gpu_text = await asyncio.to_thread(_gpu_status_text)
-    ram_text = "" if _uses_remote_engine() else await asyncio.to_thread(_ram_status_text)
+    # 查詢丟 worker thread，不卡 event loop；GPU 與 RAM 一次決定，見 _hardware_status_texts
+    gpu_text, ram_text = await asyncio.to_thread(_hardware_status_texts)
 
     engine = _config.asr_engine if _config else "(未知)"
     active_name = _active_transcription_name
