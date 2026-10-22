@@ -1289,3 +1289,10 @@ def test_gpu_status_query_failure_is_raised(modal_credentials):
 
     with pytest.raises(ConnectionError):
         _engine(backend).remote_gpu_status()
+
+
+def test_upload_size_switches_to_mb_when_kb_would_reach_1024():
+    from src.modal_remote import _format_size
+
+    assert _format_size(38_000) == "38 KB"
+    assert _format_size(1_048_575) == "1 MB"

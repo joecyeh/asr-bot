@@ -70,8 +70,9 @@ MODEL_UNAVAILABLE = (
 
 
 def too_long(name: str, duration_sec: float, limit_sec: float) -> str:
-    # 1 小時以上不顯示秒：分鐘無條件進位，才不會出現「長度 4 小時，上限 4 小時」
-    shown = math.ceil(duration_sec / 60) * 60 if duration_sec >= 3600 else duration_sec
+    # 長度無條件進位到顯示精度（1 小時以上到分、以下到秒），
+    # 才不會出現「長度 4 小時，上限 4 小時」這種看不出超過的寫法
+    shown = math.ceil(duration_sec / 60) * 60 if duration_sec >= 3600 else math.ceil(duration_sec)
     return (
         f"{title_line('⚠️', '音檔太長', name)}\n"
         f"長度 {format_duration_zh(shown)}，上限 {format_duration_zh(limit_sec)}。\n"
@@ -156,7 +157,8 @@ def _progress_state(events):
         starts.setdefault(step, at)
         if detail is not None:
             details[step] = detail
-        if k_n is not None:
+        if step == _STEP_ASR:
+            # 不帶段數的「語音辨識」也覆寫：重跑時輪詢可能漏掉前兩步，直接看到新一輪的開頭
             part = k_n
         current = step
     return starts, ends, details, part, current, unknown

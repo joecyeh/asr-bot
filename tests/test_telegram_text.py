@@ -281,3 +281,12 @@ def test_summary_lists_queue_wait_separately():
     assert "⏳ 排隊：20 分" in text.splitlines()
     assert "排隊" not in tt.render_summary("a", 600, 60, 3000, 2, "", "moss", queue_sec=9)
 
+
+def test_too_long_rounds_seconds_up_below_an_hour():
+    assert "長度 30 分 1 秒，上限 30 分。" in tt.too_long("v.ogg", 1800.4, 1800)
+
+
+def test_plain_recognition_event_clears_part_count():
+    events = [("語音辨識", 0), ("語音辨識 第 3／8 段", 5), ("語音辨識", 9)]  # 重跑時輪詢漏掉前兩步
+    assert _render(events).splitlines()[-1] == "⏳ 語音辨識"
+    assert tt.progress_step_label(events) == "語音辨識"
