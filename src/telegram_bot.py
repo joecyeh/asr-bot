@@ -717,7 +717,7 @@ def _gpu_status_text() -> str:
     if remote_query is not None:
         return _remote_gpu_status_text(remote_query)
     # 遠端引擎還在載入，或切換失敗後模型不可用：還不能查，也不能拿本機顯卡充數
-    if _config is not None and _config.asr_engine == "modal":
+    if _config is not None and _config.asr_engine.lower() == "modal":
         return "🖥️ GPU：未就緒"
     try:
         return format_gpu_rows(query_nvidia_smi(timeout_sec=15))
