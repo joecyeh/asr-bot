@@ -358,7 +358,8 @@ bot set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` in `.env` (copy `token_id` /
   model, VRAM, utilisation and temperature (the container refreshes it every
   15 seconds, with an "updated N seconds ago" note); right after submission it
   shows "starting"; when idle it shows "standing by (shuts down after 2 idle
-  minutes)" or "off (not billed)" depending on whether a container is still up.
+  minutes)" or "off (not billed)" depending on whether a container is still up,
+  and "not ready" while the engine is still loading after a switch.
 - **Cleanup**: uploads are deleted when a job ends; leftovers from a killed bot
   are swept at startup and by the daily cleanup once older than 24 hours.
 
