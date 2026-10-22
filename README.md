@@ -334,7 +334,7 @@ uv pip install --python .venv/bin/python -r requirements.txt
 # 2. Build the image and deploy (the first build takes tens of minutes),
 #    then download the weights into a Volume (one-off)
 .venv/bin/modal deploy modal_app.py
-.venv/bin/modal run modal_app.py::download_weights
+.venv/bin/modal run modal_weights.py
 ```
 
 The Docker container does not mount `~/.modal.toml`, so for the containerised
@@ -389,6 +389,7 @@ behaviour (decode speed, VRAM, multi-file residency) is covered by the tools in
 .
 ├── main.py                     # CLI / Bot entry point
 ├── modal_app.py                # Modal cloud transcription: image, Volumes, GPU function
+├── modal_weights.py            # One-off: download weights into the Modal Volume (modal run)
 ├── sidecar/
 │   ├── firered_server.py       # FireRed persistent HTTP server
 │   ├── moss_server.py          # MOSS-Transcribe-Diarize persistent HTTP server

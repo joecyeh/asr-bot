@@ -1,8 +1,8 @@
 """
 Modal App：在雲端 GPU 跑 asr_bot 的 MOSS 轉錄管線（ASR_ENGINE=modal 的遠端）。
 
-    modal deploy modal_app.py                    # 建映像並部署（首次約數十分鐘）
-    modal run modal_app.py::download_weights     # 一次性：下載權重到 models Volume
+    modal deploy modal_app.py      # 建映像並部署（首次約數十分鐘）
+    modal run modal_weights.py     # 一次性：下載權重到 models Volume（另一個 app，不部署）
 
 環境照 README 的 uv 指令建在 /root/asr_bot/envs/ 下，讓 src/config.py 由檔案位置
 推導的 envs/ 預設路徑原樣成立；程式碼以執行期掛載帶入，改程式不必重建映像。
@@ -157,25 +157,3 @@ def transcribe_job(job_id: str, audio_path: str, settings: dict) -> dict:
         # run_job 之外的失敗（匯入、取 GPU 名稱）也轉成內建 RuntimeError，
         # 客戶端才會當成遠端失敗，而不是連線抖動一直重試
         raise RuntimeError(f"{type(exc).__name__}: {exc}") from exc
-
-
-@app.function(volumes={MODELS_MOUNT: models_volume}, timeout=3600)
-def download_weights_remote() -> None:
-    """下載 MOSS 與 Demucs（htdemucs_ft vocals specialist）權重到 models Volume。"""
-    import subprocess
-
-    from huggingface_hub import snapshot_download
-
-    snapshot_download("OpenMOSS-Team/MOSS-Transcribe-Diarize", local_dir=MOSS_WEIGHTS)
-    # Demucs 依 TORCH_HOME（映像環境變數，指向 models Volume）存放 checkpoint
-    subprocess.run(
-        [DIAR_PY, "-c", "from demucs.pretrained import get_model; get_model('04573f0d')"],
-        check=True,
-    )
-    models_volume.commit()
-
-
-@app.local_entrypoint()
-def download_weights() -> None:
-    # 本機入口拿不到映像內的 venv_diar，也碰不到 Volume，下載一定要在遠端做
-    download_weights_remote.remote()
