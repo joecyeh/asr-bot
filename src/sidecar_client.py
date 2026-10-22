@@ -50,8 +50,8 @@ class SidecarModel(ASRModelBase):
         self._proc: subprocess.Popen | None = None
         self._log_handle = None
         if config.enable_vocal_separation:
-            # Demucs 開始前一定會 close()；延後載入避免啟動時先載一次，
-            # 尚未推論就卸載，再於前處理結束後重載。
+            # Demucs 開始前一定會讓出 GPU（MOSS 走 /release，其餘 close()）；
+            # 延後載入避免啟動時先載一次，尚未推論就卸載，再於前處理結束後重載。
             self._check_prerequisites()
             self._logger.info(
                 f"{self._display_name} 將在人聲增強完成、首次轉錄時載入"

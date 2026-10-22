@@ -10,7 +10,7 @@ bot 主行程（Python 3.10）透過 localhost HTTP 呼叫轉錄。
       --port 8082 --code-dir <FireRedASR2S/fireredasr2s> --model-dir <權重目錄>
 
 介面：
-  GET  /health              → {"status": "ok", "device": "cuda:0"}
+  GET  /health              → {"status": "ok"|"loading", "device", "pid"}
   POST /transcribe {"path"} → {"text": "<原始輸出（簡體）>"}
 """
 
