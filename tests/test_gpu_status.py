@@ -48,3 +48,8 @@ def test_query_nvidia_smi_raises_on_empty_output(monkeypatch):
     )
     with pytest.raises(gpu_status.NvidiaSmiNoOutput):
         gpu_status.query_nvidia_smi(timeout_sec=7)
+
+
+def test_format_gpu_rows_escapes_the_name_for_html():
+    text = gpu_status.format_gpu_rows("GPU <x> & co, 1024, 2048, 1, 2")
+    assert "GPU &lt;x&gt; &amp; co" in text
