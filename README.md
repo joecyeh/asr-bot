@@ -19,31 +19,43 @@ used from the command line or as a Telegram Bot.
 - **Isolated sidecar**: the tested FireRed environment uses Python 3.11 and torch 2.7.1, while the main application uses Python 3.10 and torch 2.6.0; the bot calls the model over localhost HTTP
 - **Vocal enhancement (optional)**: Demucs estimates the vocal stem, then mixes it with the original signal (80% vocals + 20% original by default) to reduce separation artifacts
 - **Speaker labels (optional)**: pyannote community-1 exclusive diarization is used to reconcile speaker segments with transcript chunks; adjacent same-speaker micro-segments are merged automatically
-- **MOSS-Transcribe-Diarize engine (optional)**: [OpenMOSS's 0.9B model](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) produces transcript, speaker labels, and timestamps in a single pass; long recordings are windowed at silence with overlapping windows so speaker numbers stay consistent across the file, and `/stop` interrupts a running window at the next token
+- **MOSS-Transcribe-Diarize engine (optional)**: [OpenMOSS's 0.9B model](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) produces transcript, speaker labels, and timestamps in a single pass; long recordings are windowed at silence with overlapping windows so speaker numbers stay consistent across the file, and `/stop` interrupts a running window at the next cancel checkpoint (every token on the `hf` path, every 16 tokens on `fast`) instead of waiting for the window to finish
 - **VAD pre-processing**: Silero VAD performs silence-based segmentation with a tunable threshold and splits overlong speech near silence
 - **Robustness**: repetitive-hallucination filtering, retry with the original or normalized audio, explicit markers for unrecognized segments, and lifecycle-based temporary-file cleanup
 - **Telegram Bot**: optional self-hosted Bot API, user whitelist, FIFO processing queue, `/status` for GPU/RAM, and transcript delivery as `.txt` files with duration and processing-time statistics
 
 ---
 
-## 📊 Model Selection Snapshot
+## 📊 Engine Snapshot
 
-In July 2026, three engines were evaluated on 3 hours 21 minutes of private
-Taiwan Mandarin recordings using the same 2,041 Silero VAD segments. The test
-ran on an RTX 4060 8GB.
+Re-measured in September 2026 with the engines this repository ships today, on
+3 hours 21 minutes of private Taiwan Mandarin recordings (three files, two
+speakers). FireRed and Breeze receive the same 2,041 Silero VAD segments through
+the bot's own engine classes; MOSS transcribes each whole file through its own
+600 s windowing. RTX 4060 8 GB on WSL2, vocal enhancement off, model load and a
+one-segment warm-up excluded.
 
-| Engine | ASR time | RTF ↓ | Segments with non-empty output | Peak allocated VRAM |
-|--------|---------:|----:|-------------------------------:|--------------------:|
-| Breeze-ASR-25 | 53:39 | 0.267 | 100.0% | 4.73GB |
-| SenseVoice-Small | 1:13 | 0.006 | 100.0% | 1.03GB |
-| **FireRedASR2-AED** | **5:42** | **0.028** | **90.6%** | **2.78GB** |
+| Engine | ASR time | RTF ↓ | Output | Peak GPU memory |
+|--------|---------:|----:|-------:|----------------:|
+| **FireRedASR2-AED** (sidecar, one segment per request) | **9:43** | **0.048** | **90.5% of segments non-empty** | **2.69 GB** |
+| Breeze-ASR-26 (CTranslate2 fp16, beam 5) | 47:28 | 0.236 | 100% of segments non-empty | 4.36 GB |
+| MOSS-Transcribe-Diarize (600 s windows, `fast` decode) | 29:17 † | 0.146 † | 4,855 speaker-labelled segments | 6.02 GB |
 
-FireRed was selected because sampled side-by-side review found the most
-plausible Chinese output and the fewest obvious hallucinations on quiet or
-ambiguous segments. This was a qualitative private-data evaluation without a
-reference transcript, so CER/WER was not calculated and the result is not
-independently reproducible. Non-empty output rate is not an accuracy metric.
-RTF excludes model loading and optional pre-processing.
+† Excludes a 30-minute stall in one window: total GPU usage reached the card's
+limit and WSL2 spilled to system memory instead of raising CUDA OOM; the
+request timed out and the retry took 115 s. Measured wall time was 59:23.
+The sidecar now caps its allocator (`MOSS_VRAM_MARGIN_MIB`) so this becomes a
+clean OOM and window-halving retry; see
+[docs/performance-notes.md](docs/performance-notes.md).
+
+FireRed stays the default engine: the July 2026 side-by-side review found the
+most plausible Chinese output and the fewest obvious hallucinations on quiet or
+ambiguous segments, and it is by far the cheapest. MOSS is the engine to pick
+when speaker labels and timestamps in one pass matter more than speed and VRAM.
+This is a private-data evaluation without a reference transcript, so CER/WER
+was not calculated and the result is not independently reproducible; non-empty
+output rate is not an accuracy metric. The tool is
+[`scripts/benchmark_engines.py`](scripts/README.md).
 
 ---
 
@@ -54,9 +66,13 @@ flowchart TD
     Audio(["Audio file (m4a/mp3/ogg/...)"]) --> Wav["Convert to WAV"]
     Wav --> CheckSep{"Vocal enhancement enabled?"}
     CheckSep -- "yes" --> Demucs["Demucs: 80% vocals + 20% original (default)"]
-    CheckSep -- "no" --> CheckDia
-    Demucs --> CheckDia{"Speaker labels enabled?"}
+    CheckSep -- "no" --> CheckSelf
+    Demucs --> CheckSelf{"Engine diarizes on its own? (MOSS)"}
 
+    CheckSelf -- "yes" --> Moss["Window at VAD silences (≤MOSS_WINDOW_SEC, 30s overlap)"]
+    Moss --> OutDia
+
+    CheckSelf -- "no" --> CheckDia{"Speaker labels enabled?"}
     CheckDia -- "yes" --> Dia["pyannote community-1 exclusive diarization"]
     Dia --> Merge["Merge adjacent same-speaker segments (≤0.35s gap, ≤20s)"]
     Merge --> DiaASR["Transcribe each speaker segment"]
@@ -195,6 +211,19 @@ On an RTX 4060 the FA2 path decoded 20–30% slower than `sdpa` at the same peak
 VRAM (5-minute window: 36 vs 50 tokens/s; 20-minute window: 22 vs 27), so
 `MOSS_ATTN` defaults to `sdpa` and FA2 is opt-in.
 
+flash-attn is, however, what the default decode path uses. `MOSS_DECODE`
+selects how the sidecar generates tokens:
+
+| Value | What it does | When to use |
+|---|---|---|
+| `fast` (default) | Custom decode loop: flash-attn KV-cache kernel + CUDA graphs. About 2× faster generation on a 600s window (10-minute file end-to-end 264s → 128s on an RTX 4060). Needs CUDA and flash-attn; falls back to `hf` automatically if either is missing. Output is ~99% identical to `hf`; the differences are near-tie word choices, and the same input can differ slightly across processes. | Everyday use |
+| `hf` | Plain `transformers` `generate()`. Bit-for-bit reproducible, about half the speed. | Comparing outputs, debugging odd `fast` results, or saving VRAM |
+
+The MOSS sidecar stays resident between files. When Demucs vocal enhancement is
+enabled it drops its preallocated cache and compiled graphs instead of exiting
+(the weights stay on the GPU), so the second file onward skips the process
+restart and the model reload.
+
 How MOSS is used here: the whole file is windowed at Silero VAD silences into
 chunks of at most `MOSS_WINDOW_SEC` (default 600s; peak VRAM ≈ 3GB, ≈ 4.6GB
 at 1200s). Adjacent windows overlap by 30s and the per-window `[S01]`/`[S02]`
@@ -218,6 +247,7 @@ as needed:
 - Set `HF_TOKEN` and `ENABLE_SPEAKER_LABELS=true` to enable speaker labels in Bot mode. CLI users can instead pass `--speaker-labels`.
 - Set `ENABLE_VOCAL_SEPARATION=true` to enable Demucs-based vocal enhancement.
 - Set `ASR_ENGINE=moss` (or switch at runtime with `/model moss`) to use MOSS; it needs no `HF_TOKEN`.
+- `MOSS_DECODE=fast|hf` picks the MOSS decode path (see section 4); `MOSS_WINDOW_SEC`, `MOSS_ATTN` and `MOSS_VRAM_MARGIN_MIB` (allocator cap so that running out of VRAM on WSL2 raises a clean OOM and halves the window instead of stalling) are documented in `.env.example`.
 
 ### 6. Usage
 
@@ -263,6 +293,8 @@ time: their polling loops will compete for updates.
 | `/start` | Welcome message and feature overview |
 | `/help` | Usage instructions |
 | `/status` | Current file, queue, GPU, RAM, and model status |
+| `/model` | Show the current engine, or switch it (buttons, or `/model firered\|breeze\|moss`) |
+| `/stop` | Stop a transcription (buttons, or `/stop all`) |
 
 ### Self-hosted Telegram Bot API
 
@@ -282,6 +314,20 @@ docker compose up -d telegram-bot-api
 Before switching from the cloud API to a local server, call `logOut` as
 described in the official documentation. After switching back, the cloud API
 has a 10-minute login wait.
+
+---
+
+## 🧪 Development
+
+```bash
+.venv/bin/python -m pytest -q      # unit tests; CPU only, no GPU or weights required
+```
+
+The tests stub the sidecars and the Telegram API, so they run in a few seconds
+and the same suite runs in GitHub Actions on every push and pull request. GPU
+behaviour (decode speed, VRAM, multi-file residency) is covered by the tools in
+[`scripts/`](scripts/README.md); their findings are collected in
+[`docs/performance-notes.md`](docs/performance-notes.md).
 
 ---
 
@@ -309,11 +355,21 @@ has a 10-minute login wait.
 │   ├── config.py               # Configuration loading and validation
 │   ├── logger.py               # Logging
 │   └── telegram_bot.py         # Telegram Bot
-├── tests/                      # pytest tests
+├── tests/                      # pytest unit tests (CPU only, no model weights needed)
+├── scripts/                    # Benchmark tools (see scripts/README.md)
+├── docs/
+│   ├── performance-notes.md    # Where the time goes and what was changed (zh-TW, EN summary)
+│   └── research/               # Preprocessing and model-selection research (zh-TW)
+├── .github/workflows/ci.yml    # Unit tests on push / pull request
 ├── Dockerfile                  # Thin WSL2/Linux runtime image
 ├── docker-compose.yml          # Local Telegram API + ASR bot
 └── requirements.txt            # Main-environment dependencies
 ```
+
+Not in the repository: `envs/` (isolated Python environments and model
+weights), `data/` (your recordings, transcripts and benchmark output) and
+`.env`. `.gitignore` also excludes every audio format and `transcript*.txt`
+so a private recording cannot be committed by accident.
 
 ---
 

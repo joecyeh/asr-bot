@@ -45,7 +45,7 @@ class AppConfig:
     # 自架 server 的共享檔案目錄（主機側路徑，對應容器內 /var/lib/telegram-bot-api）
     telegram_local_dir: str = ""
 
-    # ASR 引擎（僅 firered；見 SUPPORTED_ENGINES 註解）
+    # ASR 引擎（firered / breeze / moss；見 SUPPORTED_ENGINES 註解）
     asr_engine: str = "firered"
     enable_timestamps: bool = True
 
@@ -60,7 +60,7 @@ class AppConfig:
     firered_model_dir: str = f"{_FIRERED_BASE}/pretrained_models/FireRedASR2-AED"
     firered_port: int = 8082
     # Bot 閒置多久後關閉 sidecar 釋放 VRAM；0 = 永不自動釋放
-    # （對 breeze 引擎同樣生效：閒置時釋放 CT2 模型）
+    # （所有引擎皆生效：firered / moss 關 sidecar，breeze 釋放 CT2 模型）
     firered_idle_timeout_sec: float = 1200.0
 
     # Breeze-ASR-26 CT2 設定（faster-whisper；HF repo id 或本地路徑，
@@ -81,10 +81,20 @@ class AppConfig:
     moss_window_sec: float = 600.0
     # attention 實作：sdpa / flash_attention_2 / auto（裝了 flash-attn 就用 FA2）。
     # RTX 4060 實測 FA2 解碼比 sdpa 慢 20-30%（5 分鐘窗 36 vs 50 token/s、
-    # 20 分鐘窗 22 vs 27）、VRAM 峰值相同，故預設 sdpa
+    # 20 分鐘窗 22 vs 27）、VRAM 峰值相同，故預設 sdpa。上述為 hf 解碼路徑實測；
+    # moss_decode=fast 時語言模型改走自寫的 flash kvcache，本設定只影響 Whisper 編碼器
     moss_attn: str = "sdpa"
-    # 解碼路徑：hf = transformers generate()；fast = 自寫迴圈（flash kvcache + CUDA graph，快約 2 倍，輸出非位元相同）
+    # MOSS 解碼路徑（環境變數 MOSS_DECODE），可選值：
+    #   fast（預設）：sidecar 自寫的解碼迴圈（flash-attn kvcache kernel + CUDA graph）。
+    #       600 秒視窗生成約 2 倍快，10 分鐘檔本機端到端 264→128 秒。需要 CUDA 與 flash-attn，
+    #       缺任一者 sidecar 自動退回 hf。輸出與 hf 文字相似度約 99%，差異為近乎平手的用字
+    #       （和／跟、語助詞有無），同一輸入跨行程可能有極少量差異。
+    #   hf：transformers generate()。輸出位元固定、可完全重現，速度約慢一倍。
+    #       需要對照結果、懷疑 fast 輸出異常、或想省 VRAM 時切回 hf。
     moss_decode: str = "fast"
+    # sidecar 啟動時把 torch 配置器上限設為「整卡剩餘顯存 − 此額度（MiB）」。WSL2 下顯存用完
+    # 不會報 OOM 而是溢到系統記憶體停擺；有上限才會走 OOM→視窗減半重試。0 = 不設上限
+    moss_vram_margin_mib: int = 512
 
     # 人聲增強前處理（使用 Demucs，於 venv_diar 子行程執行）：
     # 從吵雜背景抽出人聲 stem 再送 VAD/ASR，改善小聲＋噪音情境
@@ -208,6 +218,8 @@ def _validate_config(config: "AppConfig") -> None:
             f"MOSS_ATTN 必須是 {' / '.join(MOSS_ATTN_CHOICES)} 其中之一，"
             f"目前為：{config.moss_attn!r}"
         )
+    if config.moss_vram_margin_mib < 0:
+        raise ValueError(f"MOSS_VRAM_MARGIN_MIB 不可為負數，目前為：{config.moss_vram_margin_mib}")
     if config.moss_decode not in MOSS_DECODE_CHOICES:
         raise ValueError(
             f"MOSS_DECODE 必須是 {' / '.join(MOSS_DECODE_CHOICES)} 其中之一，"
@@ -258,6 +270,7 @@ def load_config() -> AppConfig:
         moss_window_sec=_env_float("MOSS_WINDOW_SEC", "600"),
         moss_attn=os.getenv("MOSS_ATTN", "sdpa").strip().lower(),
         moss_decode=os.getenv("MOSS_DECODE", "fast").strip().lower(),
+        moss_vram_margin_mib=int(os.getenv("MOSS_VRAM_MARGIN_MIB", "512")),
         enable_vocal_separation=os.getenv("ENABLE_VOCAL_SEPARATION", "false").lower() == "true",
         demucs_model=os.getenv("DEMUCS_MODEL", "04573f0d"),
         vocal_mix_ratio=_env_float("VOCAL_MIX_RATIO", "0.8"),
