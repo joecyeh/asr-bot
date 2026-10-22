@@ -334,21 +334,33 @@ def render_status(
 # --- /model ---
 
 # 按鈕文字（按鈕不解析 HTML）；鍵是引擎設定值
+# 按鈕只放名稱、排成一列：按鈕置中又是比例字型，長短不一的說明放在按鈕上很難看
 MODEL_BUTTON_LABELS = {
-    # 依 README 引擎快照（2026-09 實測）：FireRed 最快、小聲段落最穩；Breeze 最慢；
-    # 每個引擎都有時間戳，MOSS 的特點是自己分辨說話者
-    "firered": "FireRed · 國語，最快、小聲段落最穩",
-    "breeze": "Breeze-26 · 台灣國語／台語／中英夾雜，較慢",
-    "modal": "MOSS · 自動分辨說話者",
+    "firered": "FireRed",
+    "breeze": "Breeze-26",
+    "modal": "MOSS",
 }
 
+# 說明放在選單本文（靠左對齊）。依 README 引擎快照（2026-09 實測）：FireRed 最快、
+# 小聲段落最穩；Breeze 最慢；每個引擎都有時間戳，MOSS 的特點是自己分辨說話者
+MODEL_DESCRIPTIONS = {
+    "firered": "國語，最快、小聲段落最穩",
+    "breeze": "台灣國語／台語／中英夾雜，較慢",
+    "modal": "自動分辨說話者",
+}
 
 # 只講實用、不說「最準」：沒有標準逐字稿算過錯字率，本機抽樣時小聲段落反而是 FireRed 最穩
-MODEL_ADVICE = "💡 一般建議用 MOSS：會分辨說話者，適合多人對話；錄音很小聲時可以試試 FireRed。"
+MODEL_ADVICE = "💡 一般建議用 MOSS，適合多人對話；錄音很小聲時可以試試 FireRed。"
 
 
 def model_menu(engine: str) -> str:
-    return f"{title_line('🤖', '辨識模型')}\n目前使用：{engine}\n{MODEL_ADVICE}\n\n點按鈕切換："
+    models = "\n".join(
+        f"• <b>{MODEL_BUTTON_LABELS[key]}</b>：{MODEL_DESCRIPTIONS[key]}" for key in MODEL_BUTTON_LABELS
+    )
+    return (
+        f"{title_line('🤖', '辨識模型')}\n目前使用：{engine}\n\n"
+        f"{models}\n{MODEL_ADVICE}\n\n點按鈕切換："
+    )
 
 
 def switching(engine: str) -> str:
