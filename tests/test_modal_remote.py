@@ -513,7 +513,7 @@ def test_progress_reports_upload_wait_then_only_changed_stages(modal_credentials
 
     _engine(backend).transcribe_remote(audio, on_progress=stages.append)
 
-    assert stages[0].startswith("上傳中")
+    assert stages[0] == "上傳中（1 KB）"  # 300 bytes：不到 1 MB 用 KB，無條件進位
     assert stages[1] == "等待 GPU 啟動"
     assert stages[2:] == ["人聲分離", "語音辨識 第 1／8 段"]
 

@@ -7,6 +7,7 @@ Modal 雲端轉錄引擎（ASR_ENGINE=modal）。
 測試以假後端替換。
 """
 
+import math
 import os
 import subprocess
 import threading
@@ -33,6 +34,13 @@ _MAX_POLL_FAILURES = 5
 _MIN_JOB_TIME_LIMIT_SEC = 20 * 60
 # 與本機 cleanup_stale_temp_files 的每日清理門檻一致
 _STALE_UPLOAD_HOURS = 24.0
+
+
+def _format_size(size_bytes: int) -> str:
+    """上傳階段的檔案大小：不到 1 MB 用 KB（無條件進位），語音訊息才不會顯示 0 MB。"""
+    if size_bytes < 1024 * 1024:
+        return f"{max(1, math.ceil(size_bytes / 1024))} KB"
+    return f"{size_bytes / 1024 / 1024:.0f} MB"
 
 
 def _pipeline_settings(config: AppConfig) -> dict:
@@ -364,7 +372,7 @@ class RemoteTranscriber(ASRModelBase):
         report = _StageReporter(on_progress, self._logger)
         handle = None
         try:
-            report(f"上傳中（{os.path.getsize(file_path) / 1024 / 1024:.0f} MB）")
+            report(f"上傳中（{_format_size(os.path.getsize(file_path))}）")
             self._backend.upload(file_path, remote_path)
             # 查長度（ffprobe 最多 30 秒）要在取消檢查之前，期間按的 /stop 才擋得住提交
             limit_sec = self._job_time_limit_sec(file_path)
