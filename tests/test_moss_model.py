@@ -249,6 +249,17 @@ def test_transcribe_long_merges_windows_and_reconciles_speakers(monkeypatch):
     assert [s.start_time for s in result] == sorted(s.start_time for s in result)
 
 
+def test_transcribe_long_reports_each_window_to_progress_callback(monkeypatch):
+    speech = [SpeechSegment(i * 22.0, i * 22.0 + 20.0) for i in range(6)]  # ~130s
+    model = _make_long_model(monkeypatch, speech, total_sec=135.0, window_sec=100.0)
+    model._transcribe_window = lambda wav_path, start, end, cancel_event: []
+    stages = []
+
+    model.transcribe_long("dummy.wav", on_progress=stages.append)
+
+    assert stages == ["MOSS 視窗 1/2", "MOSS 視窗 2/2"]
+
+
 def test_transcribe_long_halves_window_on_oom_and_continues(monkeypatch):
     speech = [SpeechSegment(i * 22.0, i * 22.0 + 20.0) for i in range(6)]
     model = _make_long_model(monkeypatch, speech, total_sec=135.0, window_sec=200.0)

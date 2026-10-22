@@ -40,6 +40,16 @@ class TranscriptResult:
     time_stamps: Optional[list] = None
 
 
+def _report_progress(on_progress, text: str, logger) -> None:
+    """回報目前階段；回呼失敗只記警告，不影響轉錄。沒給回呼時不動作。"""
+    if on_progress is None:
+        return
+    try:
+        on_progress(text)
+    except Exception as e:
+        logger.warning(f"進度回呼失敗（不影響轉錄）：{e}")
+
+
 def _format_time(seconds: float) -> str:
     """
     將秒數格式化為 MM:SS 或 HH:MM:SS。
@@ -330,6 +340,7 @@ def transcribe_file(
     file_path: str,
     config: AppConfig,
     cancel_event=None,
+    on_progress=None,
 ) -> TranscriptResult:
     """
     轉錄音訊檔案。
@@ -344,14 +355,23 @@ def transcribe_file(
         config: 應用程式設定。
         cancel_event: 選配的 threading.Event；設起後在下一個檢查點
             （前處理階段邊界／逐段轉錄之間）拋 TranscriptionCancelled。
+        on_progress: 選配的進度回呼 on_progress(text)，進入轉檔、人聲分離、
+            語音辨識階段時各呼叫一次（遠端容器用它回報階段）；例外會被吞掉。
 
     Returns:
         TranscriptResult: 轉錄結果。
     """
+    # 遠端引擎（Modal）：原始檔整檔交出去，轉檔與前處理都在雲端做
+    if hasattr(model, "transcribe_remote"):
+        return model.transcribe_remote(
+            file_path, cancel_event=cancel_event, on_progress=on_progress
+        )
+
     logger = get_logger(__name__, config.log_level)
 
     # 1. 轉換音訊格式（人聲分離開啟時，Demucs 用的 44.1k 高品質中繼檔並行產生）
     logger.info(f"開始處理音訊檔案：{file_path}")
+    _report_progress(on_progress, "轉檔", logger)
     started = time.perf_counter()
     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="asr-prep")
     hq_future = None
@@ -401,6 +421,7 @@ def transcribe_file(
             from .audio_utils import separate_vocals
 
             logger.info("正在執行人聲分離（Demucs）...")
+            _report_progress(on_progress, "人聲分離", logger)
             separation_started = time.perf_counter()
             orig_vad_future = None
             try:
@@ -474,11 +495,13 @@ def transcribe_file(
         _check_cancelled(cancel_event)
 
         # 2. 選擇轉錄策略
+        _report_progress(on_progress, "語音辨識", logger)
         if hasattr(model, "transcribe_long"):
             # 自帶切段與語者分離的引擎（MOSS）：整檔交給引擎，
             # 不走 VAD／pyannote 路徑；語者標籤一律輸出
             return _transcribe_self_diarizing(
-                model, asr_wav, config, cancel_event, speech=speech
+                model, asr_wav, config, cancel_event, speech=speech,
+                on_progress=on_progress,
             )
 
         if config.enable_speaker_labels:
@@ -535,14 +558,26 @@ def _transcribe_self_diarizing(
     config: AppConfig,
     cancel_event=None,
     speech=None,
+    on_progress=None,
 ) -> TranscriptResult:
     """引擎自帶語者分離（MOSS）：整檔轉錄後直接組出帶語者標籤的逐字稿。"""
     logger = get_logger(__name__, config.log_level)
 
     logger.info("正在執行語音辨識（引擎內建語者分離）...")
     segments: list[ASRSegment] = model.transcribe_long(
-        wav_path, cancel_event=cancel_event, speech=speech
+        wav_path, cancel_event=cancel_event, speech=speech, on_progress=on_progress
     )
+    return result_from_segments(segments, config)
+
+
+def result_from_segments(segments: list[ASRSegment], config: AppConfig) -> TranscriptResult:
+    """
+    帶語者標籤的段落組成逐字稿（本機 MOSS 與遠端引擎共用）。
+
+    時間區間是否輸出依 config.enable_timestamps；語者標籤一律輸出。
+    沒有段落時回空結果。
+    """
+    logger = get_logger(__name__, config.log_level)
     if not segments:
         logger.warning("模型未回傳任何段落")
         return TranscriptResult()
