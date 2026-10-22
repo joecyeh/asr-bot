@@ -11,6 +11,7 @@ from src.asr_model import load_model
 from src.config import AppConfig
 from src.modal_remote import (
     RemoteAuthError,
+    RemoteCallTimeout,
     RemoteConnectionError,
     RemoteNotDeployedError,
     RemoteTranscriber,
@@ -76,6 +77,11 @@ class _FakeBackend:
         self.cleared = []
         self.listing = []  # (path, mtime)
         self.list_error = None
+        self.gpu_snapshots = {}  # job_id -> {"csv", "at"}
+        self.snapshot_reads = []
+        self.containers = 0
+        self.container_queries = 0
+        self.container_error = None
 
     def verify_deployed(self):
         self.verify_calls += 1
@@ -106,6 +112,16 @@ class _FakeBackend:
         if self.list_error is not None:
             raise self.list_error
         return list(self.listing)
+
+    def read_gpu_snapshot(self, job_id):
+        self.snapshot_reads.append(job_id)
+        return self.gpu_snapshots.get(job_id)
+
+    def container_count(self):
+        self.container_queries += 1
+        if self.container_error is not None:
+            raise self.container_error
+        return self.containers
 
 
 class _FakeClock:
@@ -492,14 +508,14 @@ def test_ctrl_c_cancels_remote_cleans_up_and_reraises(modal_credentials, audio):
 def test_progress_reports_upload_wait_then_only_changed_stages(modal_credentials, audio):
     backend = _FakeBackend()
     backend.poll_script = [PENDING, PENDING, PENDING, _two_segments()]
-    backend.progress_script = ["人聲分離", "人聲分離", "MOSS 視窗 1/8"]
+    backend.progress_script = ["人聲分離", "人聲分離", "語音辨識 第 1／8 段"]
     stages = []
 
     _engine(backend).transcribe_remote(audio, on_progress=stages.append)
 
     assert stages[0].startswith("上傳中")
-    assert stages[1].startswith("等待雲端")
-    assert stages[2:] == ["人聲分離", "MOSS 視窗 1/8"]
+    assert stages[1] == "等待 GPU 啟動"
+    assert stages[2:] == ["人聲分離", "語音辨識 第 1／8 段"]
 
 
 def test_progress_read_failures_do_not_affect_transcription(modal_credentials, audio):
@@ -633,6 +649,7 @@ class _FakeModalSDK:
         self.hydrate_error = None
         self.dict_store = {}
         self.listing = []
+        self.runners = 0
 
         exc = types.ModuleType("modal.exception")
 
@@ -678,6 +695,9 @@ class _FakeModalSDK:
             def spawn(self, **kwargs):
                 sdk.events.append(("spawn", kwargs))
                 return _Call()
+
+            def get_current_stats(self):
+                return types.SimpleNamespace(num_total_runners=sdk.runners)
 
         class Function:
             @staticmethod
@@ -867,6 +887,23 @@ def test_backend_progress_uses_named_dict_and_reads_stage(fake_modal):
 
     backend.clear_progress("job")
     assert "job" not in fake_modal.dict_store
+
+
+def test_backend_gpu_snapshot_uses_separate_key_and_is_cleared_with_progress(fake_modal):
+    backend = _real_backend()
+    fake_modal.dict_store["abc:gpu"] = {"csv": "NVIDIA L40S, 2048, 46068, 37, 41", "at": 1.0}
+
+    assert backend.read_gpu_snapshot("abc") == fake_modal.dict_store["abc:gpu"]
+    backend.clear_progress("abc")
+
+    pops = [e[1] for e in fake_modal.events if e[0] == "dict.pop"]
+    assert pops == ["abc", "abc:gpu"]
+
+
+def test_backend_container_count_comes_from_current_stats(fake_modal):
+    fake_modal.runners = 2
+
+    assert _real_backend().container_count() == 2
 
 
 def test_backend_removes_upload_recursively_and_lists_entries(fake_modal):
@@ -1146,3 +1183,109 @@ def test_second_ctrl_c_while_waiting_for_submission_still_cancels_late_handle(mo
     while backend.cancel_calls == 0 and time.monotonic() < deadline:
         time.sleep(0.01)
     assert backend.cancel_calls == 1
+
+
+# --- 批次 8：/status 的 GPU 狀態 ---
+
+
+def test_gpu_status_counts_upload_and_cleanup_as_in_progress(modal_credentials, audio):
+    backend = _FakeBackend()
+    backend.poll_script = [_two_segments()]
+    engine = _engine(backend)
+    seen = []
+    upload, remove = backend.upload, backend.remove_upload
+
+    def upload_and_query(*args):
+        seen.append(engine.remote_gpu_status())
+        upload(*args)
+
+    def remove_and_query(path):
+        seen.append(engine.remote_gpu_status())
+        remove(path)
+
+    backend.upload, backend.remove_upload = upload_and_query, remove_and_query
+    engine.transcribe_remote(audio)
+
+    assert [st.kind for st in seen] == ["starting", "starting"]
+    assert backend.container_queries == 0
+
+
+def test_gpu_status_after_job_reports_containers_without_reading_snapshot(
+    modal_credentials, audio
+):
+    backend = _FakeBackend()
+    backend.poll_script = [_two_segments()]
+    backend.containers = 1
+    engine = _engine(backend)
+    engine.transcribe_remote(audio)
+    backend.snapshot_reads.clear()
+
+    status = engine.remote_gpu_status()
+
+    assert (status.kind, status.containers) == ("idle", 1)
+    assert backend.snapshot_reads == []
+
+
+def test_gpu_status_without_any_job_reports_no_containers(modal_credentials):
+    status = _engine(_FakeBackend()).remote_gpu_status()
+
+    assert (status.kind, status.containers) == ("idle", 0)
+
+
+def test_gpu_status_snapshot_age_uses_wall_clock_not_monotonic(modal_credentials, audio):
+    backend = _FakeBackend()
+    clock = _FakeClock()
+    clock.now = 100.0
+    engine = _engine(backend, clock=clock, wall_clock=lambda: 1_700_000_012)
+    seen = []
+
+    def spawn_then_query(**kwargs):
+        backend.gpu_snapshots[kwargs["job_id"]] = {
+            "csv": "NVIDIA L40S, 2048, 46068, 37, 41",
+            "at": 1_700_000_000,
+        }
+        seen.append(engine.remote_gpu_status())
+        return _FakeHandle(backend)
+
+    backend.spawn = spawn_then_query
+    backend.poll_script = [_two_segments()]
+    engine.transcribe_remote(audio)
+
+    assert seen[0].kind == "snapshot"
+    assert seen[0].csv_row == "NVIDIA L40S, 2048, 46068, 37, 41"
+    assert seen[0].age_sec == 12
+
+
+def test_gpu_status_snapshot_from_the_future_counts_as_zero_seconds(modal_credentials, audio):
+    backend = _FakeBackend()
+    engine = _engine(backend, wall_clock=lambda: 1_700_000_000)
+    seen = []
+
+    def spawn_then_query(**kwargs):
+        backend.gpu_snapshots[kwargs["job_id"]] = {"csv": "x, 1, 2, 3, 4", "at": 1_700_000_002}
+        seen.append(engine.remote_gpu_status())
+        return _FakeHandle(backend)
+
+    backend.spawn = spawn_then_query
+    backend.poll_script = [_two_segments()]
+    engine.transcribe_remote(audio)
+
+    assert seen[0].age_sec == 0
+
+
+def test_stuck_gpu_status_query_times_out(modal_credentials, stuck):
+    backend = _FakeBackend()
+    backend.container_count = lambda: stuck.wait()
+    engine = _bounded_engine(backend)
+
+    _, error = _watchdog(engine.remote_gpu_status)
+
+    assert isinstance(error, RemoteCallTimeout)
+
+
+def test_gpu_status_query_failure_is_raised(modal_credentials):
+    backend = _FakeBackend()
+    backend.container_error = ConnectionError("modal down")
+
+    with pytest.raises(ConnectionError):
+        _engine(backend).remote_gpu_status()

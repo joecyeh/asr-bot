@@ -6,10 +6,22 @@ Modal 容器內執行的轉錄本體（純 Python，不 import modal）。
 """
 
 import os
+import threading
+import time
 
+from .gpu_status import query_nvidia_smi
 from .logger import get_logger
-from .remote_contract import PIPELINE_SETTING_KEYS, UPLOADS_MOUNT, segments_to_json
+from .remote_contract import (
+    GPU_SNAPSHOT_INTERVAL_SEC,
+    PIPELINE_SETTING_KEYS,
+    UPLOADS_MOUNT,
+    gpu_snapshot_key,
+    segments_to_json,
+)
 from .transcriber import transcribe_file
+
+# 容器內 nvidia-smi 的等待上限：查詢卡住時頂多少一次快照
+_GPU_QUERY_TIMEOUT_SEC = 10
 
 
 def _logger():
@@ -44,6 +56,58 @@ class PipelineState:
         return self.model
 
 
+class GpuSnapshotSampler:
+    """
+    工作期間定期把 nvidia-smi 的原始輸出寫進進度 Dict，給 bot 的 /status 顯示。
+
+    stop() 只設停止旗標、不等在途的查詢或寫入：監測卡住不能拖住轉錄結果。
+    停止前已在途的一次寫入可能在 bot 清理之後才落地、留下孤兒鍵；bot 只讀
+    進行中工作的鍵，不會顯示出來。
+    """
+
+    def __init__(
+        self,
+        job_id: str,
+        sink,
+        *,
+        query=None,
+        wall_clock=time.time,
+        interval_sec: float = GPU_SNAPSHOT_INTERVAL_SEC,
+        wait=None,
+    ):
+        self._key = gpu_snapshot_key(job_id)
+        self._sink = sink
+        self._query = query or (lambda: query_nvidia_smi(timeout_sec=_GPU_QUERY_TIMEOUT_SEC))
+        self._wall_clock = wall_clock
+        self._interval_sec = interval_sec
+        self._stop = threading.Event()
+        self._wait = wait or self._stop.wait
+        self._thread = None
+
+    def sample_once(self) -> None:
+        try:
+            csv_text = self._query()
+        except Exception as e:
+            _logger().warning(f"GPU 快照查詢失敗（不影響轉錄）：{e}")
+            return
+        try:
+            self._sink(self._key, {"csv": csv_text, "at": self._wall_clock()})
+        except Exception as e:
+            _logger().warning(f"GPU 快照寫入失敗（不影響轉錄）：{e}")
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self.sample_once()
+            self._wait(self._interval_sec)
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="gpu-snapshot", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
 def run_job(
     job_id: str,
     audio_path: str,
@@ -54,6 +118,7 @@ def run_job(
     cache_volume,
     progress_sink,
     gpu_name=None,
+    gpu_sampler_factory=None,
 ) -> dict:
     """
     轉錄一件上傳的音檔，回傳只含 JSON 基本型別的結果。
@@ -62,11 +127,17 @@ def run_job(
     `FunctionCall.get(timeout=0)` 的內建 TimeoutError 判斷「還在跑」，sidecar
     逾時丟的也是內建 TimeoutError，原樣上拋會被誤認成未完成；內建型別也
     保證客戶端一定能還原例外。
+
+    gpu_sampler_factory(job_id)：選配，回傳有 start／stop 的 GPU 快照取樣器，
+    跨越管線全程（成功或失敗都會停止）。
     """
+    sampler = gpu_sampler_factory(job_id) if gpu_sampler_factory is not None else None
     try:
         # 執行中的溫容器要 reload 才看得到 bot 剛上傳的檔
         uploads_volume.reload()
         _apply_settings(state.config, settings)
+        if sampler is not None:
+            sampler.start()
         result = transcribe_file(
             state.get_model(),
             os.path.join(UPLOADS_MOUNT, audio_path),
@@ -82,6 +153,8 @@ def run_job(
     except Exception as exc:
         raise RuntimeError(f"{type(exc).__name__}: {exc}") from exc
     finally:
+        if sampler is not None:
+            sampler.stop()
         # Triton／Inductor 編譯快取留給之後的容器；只是效能最佳化，失敗不影響結果
         try:
             cache_volume.commit()

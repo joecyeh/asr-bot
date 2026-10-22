@@ -257,7 +257,7 @@ def test_transcribe_long_reports_each_window_to_progress_callback(monkeypatch):
 
     model.transcribe_long("dummy.wav", on_progress=stages.append)
 
-    assert stages == ["MOSS 視窗 1/2", "MOSS 視窗 2/2"]
+    assert stages == ["語音辨識 第 1／2 段", "語音辨識 第 2／2 段"]
 
 
 def test_transcribe_long_halves_window_on_oom_and_continues(monkeypatch):

@@ -20,6 +20,7 @@ from src.remote_contract import (
     MODELS_MOUNT,
     MODELS_VOLUME_NAME,
     PROGRESS_DICT_NAME,
+    SCALEDOWN_WINDOW_SEC,
     UPLOADS_MOUNT,
     UPLOADS_VOLUME_NAME,
 )
@@ -113,7 +114,7 @@ def _container_state():
     # 單次執行上限；真正的總時限（含排隊、崩潰重試）在 bot 端
     timeout=7200,
     # 閒置等待也按 GPU 計費：2 分鐘讓連續傳的檔接得上溫容器，閒置費比 5 分鐘少六成
-    scaledown_window=120,
+    scaledown_window=SCALEDOWN_WINDOW_SEC,
     # bot 一次一件；上限 5 只讓終止中或崩潰重試中的舊容器不擋新工作
     max_containers=5,
     volumes={
@@ -126,13 +127,17 @@ def transcribe_job(job_id: str, audio_path: str, settings: dict) -> dict:
     try:
         import torch
 
-        from src.remote_pipeline import run_job
+        from src.remote_pipeline import GpuSnapshotSampler, run_job
 
         gpu_name = torch.cuda.get_device_name() if torch.cuda.is_available() else None
         print(f"[asr-bot] 工作 {job_id} 使用 GPU：{gpu_name}", flush=True)
 
         def progress_sink(jid: str, text: str) -> None:
             progress_dict[jid] = {"stage": text, "at": time.time()}
+
+        def gpu_snapshot_sink(key: str, payload: dict) -> None:
+            # 鍵與內容由取樣器產生，這裡只負責寫入
+            progress_dict[key] = payload
 
         return run_job(
             job_id,
@@ -143,6 +148,7 @@ def transcribe_job(job_id: str, audio_path: str, settings: dict) -> dict:
             cache_volume=cache_volume,
             progress_sink=progress_sink,
             gpu_name=gpu_name,
+            gpu_sampler_factory=lambda jid: GpuSnapshotSampler(jid, gpu_snapshot_sink),
         )
     except RuntimeError:
         raise

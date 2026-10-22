@@ -19,6 +19,16 @@ UPLOADS_MOUNT = "/uploads"
 MODELS_MOUNT = "/models"
 CACHE_MOUNT = "/cache"
 
+# 容器閒置多久縮到零（modal_app 的 scaledown_window；bot /status 的待命文字也由它算）
+SCALEDOWN_WINDOW_SEC = 120
+# 容器內 GPU 快照的取樣間隔（給 bot 的 /status）
+GPU_SNAPSHOT_INTERVAL_SEC = 15
+
+
+def gpu_snapshot_key(job_id: str) -> str:
+    """進度 Dict 裡該件 GPU 快照的鍵；與階段文字分開，兩邊寫入才不會互蓋。"""
+    return f"{job_id}:gpu"
+
 # 隨每件工作送到遠端、套用到容器設定的管線參數。sidecar 層的 attn／decode
 # 固定在遠端部署，不在此列；清單外的鍵遠端一律忽略。
 PIPELINE_SETTING_KEYS = (
