@@ -298,7 +298,7 @@ uv pip install --python .venv/bin/python -r requirements.txt
 
 # 2. 建映像並部署（首次建映像約數十分鐘），再下載權重到 Volume（一次性）
 .venv/bin/modal deploy modal_app.py
-.venv/bin/modal run modal_app.py::download_weights
+.venv/bin/modal run modal_weights.py
 ```
 
 docker 容器沒有掛 `~/.modal.toml`，容器內的 bot 要在 `.env` 設 `MODAL_TOKEN_ID` 與
@@ -341,6 +341,7 @@ docker 容器沒有掛 `~/.modal.toml`，容器內的 bot 要在 `.env` 設 `MOD
 .
 ├── main.py                     # CLI／Bot 入口
 ├── modal_app.py                # Modal 雲端轉錄的映像、Volume 與 GPU function
+├── modal_weights.py            # 一次性：把權重下載到 Modal Volume（用 modal run）
 ├── sidecar/
 │   ├── firered_server.py       # FireRed 常駐 HTTP server
 │   ├── moss_server.py          # MOSS-Transcribe-Diarize 常駐 HTTP server
