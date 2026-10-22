@@ -964,7 +964,6 @@ async def _process_audio(
     temp_input = None
     temp_output = None
     shared_src = None  # 自架 local mode 下 server 寫進共享目錄的原始檔
-    process_start = monotonic()
     display_name = _display_file_name(file_name)
     queue_entry, ahead = _enqueue_transcription(display_name)
     logger.info(f"加入轉錄佇列：{display_name}（前面 {ahead} 件）")
@@ -1018,6 +1017,9 @@ async def _process_audio(
             await status.finish(tt.cancelled(display_name))
             return
 
+        # 檔案下載與檢查完成：之後到輪到這一件之間才算「排隊」
+        ready_at = monotonic()
+
         # 2. 轉錄：丟到 worker thread 執行，避免同步推論卡死 bot 的 event loop
         #    （否則轉錄期間 bot 對所有使用者完全無回應）；lock 讓推論一次一件
         async with _transcription_slot(status, queue_entry):
@@ -1069,11 +1071,11 @@ async def _process_audio(
                 f.write("\n")
 
         stem = os.path.splitext(file_name)[0] if file_name else "transcript"
-        # 處理時間從輪到這一件算到逐字稿備妥；之前的接收、檢查與排隊另列
+        # 處理時間從輪到這一件算到逐字稿備妥；排隊只算檔案備妥後等轉錄鎖的時間
         now = monotonic()
-        started = status.started_at if status.started_at is not None else process_start
+        started = status.started_at if status.started_at is not None else ready_at
         elapsed_sec = now - started
-        queue_sec = started - process_start
+        queue_sec = started - ready_at
         # 字數算辨識出的文字，不含時間戳與語者標籤（逐段短句時那些會佔掉一半）
         char_count = len(result.text.strip()) or len(output_text)
         speakers = {
