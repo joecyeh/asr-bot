@@ -3,10 +3,18 @@ import os
 import sys
 from types import SimpleNamespace
 
+import pytest
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import src.telegram_bot as tb
 from src.config import AppConfig
+
+
+@pytest.fixture(autouse=True)
+def _isolate_shutdown_flag(monkeypatch):
+    """關機測試會把全域「關機中」旗標設起；每個測試前重設、結束後還原，避免順序相依。"""
+    monkeypatch.setattr(tb, "_shutting_down", False)
 
 
 def test_resolve_local_file_path_translates_container_prefix(monkeypatch, tmp_path):
@@ -210,7 +218,7 @@ def test_cmd_model_without_args_shows_keyboard(monkeypatch):
     callback_data = [
         btn.callback_data for row in markup.inline_keyboard for btn in row
     ]
-    assert callback_data == ["model:firered", "model:breeze", "model:moss"]
+    assert callback_data == ["model:firered", "model:breeze", "model:moss", "model:modal"]
 
 
 def test_cmd_model_rejects_unknown_model(monkeypatch):
@@ -1563,7 +1571,7 @@ def test_model_keyboard_marks_current_engine(monkeypatch):
 
     labels = [btn.text for row in tb._model_keyboard().inline_keyboard for btn in row]
 
-    assert [lbl.startswith("✅ ") for lbl in labels] == [False, False, True]
+    assert [lbl.startswith("✅ ") for lbl in labels] == [False, False, True, False]
     assert labels[2].endswith("）")  # 原本的說明文字保留
 
 
@@ -1598,3 +1606,381 @@ def test_cmd_status_reports_idle_released_model(monkeypatch):
         assert "💤" not in text
 
     asyncio.run(scenario())
+
+
+# =====================================================
+# 遠端引擎（Modal）：進度顯示、結束訊息互斥、關機取消、每日掃除
+# =====================================================
+
+class _DocMessage(_FakeMessage):
+    """可接收逐字稿檔案的使用者訊息替身。"""
+
+    def __init__(self):
+        super().__init__()
+        self.documents = []
+
+    async def reply_document(self, document, filename, caption=None):
+        self.documents.append(filename)
+
+
+class _RemoteModel:
+    """有 transcribe_remote 的假遠端引擎（bot 只看這個屬性判斷是不是遠端）。"""
+
+    def transcribe_remote(self, file_path, cancel_event=None, on_progress=None):
+        raise AssertionError("bot 經 transcribe_file 分派，不直接呼叫")
+
+
+def _run_audio(monkeypatch, model, fake_transcribe, after=None, message=None, config=None):
+    """以真的 worker thread 跑一次 _process_audio，回傳使用者訊息替身。"""
+
+    class _File:
+        file_path = None
+
+        async def download_to_drive(self, path):
+            with open(path, "wb") as f:
+                f.write(b"audio")
+
+    class _Bot:
+        async def get_file(self, file_id, **kwargs):
+            return _File()
+
+    async def scenario():
+        monkeypatch.setattr(tb, "_model", model)
+        monkeypatch.setattr(tb, "_config", config or AppConfig())
+        monkeypatch.setattr(tb, "_transcribe_lock", asyncio.Lock())
+        monkeypatch.setattr(tb, "_queue_notice_lock", asyncio.Lock())
+        monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
+        monkeypatch.setattr(tb, "_processing_audio_count", 0)
+        monkeypatch.setattr(tb, "_probe_duration_sec", lambda path: 5.0)
+        monkeypatch.setattr(tb, "transcribe_file", fake_transcribe)
+        update = SimpleNamespace(
+            message=message or _DocMessage(),
+            effective_user=SimpleNamespace(id=42),
+        )
+        await tb._process_audio(
+            update, SimpleNamespace(bot=_Bot()), file_id="f", file_name="a.m4a", file_size=5
+        )
+        if after is not None:
+            await after()
+        return update.message
+
+    return asyncio.run(scenario())
+
+
+def _send_stage(on_progress, text):
+    """從 worker thread 送出階段，並等 bot 排好的編輯完成（不靠計時）。"""
+    future = on_progress(text)
+    if future is not None:
+        future.result(timeout=5)
+
+
+def test_local_engine_gets_no_progress_callback_and_one_status_line(monkeypatch):
+    from src.transcriber import TranscriptResult
+
+    received = {}
+
+    def fake_transcribe(model, path, config, cancel_event=None, on_progress=None):
+        received["on_progress"] = on_progress
+        return TranscriptResult(text="你好", formatted_text="你好", language="zh")
+
+    message = _run_audio(monkeypatch, object(), fake_transcribe)
+
+    assert received["on_progress"] is None
+    edits = message.sent[0].edits
+    assert sum("正在轉錄" in e for e in edits) == 1
+    assert message.documents == ["a_逐字稿.txt"]
+
+
+def test_remote_engine_shows_each_new_stage_once(monkeypatch):
+    from src.transcriber import TranscriptResult
+
+    def fake_transcribe(model, path, config, cancel_event=None, on_progress=None):
+        for stage in ("人聲分離", "人聲分離", "MOSS 視窗 1/2"):
+            _send_stage(on_progress, stage)
+        return TranscriptResult(text="你好", formatted_text="你好", language="zh")
+
+    message = _run_audio(monkeypatch, _RemoteModel(), fake_transcribe)
+
+    edits = message.sent[0].edits
+    separation = [e for e in edits if "人聲分離" in e]
+    window = [e for e in edits if "MOSS 視窗 1/2" in e]
+    assert len(separation) == 1 and len(window) == 1
+    assert separation[0].startswith("🎙️ 正在轉錄：a.m4a")
+    assert window[0].startswith("🎙️ 正在轉錄：a.m4a")
+
+
+class _GatedMessage:
+    """處理中訊息替身：含 gated_text 的編輯要等 gate 才完成。"""
+
+    def __init__(self, gate, gated_text):
+        self.gate, self.gated_text = gate, gated_text
+        self.edits = []
+
+    async def edit_text(self, text):
+        if self.gated_text in text:
+            await self.gate.wait()
+        self.edits.append(text)
+        return self
+
+
+def test_end_message_waits_for_in_flight_stage_edit_and_blocks_later_ones():
+    async def scenario():
+        gate = asyncio.Event()
+        message = _GatedMessage(gate, "人聲分離")
+        status = tb._TranscriptionStatus(message, "a.m4a")
+
+        in_flight = asyncio.create_task(status.stage("人聲分離"))
+        await asyncio.sleep(0)  # 階段編輯已拿到鎖、卡在 gate
+        ending = asyncio.create_task(status.finish("✅ 轉錄完成"))
+        await asyncio.sleep(0)
+        gate.set()
+        await asyncio.gather(in_flight, ending)
+        await status.stage("MOSS 視窗 2/2")  # 結束之後才到的階段
+
+        assert message.edits[-1] == "✅ 轉錄完成"
+        assert not any("MOSS 視窗 2/2" in e for e in message.edits)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "ending, expected",
+    [
+        ("result", "轉錄完成"),
+        ("cancelled", "已取消"),
+        ("error", "處理音訊時發生錯誤"),
+        ("empty", "未偵測到語音"),
+    ],
+)
+def test_late_stage_never_overwrites_any_end_message(monkeypatch, ending, expected):
+    from src.transcriber import TranscriptionCancelled, TranscriptResult
+
+    captured = {}
+
+    def fake_transcribe(model, path, config, cancel_event=None, on_progress=None):
+        captured["on_progress"] = on_progress
+        _send_stage(on_progress, "人聲分離")
+        if ending == "cancelled":
+            raise TranscriptionCancelled("stop")
+        if ending == "error":
+            raise RuntimeError("遠端轉錄失敗：boom")
+        if ending == "empty":
+            return TranscriptResult()
+        return TranscriptResult(text="你好", formatted_text="你好", language="zh")
+
+    async def late_stage():
+        future = captured["on_progress"]("MOSS 視窗 2/2")
+        await asyncio.wrap_future(future)
+
+    message = _run_audio(monkeypatch, _RemoteModel(), fake_transcribe, after=late_stage)
+
+    edits = message.sent[0].edits
+    assert expected in edits[-1]
+    assert not any("MOSS 視窗 2/2" in e for e in edits)
+
+
+class _FlakyStageMessage(_FakeSentMessage):
+    """處理中訊息替身：階段編輯一律失敗（Telegram 暫時出錯），其他編輯正常。"""
+
+    async def edit_text(self, text):
+        if "人聲分離" in text:
+            raise RuntimeError("telegram 429")
+        return await super().edit_text(text)
+
+
+class _FlakyDocMessage(_DocMessage):
+    async def reply_text(self, text, reply_markup=None):
+        self.replies.append(text)
+        sent = _FlakyStageMessage()
+        self.sent.append(sent)
+        return sent
+
+
+def test_failed_stage_edit_still_delivers_transcript(monkeypatch):
+    from src.transcriber import TranscriptResult
+
+    def fake_transcribe(model, path, config, cancel_event=None, on_progress=None):
+        _send_stage(on_progress, "人聲分離")
+        return TranscriptResult(text="你好", formatted_text="你好", language="zh")
+
+    message = _run_audio(
+        monkeypatch, _RemoteModel(), fake_transcribe, message=_FlakyDocMessage()
+    )
+
+    assert message.documents == ["a_逐字稿.txt"]
+
+
+def test_idle_release_ignores_remote_engine_without_close(monkeypatch):
+    config = AppConfig()
+    config.firered_idle_timeout_sec = 60.0
+    monkeypatch.setattr(tb, "_config", config)
+    monkeypatch.setattr(tb, "_model", _RemoteModel())
+    monkeypatch.setattr(tb, "_model_released_for_idle", False)
+    monkeypatch.setattr(tb, "_processing_audio_count", 0)
+    monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
+    monkeypatch.setattr(tb, "_last_audio_activity_at", tb.monotonic() - 3600)
+
+    async def scenario():
+        monkeypatch.setattr(tb, "_transcribe_lock", asyncio.Lock())
+        return await tb._release_model_if_idle()
+
+    assert asyncio.run(scenario()) is False
+    assert tb._model_released_for_idle is False
+
+
+def test_modal_engine_display_name_and_completion_tag(monkeypatch):
+    from src.transcriber import TranscriptResult
+
+    assert tb._engine_display("modal") == "moss（Modal 雲端）"
+
+    def fake_transcribe(model, path, config, cancel_event=None, on_progress=None):
+        return TranscriptResult(text="你好", formatted_text="你好", language="zh")
+
+    message = _run_audio(
+        monkeypatch, _RemoteModel(), fake_transcribe, config=AppConfig(asr_engine="modal")
+    )
+
+    assert any("模型：moss（Modal 雲端）" in e for e in message.sent[0].edits)
+
+
+def test_cmd_model_modal_rolls_back_when_remote_unavailable(monkeypatch):
+    config = AppConfig()
+    config.asr_engine = "moss"
+    rollback_model = object()
+    load_calls = []
+
+    def fake_load_model(cfg):
+        load_calls.append(cfg.asr_engine)
+        if cfg.asr_engine == "modal":
+            raise RuntimeError("Modal 上找不到轉錄 function，請先執行 modal deploy")
+        return rollback_model
+
+    monkeypatch.setattr(tb, "_config", config)
+    monkeypatch.setattr(tb, "_model", _SpyModel())
+    monkeypatch.setattr(tb, "load_model", fake_load_model)
+
+    update = _fake_update()
+    asyncio.run(tb.cmd_model(update, _fake_context(["modal"])))
+
+    assert load_calls == ["modal", "moss"]
+    assert config.asr_engine == "moss"
+    assert any("已回退" in e for e in update.message.sent[0].edits)
+
+
+def test_shutdown_sets_cancel_flag_before_waiting_for_worker(monkeypatch):
+    import threading
+
+    from src.transcriber import TranscriptResult
+
+    started = threading.Event()
+    observed = {}
+
+    def fake_transcribe(model, path, config, cancel_event=None):
+        started.set()
+        observed["flag_seen"] = cancel_event.wait(timeout=1)
+        return TranscriptResult()
+
+    monkeypatch.setattr(tb, "_model", object())
+    monkeypatch.setattr(tb, "_config", AppConfig())
+    monkeypatch.setattr(tb, "transcribe_file", fake_transcribe)
+    cancel_event = threading.Event()
+
+    async def scenario():
+        task = asyncio.create_task(tb._run_transcription_worker("x.wav", cancel_event))
+        await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(scenario())
+
+    assert cancel_event.is_set()
+    assert observed["flag_seen"] is True
+
+
+class _UploadsBackend:
+    """只實作掃除會用到的 ModalBackend 介面。"""
+
+    def __init__(self):
+        self.listing = []
+        self.removed = []
+
+    def verify_deployed(self):
+        pass
+
+    def list_uploads(self):
+        return list(self.listing)
+
+    def remove_upload(self, path):
+        self.removed.append(path)
+
+
+def test_daily_cleanup_also_sweeps_remote_uploads(monkeypatch):
+    from src.modal_remote import RemoteTranscriber
+
+    monkeypatch.setenv("MODAL_TOKEN_ID", "ak-test")
+    monkeypatch.setenv("MODAL_TOKEN_SECRET", "as-test")
+    now, hour = 1_800_000_000.0, 3600.0
+    backend = _UploadsBackend()
+    engine = RemoteTranscriber(
+        AppConfig(asr_engine="modal"), backend=backend, wall_clock=lambda: now
+    )
+    backend.listing = [("old-job", now - 25 * hour), ("new-job", now - 1 * hour)]
+    local_sweeps = []
+    monkeypatch.setattr(tb, "_model", engine)
+    monkeypatch.setattr(tb, "cleanup_stale_temp_files", lambda hours: local_sweeps.append(hours))
+
+    tb._daily_cleanup_once()
+
+    assert local_sweeps == [24.0]
+    assert backend.removed == ["old-job"]
+
+
+def test_daily_cleanup_survives_remote_sweep_failure(monkeypatch):
+    class _Broken:
+        def cleanup_stale_uploads(self, max_age_hours):
+            raise RuntimeError("modal down")
+
+    monkeypatch.setattr(tb, "_model", _Broken())
+    monkeypatch.setattr(tb, "cleanup_stale_temp_files", lambda hours: None)
+
+    tb._daily_cleanup_once()
+
+
+def test_application_stop_cancels_every_job_before_waiting_for_handlers(monkeypatch):
+    """PTB 的 stop() 會等處理中的 handler 自己結束（不取消）；取消必須在那之前。"""
+    from telegram.ext import Application
+
+    app = tb.create_bot(model=object(), config=AppConfig(telegram_bot_token="123:abc"))
+    running = tb._QueuedTranscription(display_name="running.m4a")
+    waiting = tb._QueuedTranscription(display_name="waiting.m4a")
+    monkeypatch.setattr(tb, "_transcription_queue", tb.deque([running, waiting]))
+    seen = {}
+
+    async def framework_stop(self):
+        seen["flags_when_waiting"] = (running.cancel_event.is_set(), waiting.cancel_event.is_set())
+
+    monkeypatch.setattr(Application, "stop", framework_stop)
+
+    asyncio.run(app.stop())
+
+    assert seen["flags_when_waiting"] == (True, True)
+
+
+def test_audio_arriving_after_shutdown_began_is_cancelled(monkeypatch):
+    """框架關機時仍會處理已收進 update_queue 的訊息；那些新工作也要直接標成取消。"""
+    from telegram.ext import Application
+
+    app = tb.create_bot(model=object(), config=AppConfig(telegram_bot_token="123:abc"))
+    monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
+    seen = {}
+
+    async def framework_stop(self):
+        entry, _ = tb._enqueue_transcription("late.m4a")  # 關機途中才派送的音訊
+        seen["late_cancelled"] = entry.cancel_event.is_set()
+
+    monkeypatch.setattr(Application, "stop", framework_stop)
+
+    asyncio.run(app.stop())
+
+    assert seen["late_cancelled"] is True

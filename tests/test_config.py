@@ -86,6 +86,12 @@ def test_load_config_accepts_moss_engine(monkeypatch):
     assert load_config().moss_decode == "fast"
 
 
+def test_load_config_accepts_modal_engine(monkeypatch):
+    monkeypatch.setenv("ASR_ENGINE", "modal")
+    config = load_config()
+    assert config.asr_engine == "modal"
+
+
 def test_load_config_rejects_bad_moss_settings(monkeypatch):
     monkeypatch.setenv("MOSS_WINDOW_SEC", "30")
     with pytest.raises(ValueError, match="MOSS_WINDOW_SEC"):

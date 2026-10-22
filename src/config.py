@@ -14,9 +14,10 @@ from dotenv import load_dotenv
 
 # 支援的 ASR 引擎。firered = FireRedASR2-AED（sidecar）；
 # breeze = Breeze-ASR-26 CT2（faster-whisper，台灣國語／台語，原生繁體）；
-# moss = MOSS-Transcribe-Diarize（sidecar，轉錄＋語者分離＋時間戳一次完成）。
+# moss = MOSS-Transcribe-Diarize（sidecar，轉錄＋語者分離＋時間戳一次完成）；
+# modal = 同一條 MOSS 管線整檔交給 Modal 雲端 GPU 執行（src/modal_remote.py）。
 # 更多舊引擎（qwen / sensevoice）保留在 git tag multi-engine-final。
-SUPPORTED_ENGINES = ("firered", "breeze", "moss")
+SUPPORTED_ENGINES = ("firered", "breeze", "moss", "modal")
 
 # MOSS sidecar 的 attention 實作選項（auto = 裝了 flash-attn 就用 FA2，否則 sdpa）
 MOSS_ATTN_CHOICES = ("sdpa", "flash_attention_2", "auto")
@@ -45,7 +46,7 @@ class AppConfig:
     # 自架 server 的共享檔案目錄（主機側路徑，對應容器內 /var/lib/telegram-bot-api）
     telegram_local_dir: str = ""
 
-    # ASR 引擎（firered / breeze / moss；見 SUPPORTED_ENGINES 註解）
+    # ASR 引擎（firered / breeze / moss / modal；見 SUPPORTED_ENGINES 註解）
     asr_engine: str = "firered"
     enable_timestamps: bool = True
 
