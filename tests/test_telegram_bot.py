@@ -1606,7 +1606,7 @@ def test_model_keyboard_marks_current_engine(monkeypatch):
     labels = [btn.text for row in tb._model_keyboard().inline_keyboard for btn in row]
 
     assert [lbl.startswith("✅ ") for lbl in labels] == [False, False, True]
-    assert labels[2] == "✅ MOSS · 自動分辨說話者"
+    assert labels[2] == "✅ MOSS"
 
 
 def test_cmd_status_reports_idle_released_model(monkeypatch):
@@ -2352,13 +2352,10 @@ def test_cmd_model_menu_and_switch_texts(monkeypatch):
     asyncio.run(tb.cmd_model(switch, _fake_context(["breeze"])))
 
     assert menu.message.replies[0] == (
-        "🤖 <b>辨識模型</b>\n目前使用：moss\n💡 一般建議用 MOSS：會分辨說話者，適合多人對話；錄音很小聲時可以試試 FireRed。\n\n點按鈕切換："
+        "🤖 <b>辨識模型</b>\n目前使用：moss\n\n• <b>FireRed</b>：國語，最快、小聲段落最穩\n• <b>Breeze-26</b>：台灣國語／台語／中英夾雜，較慢\n• <b>MOSS</b>：自動分辨說話者\n💡 一般建議用 MOSS，適合多人對話；錄音很小聲時可以試試 FireRed。\n\n點按鈕切換："
     )
-    assert labels == [
-        "FireRed · 國語，最快、小聲段落最穩",
-        "Breeze-26 · 台灣國語／台語／中英夾雜，較慢",
-        "✅ MOSS · 自動分辨說話者",
-    ]
+    assert labels == ["FireRed", "Breeze-26", "✅ MOSS"]
+    assert len(menu.message.reply_markups[0].inline_keyboard) == 1  # 三顆排成一列
     assert switch.message.replies[0] == (
         "⏳ 正在切換到 breeze-26…\n第一次使用要下載模型，可能需要幾分鐘。"
     )
