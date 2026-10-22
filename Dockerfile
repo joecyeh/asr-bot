@@ -14,6 +14,9 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ffmpeg \
         libgomp1 \
+        # MOSS fast 路徑的 torch.compile 需要 Triton 用 gcc 編譯核心啟動程式
+        gcc \
+        libc6-dev \
         ca-certificates \
         tzdata \
     && rm -rf /var/lib/apt/lists/*

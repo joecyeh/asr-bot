@@ -75,6 +75,9 @@ services:
       HOME: ${HOME:?HOME must be set}
       # log 時間戳用本地時區(映像內裝了 tzdata)
       TZ: Asia/Taipei
+      # MOSS fast 路徑的 torch.compile 會讓 Triton 在 ~/.triton 寫快取，
+      # 容器內的 /home/joe 是 root 擁有的掛載點殼層，改指到已掛載的 ~/.cache
+      TRITON_CACHE_DIR: ${HOME}/.cache/triton
     volumes:
       # 專案本體:程式碼 + .env + envs/(venv_firered、venv_diar、FireRed 權重)
       - ${PWD}:${PWD}
