@@ -53,3 +53,13 @@ def test_query_nvidia_smi_raises_on_empty_output(monkeypatch):
 def test_format_gpu_rows_escapes_the_name_for_html():
     text = gpu_status.format_gpu_rows("GPU <x> & co, 1024, 2048, 1, 2")
     assert "GPU &lt;x&gt; &amp; co" in text
+
+
+def test_read_used_ram_mb_is_total_minus_available(tmp_path):
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal: 709276960 kB\nMemFree: 707125652 kB\nMemAvailable: 707125652 kB\n")
+    assert gpu_status.read_used_ram_mb(str(meminfo)) == (709276960 - 707125652) // 1024
+
+
+def test_format_ram_line():
+    assert gpu_status.format_ram_line(6144, 16384) == "💾 RAM：6.0 / 16.0 GB（38%）"
