@@ -225,7 +225,7 @@ cp .env.example .env
 - 公開部署前應設定 `TELEGRAM_ALLOWED_USER_IDS`；留空代表任何找到 Bot 的人都能使用。
 - Bot 模式設定 `HF_TOKEN` 及 `ENABLE_SPEAKER_LABELS=true` 可啟用語者標籤；CLI 可直接傳入 `--speaker-labels`。
 - 設定 `ENABLE_VOCAL_SEPARATION=true` 可啟用 Demucs 人聲增強。
-- 設定 `ASR_ENGINE=moss`（或執行中用 `/model moss` 切換）即可使用 MOSS；不需要 `HF_TOKEN`。
+- 設定 `ASR_ENGINE=moss` 即可在本機使用 MOSS；不需要 `HF_TOKEN`。Telegram 上的 `/model moss` 走的是 Modal（見下方章節）。
 - `MOSS_DECODE=fast|hf` 選 MOSS 解碼路徑（見第 4 節）；`MOSS_WINDOW_SEC`、`MOSS_ATTN`、`MOSS_VRAM_MARGIN_MIB`（配置器上限，讓 WSL2 顯存用完時乾淨 OOM 縮窗而不是停擺）的說明在 `.env.example`。
 
 ### 6. 使用
@@ -268,7 +268,7 @@ docker compose logs -f asr-bot
 | `/start` | 歡迎訊息與功能簡介 |
 | `/help` | 使用說明 |
 | `/status` | 目前檔案、佇列、GPU、RAM 與模型狀態 |
-| `/model` | 查看或切換 ASR 引擎（按鈕，或 `/model firered\|breeze\|moss\|modal`） |
+| `/model` | 查看或切換 ASR 引擎（按鈕，或 `/model firered\|breeze\|moss`；moss 在 Modal 上跑） |
 | `/stop` | 停止轉錄（按鈕，或 `/stop all` 停止全部） |
 
 ### 自架 Telegram Bot API
@@ -304,15 +304,19 @@ uv pip install --python .venv/bin/python -r requirements.txt
 
 docker 容器沒有掛 `~/.modal.toml`，容器內的 bot 要在 `.env` 設 `MODAL_TOKEN_ID` 與
 `MODAL_TOKEN_SECRET`（可從主機 `~/.modal.toml` 的 `token_id`／`token_secret` 複製），
-再設 `ASR_ENGINE=modal` 並 `docker compose restart asr-bot`。執行期也能用
-`/model modal` 切換，`/model moss` 切回本機。
+再設 `ASR_ENGINE=modal` 並 `docker compose restart asr-bot`。Telegram 的 MOSS 按鈕與
+`/model moss` 都走 Modal；本機 MOSS 只能由 `.env` 的 `ASR_ENGINE=moss` 啟用。
 
 - **GPU**：依序備援 L40S → A100-40GB → A10，前一種排不到就自動用下一種；同時最多
   5 個容器。實際拿到的型號記在 bot 日誌。
 - **時限與費用**：每件工作有本機總時限 max(20 分鐘, 音檔長度 × 0.5)，含排隊與崩潰
   重試，到期會取消雲端工作。閒置 2 分鐘後容器縮到零；這 2 分鐘的等待也照 GPU 計費。/stop、關機與 CLI 的
   Ctrl-C 都會終止雲端工作。
-- **進度**：處理中訊息多一行雲端階段（上傳中、等待雲端 GPU 啟動、人聲分離、MOSS 視窗 k/n）。
+- **進度**：處理中訊息多一行目前階段（上傳中、等待 GPU 啟動、人聲分離、語音辨識 第 k／n 段）。
+  使用者看到的訊息不提 Modal 或雲端，模型一律顯示為 moss。
+- **/status**：GPU 列改顯示 Modal 那張 GPU。轉錄中顯示型號、VRAM、使用率與溫度（容器每 15 秒
+  更新一次，附「N 秒前更新」）；剛送出還沒開好顯示「啟動中」；閒置時依容器是否還在，顯示
+  「待命中（閒置 2 分鐘後自動關機）」或「未開機（不計費）」。
 - **清理**：上傳檔在工作結束時刪除；bot 中途被殺留下的殘檔，由啟動時與每日清理掃掉
   超過 24 小時的。
 

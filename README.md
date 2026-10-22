@@ -247,7 +247,7 @@ as needed:
 - Set `TELEGRAM_ALLOWED_USER_IDS` before a public deployment. Leaving it empty allows anyone who finds the bot to use it.
 - Set `HF_TOKEN` and `ENABLE_SPEAKER_LABELS=true` to enable speaker labels in Bot mode. CLI users can instead pass `--speaker-labels`.
 - Set `ENABLE_VOCAL_SEPARATION=true` to enable Demucs-based vocal enhancement.
-- Set `ASR_ENGINE=moss` (or switch at runtime with `/model moss`) to use MOSS; it needs no `HF_TOKEN`.
+- Set `ASR_ENGINE=moss` to run MOSS locally; it needs no `HF_TOKEN`. In Telegram, `/model moss` runs on Modal instead (see below).
 - `MOSS_DECODE=fast|hf` picks the MOSS decode path (see section 4); `MOSS_WINDOW_SEC`, `MOSS_ATTN` and `MOSS_VRAM_MARGIN_MIB` (allocator cap so that running out of VRAM on WSL2 raises a clean OOM and halves the window instead of stalling) are documented in `.env.example`.
 
 ### 6. Usage
@@ -294,7 +294,7 @@ time: their polling loops will compete for updates.
 | `/start` | Welcome message and feature overview |
 | `/help` | Usage instructions |
 | `/status` | Current file, queue, GPU, RAM, and model status |
-| `/model` | Show the current engine, or switch it (buttons, or `/model firered\|breeze\|moss\|modal`) |
+| `/model` | Show the current engine, or switch it (buttons, or `/model firered\|breeze\|moss`; moss runs on Modal) |
 | `/stop` | Stop a transcription (buttons, or `/stop all`) |
 
 ### Self-hosted Telegram Bot API
@@ -341,8 +341,8 @@ uv pip install --python .venv/bin/python -r requirements.txt
 The Docker container does not mount `~/.modal.toml`, so for the containerised
 bot set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` in `.env` (copy `token_id` /
 `token_secret` from the host's `~/.modal.toml`), set `ASR_ENGINE=modal`, and run
-`docker compose restart asr-bot`. At runtime `/model modal` switches to the
-cloud and `/model moss` switches back to the local GPU.
+`docker compose restart asr-bot`. In Telegram both the MOSS button and
+`/model moss` use Modal; local MOSS is only available via `ASR_ENGINE=moss` in `.env`.
 
 - **GPU**: falls back in order L40S → A100-40GB → A10 when the preferred type
   is unavailable; at most 5 containers at once. The GPU actually used is logged.
@@ -351,8 +351,14 @@ cloud and `/model moss` switches back to the local GPU.
   when it expires the cloud job is cancelled. Containers scale to zero after
   2 idle minutes; that idle wait is billed as GPU time too. /stop, bot shutdown and Ctrl-C in the CLI all terminate the
   cloud job.
-- **Progress**: the processing message gains a line with the cloud stage
-  (uploading, waiting for a cloud GPU, vocal separation, MOSS window k/n).
+- **Progress**: the processing message gains a line with the current stage
+  (uploading, waiting for the GPU, vocal separation, speech recognition part k/n).
+  User-facing messages never mention Modal or the cloud; the model is shown as moss.
+- **/status**: the GPU line shows the Modal GPU. While transcribing it shows the
+  model, VRAM, utilisation and temperature (the container refreshes it every
+  15 seconds, with an "updated N seconds ago" note); right after submission it
+  shows "starting"; when idle it shows "standing by (shuts down after 2 idle
+  minutes)" or "off (not billed)" depending on whether a container is still up.
 - **Cleanup**: uploads are deleted when a job ends; leftovers from a killed bot
   are swept at startup and by the daily cleanup once older than 24 hours.
 

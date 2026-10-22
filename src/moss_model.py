@@ -331,7 +331,7 @@ class MossModel(SidecarModel):
 
         speech：呼叫端已對同一檔案、同一組正式 VAD 參數算好的語音段落
         （人聲分離品質檢查的結果），給了就不再跑一次 VAD。
-        on_progress：選配的進度回呼，每個視窗開始時收到「MOSS 視窗 k/n」；
+        on_progress：選配的進度回呼，每個視窗開始時收到「語音辨識 第 k／n 段」；
         回呼失敗只記警告。
         回傳依時間排序、帶全域語者標籤（Speaker N）的段落；無語音回空列表。
         """
@@ -368,14 +368,16 @@ class MossModel(SidecarModel):
         while windows:
             _check_cancelled(cancel_event)
             w_start, w_end = windows.popleft()
-            label = f"MOSS 視窗 {done + 1}/{done + 1 + len(windows)}"
+            k, n = done + 1, done + 1 + len(windows)
+            label = f"MOSS 視窗 {k}/{n}"
             self._logger.info(
                 f"正在轉錄 {label} "
                 f"({w_start:.1f}s - {w_end:.1f}s, 長度 {w_end - w_start:.1f}s)"
             )
             if on_progress is not None:
                 try:
-                    on_progress(label)
+                    # 給使用者看的文字不用內部術語；日誌維持「MOSS 視窗」
+                    on_progress(f"語音辨識 第 {k}／{n} 段")
                 except Exception as e:
                     self._logger.warning(f"進度回呼失敗（不影響轉錄）：{e}")
             try:

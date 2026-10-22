@@ -614,8 +614,8 @@ def test_progress_callback_reaches_self_diarizing_engine(tmp_path):
 
     transcriber.transcribe_file(model, str(wav), AppConfig(), on_progress=stages.append)
 
-    model.on_progress("MOSS 視窗 1/1")
-    assert stages[-1] == "MOSS 視窗 1/1"
+    model.on_progress("語音辨識 第 1／1 段")
+    assert stages[-1] == "語音辨識 第 1／1 段"
 
 
 def test_failing_progress_callback_does_not_stop_transcription(monkeypatch, tmp_path):

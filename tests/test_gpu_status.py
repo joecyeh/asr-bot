@@ -1,0 +1,50 @@
+"""nvidia-smi 查詢與格式化（本機 /status 與雲端快照共用）。"""
+
+from types import SimpleNamespace
+
+import pytest
+
+from src import gpu_status
+
+
+def test_format_gpu_rows_shows_name_vram_util_and_temperature():
+    text = gpu_status.format_gpu_rows("NVIDIA L40S, 2048, 46068, 37, 41")
+    assert "NVIDIA L40S" in text
+    assert "2.0 / 45.0 GB（4%）" in text
+    assert "37%" in text
+    assert "41°C" in text
+
+
+def test_format_gpu_rows_formats_each_row():
+    text = gpu_status.format_gpu_rows(
+        "NVIDIA L40S, 2048, 46068, 37, 41\nNVIDIA A10, 1024, 23028, 5, 30\n"
+    )
+    assert text.count("🖥️ GPU：") == 2
+    assert "NVIDIA A10" in text
+
+
+def test_format_gpu_rows_appends_suffix_to_name_line():
+    text = gpu_status.format_gpu_rows(
+        "NVIDIA L40S, 2048, 46068, 37, 41", name_suffix="（12 秒前更新）"
+    )
+    assert text.splitlines()[0] == "🖥️ GPU：NVIDIA L40S（12 秒前更新）"
+
+
+def test_query_nvidia_smi_returns_raw_csv(monkeypatch):
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(returncode=0, stdout="NVIDIA L40S, 2048, 46068, 37, 41\n")
+
+    monkeypatch.setattr(gpu_status.subprocess, "run", fake_run)
+    assert gpu_status.query_nvidia_smi(timeout_sec=7) == "NVIDIA L40S, 2048, 46068, 37, 41"
+    assert calls[0]["timeout"] == 7
+
+
+def test_query_nvidia_smi_raises_on_empty_output(monkeypatch):
+    monkeypatch.setattr(
+        gpu_status.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=1, stdout="")
+    )
+    with pytest.raises(gpu_status.NvidiaSmiNoOutput):
+        gpu_status.query_nvidia_smi(timeout_sec=7)

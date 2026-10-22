@@ -32,7 +32,9 @@ from telegram.ext import (
 from .asr_model import load_model
 from .audio_utils import cleanup_stale_temp_files, cleanup_temp_files, is_supported_audio
 from .config import AppConfig, SUPPORTED_ENGINES
+from .gpu_status import NvidiaSmiNoOutput, format_gpu_rows, query_nvidia_smi
 from .logger import get_logger
+from .remote_contract import SCALEDOWN_WINDOW_SEC
 from .transcriber import (
     TranscriptionCancelled,
     TranscriptResult,
@@ -388,6 +390,10 @@ async def _reject_if_unauthorized(update: Update) -> bool:
     return True
 
 
+# 給使用者看的可選模型（modal 以 moss 的名義出現，不另外列）
+_USER_ENGINES_TEXT = "firered / breeze / moss"
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """處理 /start 指令。"""
     logger = _get_logger()
@@ -399,10 +405,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "📎 請傳送語音訊息或上傳音訊檔案，我會幫你轉成文字逐字稿。\n\n"
         "支援格式：m4a、mp3、ogg、flac、wav、opus 等\n"
         "⏱️ 逐字稿會附上時間戳記方便對照。\n"
-        "👥 語者標籤：選 moss 或 modal 模型會自動標註說話者；"
+        "👥 語者標籤：選 moss 模型會自動標註說話者；"
         "其他模型需由管理員啟用。\n"
         "🖥️ /status 可查看伺服器狀態。\n"
-        "🔧 /model 可查看或切換語音辨識模型（firered / breeze / moss / modal）。"
+        f"🔧 /model 可查看或切換語音辨識模型（{_USER_ENGINES_TEXT}）。"
     )
 
 
@@ -415,7 +421,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "3️⃣ 稍等片刻，我會回傳逐字稿\n\n"
         "🖥️ /status — 查看目前檔案、等待件數與 GPU / RAM 狀態\n"
         "🔧 /model — 查看目前模型，並可用按鈕切換\n"
-        "🔧 /model <名稱> — 直接切換模型（firered / breeze / moss / modal）\n"
+        f"🔧 /model <名稱> — 直接切換模型（{_USER_ENGINES_TEXT}）\n"
         "⏹ /stop — 停止轉錄（按鈕選單檔，/stop all 停止全部）\n\n"
         "💡 逐字稿一律以 .txt 檔案回傳，並附上語言、音檔時長與"
         "包含排隊等待的總處理耗時。"
@@ -427,7 +433,7 @@ BOT_COMMANDS = [
     ("start", "顯示歡迎訊息與功能簡介"),
     ("help", "顯示使用說明"),
     ("status", "查看目前檔案、佇列與 GPU / RAM"),
-    ("model", "查看或切換 ASR 模型（firered / breeze / moss / modal）"),
+    ("model", f"查看或切換 ASR 模型（{_USER_ENGINES_TEXT}）"),
     ("stop", "停止轉錄（單檔或全部）"),
 ]
 
@@ -436,14 +442,15 @@ BOT_COMMANDS = [
 _MODEL_BUTTONS = [
     ("FireRed（普通話，準確度優先）", "firered"),
     ("Breeze-26（台灣國語／台語，速度優先）", "breeze"),
-    ("MOSS（自動標註語者＋時間戳）", "moss"),
-    ("MOSS 雲端（Modal GPU，本機不佔顯卡）", "modal"),
+    # MOSS 只走遠端 GPU；本機 MOSS 只能由 .env 的 ASR_ENGINE=moss 啟用
+    ("MOSS（自動標註語者＋時間戳）", "modal"),
 ]
 
-# 引擎顯示名稱（設定與 SUPPORTED_ENGINES 仍用 key；此表僅影響訊息呈現）
-_ENGINE_DISPLAY = {"breeze": "breeze-26", "modal": "moss（Modal 雲端）"}
-# 使用者輸入的別名 → 引擎 key（讓 /model breeze-26 也通）
-_ENGINE_ALIASES = {"breeze-26": "breeze"}
+# 引擎顯示名稱（設定與 SUPPORTED_ENGINES 仍用 key；此表僅影響訊息呈現）。
+# 使用者看到的文字不提 Modal 或雲端：對使用者來說遠端引擎就是 moss
+_ENGINE_DISPLAY = {"breeze": "breeze-26", "modal": "moss", "moss": "moss（本機）"}
+# 使用者輸入的別名 → 引擎 key（讓 /model breeze-26 也通；moss 一律走遠端）
+_ENGINE_ALIASES = {"breeze-26": "breeze", "moss": "modal"}
 
 
 def _engine_display(engine: str) -> str:
@@ -590,8 +597,6 @@ async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await update.message.reply_text("❌ 系統尚未就緒，請稍後再試。")
         return
 
-    engines_text = " / ".join(SUPPORTED_ENGINES)
-
     # 無參數：顯示目前模型與切換按鈕
     if not context.args:
         await update.message.reply_text(
@@ -605,7 +610,7 @@ async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     target = _ENGINE_ALIASES.get(target, target)
     if target not in SUPPORTED_ENGINES:
         await update.message.reply_text(
-            f"⚠️ 未知的模型：{target}\n可用模型：{engines_text}"
+            f"⚠️ 未知的模型：{target}\n可用模型：{_USER_ENGINES_TEXT}"
         )
         return
 
@@ -656,9 +661,11 @@ async def handle_model_callback(
         return
 
     target = (query.data or "").split(":", 1)[-1].strip().lower()
+    # 舊訊息上的 model:moss 按鈕也跟打字一樣走別名
+    target = _ENGINE_ALIASES.get(target, target)
     if target not in SUPPORTED_ENGINES:
         await query.edit_message_text(
-            f"⚠️ 未知的模型：{target}\n可用模型：{' / '.join(SUPPORTED_ENGINES)}"
+            f"⚠️ 未知的模型：{target}\n可用模型：{_USER_ENGINES_TEXT}"
         )
         return
 
@@ -685,36 +692,36 @@ async def handle_model_callback(
     await _switch_model(target, query.edit_message_text)
 
 
+def _remote_gpu_status_text(query) -> str:
+    """遠端引擎的 GPU 列；對使用者來說它就是 GPU，文字不提雲端或 Modal。"""
+    try:
+        status = query()
+        if status.kind == "snapshot":
+            return format_gpu_rows(status.csv_row, name_suffix=f"（{status.age_sec} 秒前更新）")
+    except Exception as e:
+        return f"🖥️ GPU：狀態查詢失敗（{type(e).__name__}）"
+    if status.kind == "starting":
+        return "🖥️ GPU：啟動中"
+    if status.containers:
+        return f"🖥️ GPU：待命中（閒置 {SCALEDOWN_WINDOW_SEC // 60} 分鐘後自動關機）"
+    return "🖥️ GPU：未開機（不計費）"
+
+
 def _gpu_status_text() -> str:
     """
     以 nvidia-smi 組出 GPU 狀態文字；無 GPU 或查詢失敗時回傳對應說明。
+
+    遠端引擎改查遠端 GPU：本機顯卡沒在跑轉錄，顯示它只會誤導。
     """
+    remote_query = getattr(_model, "remote_gpu_status", None)
+    if remote_query is not None:
+        return _remote_gpu_status_text(remote_query)
     try:
-        proc = subprocess.run(
-            [
-                "nvidia-smi",
-                "--query-gpu=name,memory.used,memory.total,utilization.gpu,temperature.gpu",
-                "--format=csv,noheader,nounits",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=15,
-        )
-        if proc.returncode != 0 or not proc.stdout.strip():
-            return "🖥️ GPU：查詢失敗（nvidia-smi 無輸出）"
-        lines = []
-        for row in proc.stdout.strip().splitlines():
-            name, used, total, util, temp = [x.strip() for x in row.split(",")]
-            used_gb, total_gb = int(used) / 1024, int(total) / 1024
-            pct = int(used) / int(total) * 100
-            lines.append(
-                f"🖥️ GPU：{name}\n"
-                f"📈 VRAM：{used_gb:.1f} / {total_gb:.1f} GB（{pct:.0f}%）\n"
-                f"⚙️ 使用率：{util}%｜🌡️ 溫度：{temp}°C"
-            )
-        return "\n".join(lines)
+        return format_gpu_rows(query_nvidia_smi(timeout_sec=15))
     except FileNotFoundError:
         return "🖥️ GPU：無（找不到 nvidia-smi）"
+    except NvidiaSmiNoOutput:
+        return "🖥️ GPU：查詢失敗（nvidia-smi 無輸出）"
     except Exception as e:
         return f"🖥️ GPU：查詢失敗（{type(e).__name__}）"
 

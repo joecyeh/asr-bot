@@ -47,7 +47,7 @@ class _Harness:
         self.loads += 1
         return _FakeModel(config)
 
-    def run(self, settings=None, gpu_name=None, job_id="job1"):
+    def run(self, settings=None, gpu_name=None, job_id="job1", gpu_sampler_factory=None):
         return run_job(
             job_id,
             f"{job_id}/audio.m4a",
@@ -57,6 +57,7 @@ class _Harness:
             cache_volume=self.cache,
             progress_sink=lambda jid, text: self.progress.append((jid, text)),
             gpu_name=gpu_name,
+            gpu_sampler_factory=gpu_sampler_factory,
         )
 
 
@@ -215,7 +216,7 @@ def test_cache_commit_failure_does_not_hide_the_pipeline_error(monkeypatch):
 def test_pipeline_stages_are_written_to_the_progress_entry(monkeypatch):
     def record(model, path, config, on_progress):
         on_progress("人聲分離")
-        on_progress("MOSS 視窗 1/2")
+        on_progress("語音辨識 第 1／2 段")
 
     monkeypatch.setattr(
         remote_pipeline, "transcribe_file", _fake_transcribe(_two_segment_result(), record)
@@ -224,7 +225,7 @@ def test_pipeline_stages_are_written_to_the_progress_entry(monkeypatch):
 
     harness.run(job_id="job7")
 
-    assert harness.progress == [("job7", "人聲分離"), ("job7", "MOSS 視窗 1/2")]
+    assert harness.progress == [("job7", "人聲分離"), ("job7", "語音辨識 第 1／2 段")]
 
 
 # --- 6.6 無語音正規化 ---
@@ -254,3 +255,108 @@ def test_two_jobs_in_one_container_load_the_model_once(monkeypatch):
     harness.run(job_id="b")
 
     assert harness.loads == 1
+
+
+# --- 批次 8：容器內 GPU 快照 ---
+
+
+def _sampler(sink, query=lambda: "NVIDIA L40S, 2048, 46068, 37, 41", **kwargs):
+    from src.remote_pipeline import GpuSnapshotSampler
+
+    return GpuSnapshotSampler("abc", sink, query=query, wall_clock=lambda: 1_700_000_000, **kwargs)
+
+
+def test_gpu_sample_writes_its_own_key_with_raw_csv_and_wall_time():
+    writes = []
+
+    _sampler(lambda key, payload: writes.append((key, payload))).sample_once()
+
+    assert writes == [("abc:gpu", {"csv": "NVIDIA L40S, 2048, 46068, 37, 41", "at": 1_700_000_000})]
+
+
+def test_gpu_sample_write_failure_only_warns(monkeypatch):
+    spy = _SpyLogger()
+    monkeypatch.setattr(remote_pipeline, "_logger", lambda: spy)
+
+    def broken_sink(key, payload):
+        raise ConnectionError("dict down")
+
+    _sampler(broken_sink).sample_once()
+
+    assert any("dict down" in w for w in spy.warnings())
+
+
+def test_gpu_sample_query_failure_writes_nothing():
+    writes = []
+
+    def broken_query():
+        raise FileNotFoundError("nvidia-smi")
+
+    _sampler(lambda key, payload: writes.append(key), query=broken_query).sample_once()
+
+    assert writes == []
+
+
+class _StepWait:
+    """取樣迴圈的等待替身：每次等待都通報一次，直到測試放行。"""
+
+    def __init__(self):
+        import queue
+
+        self.entered = queue.Queue()
+        self.release = queue.Queue()
+
+    def __call__(self, timeout):
+        self.entered.put(timeout)
+        self.release.get(timeout=5)
+
+    def step(self):
+        self.release.put(None)
+        self.entered.get(timeout=5)
+
+
+def test_gpu_sampler_samples_each_interval_and_stops_without_waiting():
+    writes = []
+    wait = _StepWait()
+    sampler = _sampler(lambda key, payload: writes.append(key), wait=wait)
+
+    sampler.start()
+    wait.entered.get(timeout=5)  # 啟動即取樣一次，之後進入等待
+    wait.step()
+    wait.step()
+    assert len(writes) == 3
+
+    sampler.stop()  # 迴圈還卡在等待裡：stop 必須立刻回來
+    wait.release.put(None)
+    sampler._thread.join(5)
+    assert not sampler._thread.is_alive()
+    assert len(writes) == 3
+
+
+def test_gpu_sampler_spans_the_whole_job_even_when_it_fails(monkeypatch):
+    class _Sampler:
+        def __init__(self):
+            self.started = self.stopped = False
+
+        def start(self):
+            self.started = True
+
+        def stop(self):
+            self.stopped = True
+
+    for outcome in (_two_segment_result(), ValueError("壞檔")):
+        sampler = _Sampler()
+        seen = []
+        monkeypatch.setattr(
+            remote_pipeline,
+            "transcribe_file",
+            _fake_transcribe(outcome, lambda *a: seen.append(sampler.started)),
+        )
+
+        try:
+            _Harness().run(gpu_sampler_factory=lambda job_id: sampler)
+        except RuntimeError:
+            pass
+
+        assert seen == [True]
+        assert sampler.stopped
