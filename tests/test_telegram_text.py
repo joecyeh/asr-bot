@@ -172,7 +172,9 @@ def test_rejections_before_download():
 
 
 def test_model_texts():
-    assert tt.model_menu("moss") == "🤖 <b>辨識模型</b>\n目前使用：moss\n\n點按鈕切換："
+    assert tt.model_menu("moss") == (
+        "🤖 <b>辨識模型</b>\n目前使用：moss\n💡 一般建議用 MOSS：會分辨說話者，適合多人對話；錄音很小聲時可以試試 FireRed。\n\n點按鈕切換："
+    )
     assert tt.switching("breeze-26") == "⏳ 正在切換到 breeze-26…\n第一次使用要下載模型，可能需要幾分鐘。"
     assert tt.switched("breeze-26") == "✅ 已切換到 breeze-26"
     assert tt.already_active("moss") == "ℹ️ 目前已經是 moss"

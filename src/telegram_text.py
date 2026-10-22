@@ -343,8 +343,12 @@ MODEL_BUTTON_LABELS = {
 }
 
 
+# 只講實用、不說「最準」：沒有標準逐字稿算過錯字率，本機抽樣時小聲段落反而是 FireRed 最穩
+MODEL_ADVICE = "💡 一般建議用 MOSS：會分辨說話者，適合多人對話；錄音很小聲時可以試試 FireRed。"
+
+
 def model_menu(engine: str) -> str:
-    return f"{title_line('🤖', '辨識模型')}\n目前使用：{engine}\n\n點按鈕切換："
+    return f"{title_line('🤖', '辨識模型')}\n目前使用：{engine}\n{MODEL_ADVICE}\n\n點按鈕切換："
 
 
 def switching(engine: str) -> str:
