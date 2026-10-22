@@ -171,24 +171,6 @@ def test_rejections_before_download():
     assert tt.NOT_READY == "⏳ 系統還在啟動，請稍後再試。"
 
 
-def test_model_texts():
-    assert tt.model_menu("moss") == (
-        "🤖 <b>辨識模型</b>\n目前使用：moss\n\n• <b>FireRed</b>：國語，最快、小聲段落最穩\n• <b>Breeze-26</b>：台灣國語／台語／中英夾雜，較慢\n• <b>MOSS</b>：自動分辨說話者\n💡 一般建議用 MOSS，適合多人對話；錄音很小聲時可以試試 FireRed。\n\n點按鈕切換："
-    )
-    assert tt.switching("breeze-26") == "⏳ 正在切換到 breeze-26…\n第一次使用要下載模型，可能需要幾分鐘。"
-    assert tt.switched("breeze-26") == "✅ 已切換到 breeze-26"
-    assert tt.already_active("moss") == "ℹ️ 目前已經是 moss"
-    assert tt.switch_busy(2) == "⚠️ 還有 2 件在處理或排隊，全部完成後再切換。"
-    assert tt.SWITCH_PREEMPTED == "⚠️ 有新音檔進來了，切換已取消；全部完成後再試。"
-    assert tt.switch_failed("breeze-26", "moss") == "❌ 切換到 breeze-26 失敗，已改回 moss。"
-    assert tt.switch_double_failed("breeze-26", "moss") == (
-        "❌ 切換到 breeze-26 失敗，改回 moss 也失敗。\n"
-        "目前無法轉錄，請用 /model 重試，或請管理員重新啟動 Bot。"
-    )
-    assert tt.unknown_model("whisper") == "⚠️ 沒有「whisper」這個模型\n可用：firered / breeze / moss"
-    assert "&lt;x&gt;" in tt.unknown_model("<x>")
-
-
 def test_stop_texts():
     assert tt.STOP_MENU == "⏹️ <b>要停止哪一個？</b>"
     assert tt.stop_button("a<b>.m4a", active=True) == "⏹ a<b>.m4a（轉錄中）"  # 按鈕不解析 HTML
@@ -238,7 +220,7 @@ def test_dynamic_names_are_escaped():
 
 
 def test_static_texts_have_no_html_special_chars():
-    static = [tt.START_TEXT, tt.HELP_TEXT, *tt.MODEL_BUTTON_LABELS.values()]
+    static = [tt.START_TEXT, tt.HELP_TEXT]
     static += [desc for _, desc in tt.BOT_COMMANDS]
     for text in static:
         bare = text.replace("<b>", "").replace("</b>", "")
@@ -270,11 +252,6 @@ def test_summary_speed_rounds_before_choosing_format_and_hides_tiny_values():
 
 def test_too_long_rounds_minutes_up_so_length_exceeds_limit():
     assert "長度 4 小時 1 分，上限 4 小時。" in tt.too_long("v.ogg", 14430, 14400)
-
-
-def test_unknown_model_truncates_long_input():
-    text = tt.unknown_model("x" * 4000)
-    assert "x" * 30 + "…" in text and len(text) < 100
 
 
 def test_summary_lists_queue_wait_separately():

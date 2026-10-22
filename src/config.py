@@ -12,12 +12,13 @@ import torch
 from dotenv import load_dotenv
 
 
-# 支援的 ASR 引擎。firered = FireRedASR2-AED（sidecar）；
-# breeze = Breeze-ASR-26 CT2（faster-whisper，台灣國語／台語，原生繁體）；
-# moss = MOSS-Transcribe-Diarize（sidecar，轉錄＋語者分離＋時間戳一次完成）；
-# modal = 同一條 MOSS 管線整檔交給 Modal 雲端 GPU 執行（src/modal_remote.py）。
-# 更多舊引擎（qwen / sensevoice）保留在 git tag multi-engine-final。
-SUPPORTED_ENGINES = ("firered", "breeze", "moss", "modal")
+# The only ASR_ENGINE value .env accepts: the bot host runs no model and sends every
+# file to the GPU container (src/modal_remote.py). The old local engines (firered /
+# breeze / moss, and qwen / sensevoice before them) live in git tag multi-engine-final.
+SUPPORTED_ENGINES = ("modal",)
+# Engine value used inside the GPU container: FireRed (text) and MOSS (speakers)
+# run in parallel and are merged by time (src/parallel_engine.py)
+CONTAINER_ENGINE = "firered+moss"
 
 # MOSS sidecar 的 attention 實作選項（auto = 裝了 flash-attn 就用 FA2，否則 sdpa）
 MOSS_ATTN_CHOICES = ("sdpa", "flash_attention_2", "auto")
@@ -46,8 +47,8 @@ class AppConfig:
     # 自架 server 的共享檔案目錄（主機側路徑，對應容器內 /var/lib/telegram-bot-api）
     telegram_local_dir: str = ""
 
-    # ASR 引擎（firered / breeze / moss / modal；見 SUPPORTED_ENGINES 註解）
-    asr_engine: str = "firered"
+    # ASR engine: "modal" for the bot and CLI; the container sets CONTAINER_ENGINE
+    asr_engine: str = "modal"
     enable_timestamps: bool = True
 
     # 音檔時長上限（秒）。整檔解碼進 RAM，超長檔會壓垮 WSL2 記憶體，
@@ -63,12 +64,6 @@ class AppConfig:
     # Bot 閒置多久後關閉 sidecar 釋放 VRAM；0 = 永不自動釋放
     # （所有引擎皆生效：firered / moss 關 sidecar，breeze 釋放 CT2 模型）
     firered_idle_timeout_sec: float = 1200.0
-
-    # Breeze-ASR-26 CT2 設定（faster-whisper；HF repo id 或本地路徑，
-    # 首次使用自動下載約 3GB 權重至 HF 快取）
-    breeze_model: str = "paulpengtw/faster-whisper-Breeze-ASR-26"
-    # CT2 compute type：CUDA 建議 float16；CPU 會自動退到 int8
-    breeze_compute_type: str = "float16"
 
     # MOSS-Transcribe-Diarize sidecar 設定（Python 3.12 + transformers 5，
     # 自帶語者分離與時間戳，不走 VAD／pyannote 路徑）
@@ -172,7 +167,8 @@ def _validate_config(config: "AppConfig") -> None:
     """啟動階段驗證設定值，錯誤的設定立即報錯而非靜默出怪結果。"""
     if config.asr_engine.lower() not in SUPPORTED_ENGINES:
         raise ValueError(
-            f"ASR_ENGINE 必須是 {' / '.join(SUPPORTED_ENGINES)} 其中之一，"
+            "ASR_ENGINE 只能是 modal：本機不跑模型，轉錄一律在 GPU 容器上執行；"
+            "舊版本機引擎在 git 標籤 multi-engine-final。"
             f"目前為：{config.asr_engine!r}"
         )
     if not 0.0 <= config.vocal_mix_ratio <= 1.0:
@@ -244,7 +240,7 @@ def load_config() -> AppConfig:
         ),
         telegram_api_base_url=os.getenv("TELEGRAM_API_BASE_URL", "").strip().rstrip("/"),
         telegram_local_dir=os.getenv("TELEGRAM_LOCAL_DIR", "").strip().rstrip("/"),
-        asr_engine=os.getenv("ASR_ENGINE", "firered"),
+        asr_engine=os.getenv("ASR_ENGINE", "modal"),
         enable_timestamps=os.getenv("ENABLE_TIMESTAMPS", "true").lower() == "true",
         max_audio_duration_sec=_env_float("MAX_AUDIO_DURATION_SEC", "14400"),
         firered_python=os.getenv(
@@ -258,10 +254,6 @@ def load_config() -> AppConfig:
         ),
         firered_port=_env_int("FIRERED_PORT", "8082"),
         firered_idle_timeout_sec=_env_float("FIRERED_IDLE_TIMEOUT_SEC", "1200"),
-        breeze_model=os.getenv(
-            "BREEZE_MODEL", "paulpengtw/faster-whisper-Breeze-ASR-26"
-        ),
-        breeze_compute_type=os.getenv("BREEZE_COMPUTE_TYPE", "float16"),
         moss_python=os.getenv("MOSS_PYTHON", f"{_FIRERED_BASE}/venv_moss/bin/python"),
         moss_model_dir=os.getenv(
             "MOSS_MODEL_DIR",

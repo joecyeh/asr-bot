@@ -123,7 +123,7 @@ def test_cleanup_stale_temp_files_startup_removes_fresh(monkeypatch, tmp_path):
 
 
 # =====================================================
-# /model 指令
+# Shared Telegram fakes
 # =====================================================
 
 _HTML_ENTITY = re.compile(r"&(lt|gt|amp|quot|#\d+|#x[0-9a-fA-F]+);")
@@ -214,276 +214,6 @@ def _fake_context(args=None):
     return SimpleNamespace(args=args or [])
 
 
-class _SpyModel:
-    """記錄 close() 呼叫次數的假模型。"""
-
-    def __init__(self):
-        self.close_calls = 0
-
-    def close(self):
-        self.close_calls += 1
-
-
-def test_cmd_model_rejects_unauthorized_user(monkeypatch):
-    config = AppConfig()
-    config.asr_engine = "firered"
-    config.telegram_allowed_user_ids = frozenset({1})
-    old_model = object()
-    monkeypatch.setattr(tb, "_config", config)
-    monkeypatch.setattr(tb, "_model", old_model)
-
-    update = _fake_update(user_id=999)
-    asyncio.run(tb.cmd_model(update, _fake_context(["breeze"])))
-
-    assert "🚫" in update.message.replies[0]
-    assert config.asr_engine == "firered"  # 未切換
-    assert tb._model is old_model  # 模型未被卸載
-
-
-def test_cmd_model_without_args_shows_keyboard(monkeypatch):
-    config = AppConfig()
-    config.asr_engine = "firered"
-    monkeypatch.setattr(tb, "_config", config)
-    monkeypatch.setattr(tb, "_model", object())
-
-    update = _fake_update()
-    asyncio.run(tb.cmd_model(update, _fake_context([])))
-
-    reply = update.message.replies[0]
-    assert "目前使用：firered" in reply
-
-    markup = update.message.reply_markups[0]
-    assert markup is not None
-    callback_data = [
-        btn.callback_data for row in markup.inline_keyboard for btn in row
-    ]
-    assert callback_data == ["model:firered", "model:breeze", "model:modal"]
-
-
-def test_cmd_model_rejects_unknown_model(monkeypatch):
-    config = AppConfig()
-    config.asr_engine = "firered"
-    old_model = object()
-    monkeypatch.setattr(tb, "_config", config)
-    monkeypatch.setattr(tb, "_model", old_model)
-
-    update = _fake_update()
-    asyncio.run(tb.cmd_model(update, _fake_context(["whisper"])))
-
-    assert "沒有「whisper」這個模型" in update.message.replies[0]
-    assert config.asr_engine == "firered"
-    assert tb._model is old_model
-
-
-def test_cmd_model_noop_when_already_active(monkeypatch):
-    config = AppConfig()
-    config.asr_engine = "firered"
-    old_model = object()
-    monkeypatch.setattr(tb, "_config", config)
-    monkeypatch.setattr(tb, "_model", old_model)
-
-    update = _fake_update()
-    asyncio.run(tb.cmd_model(update, _fake_context(["firered"])))
-
-    assert "目前已經是" in update.message.replies[0]
-    assert tb._model is old_model
-
-
-def test_cmd_model_switches_model_and_closes_old(monkeypatch):
-    """切換須：先 close() 舊模型（收 sidecar／釋放 VRAM）→ 載入新模型。"""
-    config = AppConfig()
-    config.asr_engine = "firered"
-    old_model = _SpyModel()
-    new_model = object()
-    load_calls = []
-
-    def fake_load_model(cfg):
-        load_calls.append(cfg.asr_engine)
-        return new_model
-
-    monkeypatch.setattr(tb, "_config", config)
-    monkeypatch.setattr(tb, "_model", old_model)
-    monkeypatch.setattr(tb, "_model_released_for_idle", True)
-    monkeypatch.setattr(tb, "load_model", fake_load_model)
-
-    update = _fake_update()
-    asyncio.run(tb.cmd_model(update, _fake_context(["breeze"])))
-
-    assert old_model.close_calls == 1
-    assert load_calls == ["breeze"]
-    assert config.asr_engine == "breeze"
-    assert tb._model is new_model
-    # 新模型剛載好，閒置釋放旗標必須歸零，否則下一輪 idle 檢查會誤判
-    assert tb._model_released_for_idle is False
-    assert any("✅" in e for e in update.message.sent[0].edits)
-
-
-def test_cmd_model_rolls_back_on_load_failure(monkeypatch):
-    config = AppConfig()
-    config.asr_engine = "firered"
-    rollback_model = object()
-    load_calls = []
-
-    def fake_load_model(cfg):
-        load_calls.append(cfg.asr_engine)
-        if cfg.asr_engine == "breeze":
-            raise RuntimeError("模擬載入失敗")
-        return rollback_model
-
-    monkeypatch.setattr(tb, "_config", config)
-    monkeypatch.setattr(tb, "_model", _SpyModel())
-    monkeypatch.setattr(tb, "load_model", fake_load_model)
-
-    update = _fake_update()
-    asyncio.run(tb.cmd_model(update, _fake_context(["breeze"])))
-
-    assert load_calls == ["breeze", "firered"]
-    assert config.asr_engine == "firered"  # 已還原
-    assert tb._model is rollback_model
-    edits = update.message.sent[0].edits
-    assert any("❌" in e and "已改回" in e for e in edits)
-
-
-def test_cmd_model_close_failure_does_not_block_switch(monkeypatch):
-    """舊模型 close() 拋例外不得中斷切換（目標是換上新模型）。"""
-    config = AppConfig()
-    config.asr_engine = "firered"
-    new_model = object()
-
-    class _BrokenModel:
-        def close(self):
-            raise RuntimeError("sidecar 收屍失敗")
-
-    monkeypatch.setattr(tb, "_config", config)
-    monkeypatch.setattr(tb, "_model", _BrokenModel())
-    monkeypatch.setattr(tb, "load_model", lambda cfg: new_model)
-
-    update = _fake_update()
-    asyncio.run(tb.cmd_model(update, _fake_context(["breeze"])))
-
-    assert config.asr_engine == "breeze"
-    assert tb._model is new_model
-    assert any("✅" in e for e in update.message.sent[0].edits)
-
-
-def test_cmd_model_rejected_while_transcribing(monkeypatch):
-    """有音檔處理中／排隊中時拒絕切換：切換會默默排隊等鎖且改變佇列檔案的引擎。"""
-    config = AppConfig()
-    config.asr_engine = "breeze"
-    old_model = object()
-    monkeypatch.setattr(tb, "_config", config)
-    monkeypatch.setattr(tb, "_model", old_model)
-    monkeypatch.setattr(tb, "_processing_audio_count", 2)
-    monkeypatch.setattr(
-        tb, "load_model",
-        lambda cfg: (_ for _ in ()).throw(AssertionError("不應嘗試載入")),
-    )
-
-    update = _fake_update()
-    asyncio.run(tb.cmd_model(update, _fake_context(["firered"])))
-
-    assert "在處理或排隊" in update.message.replies[0]
-    assert config.asr_engine == "breeze"  # 未切換
-    assert tb._model is old_model  # 模型未被卸載
-
-
-def test_switch_model_cancels_if_audio_arrives_before_lock(monkeypatch):
-    """busy 檢查通過後、取得鎖前有音檔進入（TOCTOU）：鎖內重查要取消切換。"""
-    config = AppConfig()
-    config.asr_engine = "breeze"
-    old_model = object()
-    monkeypatch.setattr(tb, "_config", config)
-    monkeypatch.setattr(tb, "_model", old_model)
-    monkeypatch.setattr(tb, "_processing_audio_count", 1)  # 模擬搶先進入的音檔
-    monkeypatch.setattr(
-        tb, "load_model",
-        lambda cfg: (_ for _ in ()).throw(AssertionError("不應嘗試載入")),
-    )
-    edits = []
-
-    async def edit(text):
-        edits.append(text)
-
-    asyncio.run(tb._switch_model("firered", edit))
-
-    assert any("切換已取消" in e for e in edits)
-    assert config.asr_engine == "breeze"
-    assert tb._model is old_model
-
-
-def test_switch_model_rollback_restores_idle_flags(monkeypatch):
-    """回退成功也要重設閒置釋放狀態機，否則 idle loop 從此失效。"""
-    config = AppConfig()
-    config.asr_engine = "firered"
-    rollback_model = object()
-
-    def fake_load_model(cfg):
-        if cfg.asr_engine == "breeze":
-            raise RuntimeError("模擬載入失敗")
-        return rollback_model
-
-    monkeypatch.setattr(tb, "_config", config)
-    monkeypatch.setattr(tb, "_model", object())
-    monkeypatch.setattr(tb, "_model_released_for_idle", True)
-    monkeypatch.setattr(tb, "load_model", fake_load_model)
-    edits = []
-
-    async def edit(text):
-        edits.append(text)
-
-    asyncio.run(tb._switch_model("breeze", edit))
-
-    assert tb._model is rollback_model
-    assert tb._model_released_for_idle is False
-    assert any("已改回" in e for e in edits)
-
-
-def test_switch_model_rollback_edit_failure_not_misreported(monkeypatch):
-    """回退成功但 Telegram edit 失敗：不得誤報「回退也失敗」，模型狀態要正確。"""
-    config = AppConfig()
-    config.asr_engine = "firered"
-    rollback_model = object()
-
-    def fake_load_model(cfg):
-        if cfg.asr_engine == "breeze":
-            raise RuntimeError("模擬載入失敗")
-        return rollback_model
-
-    monkeypatch.setattr(tb, "_config", config)
-    monkeypatch.setattr(tb, "_model", object())
-    monkeypatch.setattr(tb, "load_model", fake_load_model)
-
-    async def edit(text):
-        raise RuntimeError("Telegram 暫時異常")
-
-    asyncio.run(tb._switch_model("breeze", edit))  # 不得拋例外
-
-    assert tb._model is rollback_model  # 回退確實成功
-    assert config.asr_engine == "firered"
-
-
-def test_cmd_model_reloads_current_engine_when_model_missing(monkeypatch):
-    """雙重失敗後 _model=None：/model <目前引擎> 應觸發重載而非回「已是」。"""
-    config = AppConfig()
-    config.asr_engine = "firered"
-    reloaded = object()
-    load_calls = []
-
-    def fake_load_model(cfg):
-        load_calls.append(cfg.asr_engine)
-        return reloaded
-
-    monkeypatch.setattr(tb, "_config", config)
-    monkeypatch.setattr(tb, "_model", None)
-    monkeypatch.setattr(tb, "load_model", fake_load_model)
-
-    update = _fake_update()
-    asyncio.run(tb.cmd_model(update, _fake_context(["firered"])))
-
-    assert load_calls == ["firered"]
-    assert tb._model is reloaded
-
-
 def test_process_audio_queues_during_switch_and_reports_missing_model(monkeypatch, tmp_path):
     """切換期間（_model=None）上傳不得被「系統尚未就緒」退件；
     進入席位後模型仍為 None（雙重失敗）才明確告知。"""
@@ -528,23 +258,6 @@ def test_process_audio_queues_during_switch_and_reports_missing_model(monkeypatc
         assert not tb._transcription_queue  # 佇列有清乾淨
 
     asyncio.run(scenario())
-
-
-def test_model_callback_rejected_while_queue_nonempty(monkeypatch):
-    config = AppConfig()
-    config.asr_engine = "breeze"
-    old_model = object()
-    queue = tb.deque([tb._QueuedTranscription(display_name="a.m4a")])
-    monkeypatch.setattr(tb, "_config", config)
-    monkeypatch.setattr(tb, "_model", old_model)
-    monkeypatch.setattr(tb, "_transcription_queue", queue)
-
-    update = _fake_callback_update("model:firered")
-    asyncio.run(tb.handle_model_callback(update, _fake_context()))
-
-    assert any("在處理或排隊" in e for e in update.callback_query.edits)
-    assert config.asr_engine == "breeze"
-    assert tb._model is old_model
 
 
 # =====================================================
@@ -761,77 +474,6 @@ def test_process_audio_cancelled_during_download_skips_transcription(
         assert not tb._transcription_queue
 
     asyncio.run(scenario())
-
-
-# =====================================================
-# /model inline keyboard callback
-# =====================================================
-
-def test_model_callback_rejects_unauthorized_user(monkeypatch):
-    config = AppConfig()
-    config.asr_engine = "firered"
-    config.telegram_allowed_user_ids = frozenset({1})
-    old_model = object()
-    monkeypatch.setattr(tb, "_config", config)
-    monkeypatch.setattr(tb, "_model", old_model)
-
-    update = _fake_callback_update("model:breeze", user_id=999)
-    asyncio.run(tb.handle_model_callback(update, _fake_context()))
-
-    text, show_alert = update.callback_query.answers[0]
-    assert "🚫" in text
-    assert show_alert is True
-    assert config.asr_engine == "firered"
-    assert tb._model is old_model
-    assert update.callback_query.edits == []  # 未進入切換流程
-
-
-def test_model_callback_switches_model(monkeypatch):
-    config = AppConfig()
-    config.asr_engine = "firered"
-    new_model = object()
-
-    monkeypatch.setattr(tb, "_config", config)
-    monkeypatch.setattr(tb, "_model", _SpyModel())
-    monkeypatch.setattr(tb, "load_model", lambda cfg: new_model)
-
-    update = _fake_callback_update("model:breeze")
-    asyncio.run(tb.handle_model_callback(update, _fake_context()))
-
-    assert config.asr_engine == "breeze"
-    assert tb._model is new_model
-    edits = update.callback_query.edits
-    assert any("⏳" in e for e in edits)  # 先顯示切換中
-    assert any("✅" in e for e in edits)  # 完成後更新結果
-
-
-def test_model_callback_rejects_unknown_model(monkeypatch):
-    config = AppConfig()
-    config.asr_engine = "firered"
-    old_model = object()
-    monkeypatch.setattr(tb, "_config", config)
-    monkeypatch.setattr(tb, "_model", old_model)
-
-    update = _fake_callback_update("model:whisper")
-    asyncio.run(tb.handle_model_callback(update, _fake_context()))
-
-    assert any("沒有「whisper」這個模型" in e for e in update.callback_query.edits)
-    assert config.asr_engine == "firered"
-    assert tb._model is old_model
-
-
-def test_model_callback_noop_when_already_active(monkeypatch):
-    config = AppConfig()
-    config.asr_engine = "firered"
-    old_model = object()
-    monkeypatch.setattr(tb, "_config", config)
-    monkeypatch.setattr(tb, "_model", old_model)
-
-    update = _fake_callback_update("model:firered")
-    asyncio.run(tb.handle_model_callback(update, _fake_context()))
-
-    assert any("目前已經是" in e for e in update.callback_query.edits)
-    assert tb._model is old_model
 
 
 def test_display_file_name_strips_paths_controls_and_truncates():
@@ -1084,7 +726,7 @@ def test_process_audio_splits_processing_time_from_queue_wait(monkeypatch):
         clock = [100.0]
         monkeypatch.setattr(tb, "monotonic", lambda: clock[0])
         monkeypatch.setattr(tb, "_model", object())
-        monkeypatch.setattr(tb, "_config", AppConfig())
+        monkeypatch.setattr(tb, "_config", AppConfig(asr_engine="firered"))
         monkeypatch.setattr(tb, "_transcribe_lock", asyncio.Lock())
         monkeypatch.setattr(tb, "_queue_notice_lock", asyncio.Lock())
         monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
@@ -1341,7 +983,7 @@ def test_cmd_status_shows_active_file_and_waiting_count(monkeypatch):
         for name in ("active.m4a", "next.mp3", "last.wav"):
             queue.append(tb._QueuedTranscription(name))
 
-        monkeypatch.setattr(tb, "_config", AppConfig())
+        monkeypatch.setattr(tb, "_config", AppConfig(asr_engine="firered"))
         monkeypatch.setattr(tb, "_transcription_queue", queue)
         monkeypatch.setattr(tb, "_active_transcription_name", "active.m4a")
         monkeypatch.setattr(tb.asyncio, "to_thread", immediate_to_thread)
@@ -1595,18 +1237,6 @@ def test_create_bot_registers_global_error_handler(monkeypatch):
     assert len(app.error_handlers) >= 1
     assert not tb._transcription_queue
     assert tb._active_transcription_name is None
-
-
-def test_model_keyboard_marks_current_engine(monkeypatch):
-    """/model 按鈕要標出目前使用中的引擎，不必先看訊息文字。"""
-    config = AppConfig()
-    config.asr_engine = "modal"
-    monkeypatch.setattr(tb, "_config", config)
-
-    labels = [btn.text for row in tb._model_keyboard().inline_keyboard for btn in row]
-
-    assert [lbl.startswith("✅ ") for lbl in labels] == [False, False, True]
-    assert labels[2] == "✅ MOSS"
 
 
 def test_cmd_status_reports_idle_released_model(monkeypatch):
@@ -1888,100 +1518,6 @@ def test_modal_engine_display_name_and_completion_tag(monkeypatch):
     assert "Modal" not in done and "雲端" not in done
 
 
-def _record_loads(monkeypatch, engine):
-    config = AppConfig()
-    config.asr_engine = engine
-    load_calls = []
-
-    def fake_load_model(cfg):
-        load_calls.append(cfg.asr_engine)
-        return object()
-
-    monkeypatch.setattr(tb, "_config", config)
-    monkeypatch.setattr(tb, "_model", _SpyModel())
-    monkeypatch.setattr(tb, "load_model", fake_load_model)
-    return config, load_calls
-
-
-def test_cmd_model_moss_switches_to_remote_engine(monkeypatch):
-    config, load_calls = _record_loads(monkeypatch, "firered")
-
-    update = _fake_update()
-    asyncio.run(tb.cmd_model(update, _fake_context(["moss"])))
-
-    assert load_calls == ["modal"]
-    assert config.asr_engine == "modal"
-    assert "Modal" not in update.message.replies[0]
-
-
-def test_model_callback_moss_from_old_keyboard_switches_to_remote_engine(monkeypatch):
-    config, load_calls = _record_loads(monkeypatch, "firered")
-
-    asyncio.run(tb.handle_model_callback(_fake_callback_update("model:moss"), _fake_context()))
-
-    assert load_calls == ["modal"]
-    assert config.asr_engine == "modal"
-
-
-def test_cmd_model_moss_is_noop_when_remote_engine_active(monkeypatch):
-    _, load_calls = _record_loads(monkeypatch, "modal")
-
-    update = _fake_update()
-    asyncio.run(tb.cmd_model(update, _fake_context(["moss"])))
-
-    assert update.message.replies[0] == "ℹ️ 目前已經是 moss"
-    assert load_calls == []
-
-
-def test_user_facing_model_lists_hide_remote_engine_name(monkeypatch):
-    """使用者只看到一個 moss；說明文字、選單與錯誤訊息都不提 modal、Modal、雲端。"""
-    config = AppConfig()
-    config.asr_engine = "firered"
-    monkeypatch.setattr(tb, "_config", config)
-    monkeypatch.setattr(tb, "_model", object())
-
-    unknown = _fake_update()
-    asyncio.run(tb.cmd_model(unknown, _fake_context(["whisper"])))
-    start = _fake_update()
-    asyncio.run(tb.cmd_start(start, _fake_context()))
-    help_ = _fake_update()
-    asyncio.run(tb.cmd_help(help_, _fake_context()))
-    model_desc = dict(tb.BOT_COMMANDS)["model"]
-    buttons = [btn.text for row in tb._model_keyboard().inline_keyboard for btn in row]
-
-    texts = [unknown.message.replies[0], start.message.replies[0], help_.message.replies[0],
-             model_desc]
-    for text in (unknown.message.replies[0], help_.message.replies[0], model_desc):
-        assert "firered / breeze / moss" in text
-    assert "分出不同的說話者（moss 模型）" in start.message.replies[0]
-    for text in texts + buttons:
-        assert "modal" not in text.lower() and "雲端" not in text
-
-
-def test_cmd_model_modal_rolls_back_when_remote_unavailable(monkeypatch):
-    config = AppConfig()
-    config.asr_engine = "moss"
-    rollback_model = object()
-    load_calls = []
-
-    def fake_load_model(cfg):
-        load_calls.append(cfg.asr_engine)
-        if cfg.asr_engine == "modal":
-            raise RuntimeError("Modal 上找不到轉錄 function，請先執行 modal deploy")
-        return rollback_model
-
-    monkeypatch.setattr(tb, "_config", config)
-    monkeypatch.setattr(tb, "_model", _SpyModel())
-    monkeypatch.setattr(tb, "load_model", fake_load_model)
-
-    update = _fake_update()
-    asyncio.run(tb.cmd_model(update, _fake_context(["modal"])))
-
-    assert load_calls == ["modal", "moss"]
-    assert config.asr_engine == "moss"
-    assert any("已改回" in e for e in update.message.sent[0].edits)
-
-
 def test_shutdown_sets_cancel_flag_before_waiting_for_worker(monkeypatch):
     import threading
 
@@ -2199,6 +1735,25 @@ def test_cmd_status_remote_engine_without_ready_model_skips_local_gpu(monkeypatc
 # --- telegram-ui-polish：版型與 HTML ---
 
 
+def test_create_bot_registers_no_model_handlers(monkeypatch):
+    from telegram import CallbackQuery, Update, User
+    from telegram.ext import CallbackQueryHandler, CommandHandler
+
+    monkeypatch.setattr(tb, "cleanup_stale_temp_files", lambda **k: None)
+    app = tb.create_bot(model=object(), config=AppConfig(telegram_bot_token="123:abc"))
+    handlers = [h for group in app.handlers.values() for h in group]
+    commands = set().union(*(h.commands for h in handlers if isinstance(h, CommandHandler)))
+    # A button left on an old /model menu must not reach any handler
+    old_button = Update(1, callback_query=CallbackQuery(
+        "q", User(42, "u", False), chat_instance="c", data="model:modal"
+    ))
+
+    assert commands == {"start", "help", "status", "stop"}
+    assert not any(
+        h.check_update(old_button) for h in handlers if isinstance(h, CallbackQueryHandler)
+    )
+
+
 def test_create_bot_sends_html_by_default():
     app = tb.create_bot(model=object(), config=AppConfig(telegram_bot_token="123:abc"))
     assert app.bot.defaults.parse_mode == "HTML"
@@ -2276,15 +1831,6 @@ def test_stop_result_escapes_file_name(monkeypatch):
     )
 
 
-def test_unknown_model_name_is_escaped(monkeypatch):
-    _record_loads(monkeypatch, "modal")
-
-    update = _fake_update()
-    asyncio.run(tb.cmd_model(update, _fake_context(["<x>"])))
-
-    assert update.message.replies[0] == "⚠️ 沒有「&lt;x&gt;」這個模型\n可用：firered / breeze / moss"
-
-
 def test_start_help_and_command_menu_texts(monkeypatch):
     monkeypatch.setattr(tb, "_config", AppConfig())
     start, help_ = _fake_update(), _fake_update()
@@ -2342,44 +1888,6 @@ def test_cmd_status_full_layout_with_current_step(monkeypatch):
     )
 
 
-def test_cmd_model_menu_and_switch_texts(monkeypatch):
-    config, _ = _record_loads(monkeypatch, "modal")
-
-    menu = _fake_update()
-    asyncio.run(tb.cmd_model(menu, _fake_context([])))
-    labels = [b.text for row in menu.message.reply_markups[0].inline_keyboard for b in row]
-    switch = _fake_update()
-    asyncio.run(tb.cmd_model(switch, _fake_context(["breeze"])))
-
-    assert menu.message.replies[0] == (
-        "🤖 <b>辨識模型</b>\n目前使用：moss\n\n• <b>FireRed</b>：國語，最快、小聲段落最穩\n• <b>Breeze-26</b>：台灣國語／台語／中英夾雜，較慢\n• <b>MOSS</b>：自動分辨說話者\n💡 一般建議用 MOSS，適合多人對話；錄音很小聲時可以試試 FireRed。\n\n點按鈕切換："
-    )
-    assert labels == ["FireRed", "Breeze-26", "✅ MOSS"]
-    assert len(menu.message.reply_markups[0].inline_keyboard) == 1  # 三顆排成一列
-    assert switch.message.replies[0] == (
-        "⏳ 正在切換到 breeze-26…\n第一次使用要下載模型，可能需要幾分鐘。"
-    )
-    assert switch.message.sent[0].edits[-1] == "✅ 已切換到 breeze-26"
-
-
-def test_cmd_model_double_failure_text(monkeypatch):
-    config = AppConfig(asr_engine="modal")
-
-    def failing_load(cfg):
-        raise RuntimeError("boom")
-
-    monkeypatch.setattr(tb, "_config", config)
-    monkeypatch.setattr(tb, "_model", _SpyModel())
-    monkeypatch.setattr(tb, "load_model", failing_load)
-    update = _fake_update()
-    asyncio.run(tb.cmd_model(update, _fake_context(["breeze"])))
-
-    assert update.message.sent[0].edits[-1] == (
-        "❌ 切換到 breeze-26 失敗，改回 moss 也失敗。\n"
-        "目前無法轉錄，請用 /model 重試，或請管理員重新啟動 Bot。"
-    )
-
-
 def test_stop_menu_title(monkeypatch):
     e1 = tb._QueuedTranscription(display_name="a.m4a")
     monkeypatch.setattr(tb, "_config", AppConfig())
@@ -2426,8 +1934,8 @@ def test_unauthorized_popup_is_plain_text(monkeypatch):
     config = AppConfig()
     config.telegram_allowed_user_ids = frozenset({1})
     monkeypatch.setattr(tb, "_config", config)
-    update = _fake_callback_update("model:breeze", user_id=999)
-    asyncio.run(tb.handle_model_callback(update, _fake_context()))
+    update = _fake_callback_update(f"stop:{tb._STOP_MENU_NONCE}:1", user_id=999)
+    asyncio.run(tb.handle_stop_callback(update, _fake_context()))
 
     assert update.callback_query.answers[0] == ("🚫 你沒有使用這個 Bot 的權限。", True)
 
@@ -2461,25 +1969,6 @@ def test_html_validator_rejects_stray_brackets():
     for bad in ("/model <名稱>", "a & b", "<i>x</i>", "✅ <b>完成", "</b>x<b>", "<b><b>x</b></b>"):
         with pytest.raises(AssertionError):
             _assert_telegram_html(bad)
-
-
-def test_cmd_status_engine_switch_during_query_does_not_mix_machines(monkeypatch):
-    """查遠端 GPU 的途中 /model 切到本機：整塊硬體資訊仍來自同一台，不會接上本機 RAM。"""
-    from src.modal_remote import RemoteGpuStatus
-
-    class _SwitchingModel:
-        def remote_gpu_status(self):
-            tb._model = None  # /model firered 在查詢途中落地
-            tb._config.asr_engine = "firered"
-            return RemoteGpuStatus(
-                "snapshot", csv_row="NVIDIA L40S, 2048, 46068, 37, 41", age_sec=1, ram_used_mb=6144
-            )
-
-    text = _status_reply(monkeypatch, _SwitchingModel())
-
-    assert [line for line in text.splitlines() if line.startswith("💾")] == [
-        "💾 RAM：6.0 / 16.0 GB（38%）"
-    ]
 
 
 def test_local_ram_line_uses_meminfo_used_and_total(monkeypatch):

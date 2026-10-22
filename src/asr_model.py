@@ -1,19 +1,22 @@
 """
-ASR 模型載入模組。
+ASR model loading.
 
-firered = FireRedASR2-AED（sidecar 架構）；breeze = Breeze-ASR-26 CT2
-（faster-whisper）；moss = MOSS-Transcribe-Diarize（sidecar，自帶語者分離）；
-modal = 同一條 MOSS 管線整檔交給 Modal 雲端 GPU（src/modal_remote.py）。
-更多舊引擎保留於 git tag multi-engine-final。
+firered+moss (CONTAINER_ENGINE) = FireRed text and MOSS speakers in parallel, used
+inside the GPU container (src/parallel_engine.py); modal = the bot/CLI side, which
+sends the whole file to that container (src/modal_remote.py). Older engines live in
+git tag multi-engine-final.
 """
 
 from .asr_base import ASRModelBase
-from .config import AppConfig, SUPPORTED_ENGINES
+from .config import AppConfig, CONTAINER_ENGINE, SUPPORTED_ENGINES
 
 
 def load_model(config: AppConfig) -> ASRModelBase:
     """
     根據設定載入 ASR 模型。
+
+    Does not validate .env values: the container builds its config with
+    CONTAINER_ENGINE, which .env never accepts.
 
     Args:
         config: 應用程式設定。
@@ -23,17 +26,9 @@ def load_model(config: AppConfig) -> ASRModelBase:
     """
     engine = config.asr_engine.lower()
 
-    if engine == "firered":
-        from .firered_model import load_firered_model
-        return load_firered_model(config)
-
-    if engine == "breeze":
-        from .breeze_model import load_breeze_model
-        return load_breeze_model(config)
-
-    if engine == "moss":
-        from .moss_model import load_moss_model
-        return load_moss_model(config)
+    if engine == CONTAINER_ENGINE:
+        from .parallel_engine import ParallelEngine
+        return ParallelEngine(config)
 
     if engine == "modal":
         from .modal_remote import RemoteTranscriber
@@ -41,5 +36,5 @@ def load_model(config: AppConfig) -> ASRModelBase:
 
     raise ValueError(
         f"不支援的 ASR 引擎：{engine}，"
-        f"請選擇 {' / '.join(repr(e) for e in SUPPORTED_ENGINES)}"
+        f"請選擇 {' / '.join(repr(e) for e in (CONTAINER_ENGINE, *SUPPORTED_ENGINES))}"
     )

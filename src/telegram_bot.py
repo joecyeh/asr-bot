@@ -5,7 +5,6 @@ Telegram Bot 模組。
 """
 
 import asyncio
-import gc
 import itertools
 import os
 import uuid
@@ -19,7 +18,6 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from time import monotonic
 
-import torch
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ParseMode
 from telegram.ext import (
@@ -32,9 +30,8 @@ from telegram.ext import (
     filters,
 )
 
-from .asr_model import load_model
 from .audio_utils import cleanup_stale_temp_files, cleanup_temp_files, is_supported_audio
-from .config import AppConfig, SUPPORTED_ENGINES
+from .config import AppConfig
 from .gpu_status import (
     NvidiaSmiNoOutput,
     format_gpu_rows,
@@ -415,239 +412,13 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 BOT_COMMANDS = tt.BOT_COMMANDS
 
 
-# /model 指令的按鈕清單（label, engine）。
-# MOSS 只走遠端 GPU；本機 MOSS 只能由 .env 的 ASR_ENGINE=moss 啟用
-_MODEL_BUTTONS = [
-    (tt.MODEL_BUTTON_LABELS[engine], engine) for engine in ("firered", "breeze", "modal")
-]
-
 # 引擎顯示名稱（設定與 SUPPORTED_ENGINES 仍用 key；此表僅影響訊息呈現）。
 # 使用者看到的文字不提 Modal 或雲端：對使用者來說遠端引擎就是 moss
-_ENGINE_DISPLAY = {"breeze": "breeze-26", "modal": "moss", "moss": "moss（本機）"}
-# 使用者輸入的別名 → 引擎 key（讓 /model breeze-26 也通；moss 一律走遠端）
-_ENGINE_ALIASES = {"breeze-26": "breeze", "moss": "modal"}
+_ENGINE_DISPLAY = {"modal": "moss", "moss": "moss（本機）"}
 
 
 def _engine_display(engine: str) -> str:
     return _ENGINE_DISPLAY.get(engine.lower(), engine)
-
-
-def _transcription_busy_notice() -> str | None:
-    """
-    有音檔處理中／排隊中時回傳拒絕切換的說明文字，閒置時回傳 None。
-
-    切換要等轉錄鎖，處理中按下去只會默默排隊（可能一等數十分鐘），
-    且會改變佇列中檔案使用的引擎——直接拒絕比較不會誤導。
-    """
-    busy = _processing_audio_count or _transcription_queue or _active_transcription_name
-    if not busy:
-        return None
-    count = max(_processing_audio_count, len(_transcription_queue))
-    return tt.switch_busy(count)
-
-
-def _model_keyboard() -> InlineKeyboardMarkup:
-    """組出 /model 的模型切換按鈕：只放名稱、排成一列（目前使用中的引擎標 ✅）。"""
-    current = _config.asr_engine.lower() if _config else ""
-    return InlineKeyboardMarkup([[
-        InlineKeyboardButton(
-            ("✅ " if engine == current else "") + label,
-            callback_data=f"model:{engine}",
-        )
-        for label, engine in _MODEL_BUTTONS
-    ]])
-
-
-async def _switch_model(target: str, edit) -> None:
-    """
-    執行模型切換（/model 指令與按鈕 callback 共用）。
-
-    在 _transcribe_lock 內先卸載舊模型（含 close()：FireRed / MOSS 要收 sidecar、
-    Breeze 要釋放 CT2 模型，GPU 同時放不下兩個模型）、再載入新模型；
-    載入失敗回退原模型。切換為 runtime 狀態，不寫回 .env——
-    重啟後回到 .env 的 ASR_ENGINE。
-
-    Args:
-        target: 目標引擎名稱（已通過白名單與 SUPPORTED_ENGINES 驗證）。
-        edit: async callable(text)，用於更新進度／結果訊息。
-    """
-    global _model, _config, _model_released_for_idle, _last_audio_activity_at
-    logger = _get_logger()
-
-    # 在轉錄鎖內切換，避免轉錄進行到一半時換掉模型
-    async with _transcribe_lock:
-        # 鎖內重查：busy 檢查到取得鎖之間可能有新音檔入列或另一個切換先執行
-        # （TOCTOU），以取得鎖當下的狀態為準
-        if _processing_audio_count or _transcription_queue:
-            await edit(tt.SWITCH_PREEMPTED)
-            return
-        if target == _config.asr_engine.lower() and _model is not None:
-            await edit(tt.already_active(_engine_display(target)))
-            return
-
-        old_engine = _config.asr_engine
-
-        # 先卸載舊模型釋放 VRAM；卸載失敗照樣繼續（目標是換上新模型）。
-        # 整段丟 worker thread：close/gc/empty_cache 都可能卡數百 ms，
-        # 不可佔住 event loop
-        old_model = _model
-        _model = None
-
-        def _unload():
-            if old_model is not None:
-                close = getattr(old_model, "close", None)
-                if callable(close):
-                    close()
-            gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
-
-        try:
-            await asyncio.to_thread(_unload)
-        except Exception:
-            logger.error("卸載舊模型時發生錯誤，仍繼續切換", exc_info=True)
-        del old_model
-
-        _config.asr_engine = target
-        try:
-            # 丟 worker thread 載入，避免卡住 event loop
-            _model = await asyncio.to_thread(load_model, _config)
-        except Exception as e:
-            logger.error(f"切換模型至 {target} 失敗：{e}", exc_info=True)
-            # 回退：還原設定並重載原模型
-            _config.asr_engine = old_engine
-            try:
-                _model = await asyncio.to_thread(load_model, _config)
-            except Exception as e2:
-                logger.error(f"回退模型 {old_engine} 重載失敗：{e2}", exc_info=True)
-                try:
-                    await edit(
-                        tt.switch_double_failed(
-                            _engine_display(target), _engine_display(old_engine)
-                        )
-                    )
-                except Exception:
-                    logger.warning("更新切換結果訊息失敗", exc_info=True)
-                return
-            # 回退成功也要恢復閒置釋放狀態機（否則 idle loop 會誤以為已釋放）
-            _model_released_for_idle = False
-            _last_audio_activity_at = monotonic()
-            # UI 通知與模型載入分開處理：edit 失敗不代表回退失敗
-            try:
-                await edit(
-                    tt.switch_failed(_engine_display(target), _engine_display(old_engine))
-                )
-            except Exception:
-                logger.warning("回退成功，但更新 Telegram 訊息失敗", exc_info=True)
-            return
-        # 新模型剛載好視同一次活動：閒置釋放計時器重新起算
-        _model_released_for_idle = False
-        _last_audio_activity_at = monotonic()
-
-    logger.info(f"ASR 模型已切換：{old_engine} → {target}")
-    try:
-        await edit(tt.switched(_engine_display(target)))
-    except Exception:
-        logger.warning("切換成功，但更新 Telegram 訊息失敗", exc_info=True)
-
-
-async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """
-    處理 /model 指令：查看或切換語音辨識模型。
-
-    - 無參數：顯示目前模型 + inline keyboard 按鈕（點按鈕即切換）。
-    - /model <名稱>：直接切換（進階用法）。
-    """
-    global _config
-    logger = _get_logger()
-
-    if await _reject_if_unauthorized(update):
-        return
-
-    if _config is None:
-        await update.message.reply_text(tt.NOT_READY)
-        return
-
-    # 無參數：顯示目前模型與切換按鈕
-    if not context.args:
-        await update.message.reply_text(
-            tt.model_menu(_engine_display(_config.asr_engine)),
-            reply_markup=_model_keyboard(),
-        )
-        return
-
-    target = context.args[0].strip().lower()
-    target = _ENGINE_ALIASES.get(target, target)
-    if target not in SUPPORTED_ENGINES:
-        await update.message.reply_text(tt.unknown_model(target))
-        return
-
-    # _model 為 None（切換雙重失敗後）時不擋：讓 /model <目前引擎> 觸發重載
-    if target == _config.asr_engine.lower() and _model is not None:
-        await update.message.reply_text(tt.already_active(_engine_display(target)))
-        return
-
-    busy_notice = _transcription_busy_notice()
-    if busy_notice:
-        await update.message.reply_text(busy_notice)
-        return
-
-    user = update.effective_user
-    logger.info(
-        f"使用者 {user.id if user else '(unknown)'} 要求切換模型："
-        f"{_config.asr_engine} → {target}"
-    )
-    notice = await update.message.reply_text(tt.switching(_engine_display(target)))
-    await _switch_model(target, notice.edit_text)
-
-
-async def handle_model_callback(
-    update: Update, context: ContextTypes.DEFAULT_TYPE
-) -> None:
-    """處理 /model inline keyboard 按鈕的 callback（callback data：model:<引擎>）。"""
-    logger = _get_logger()
-    query = update.callback_query
-
-    # 白名單檢查（callback 沒有一般訊息可回覆，改用 answer 彈窗提示）
-    allowed = _config.telegram_allowed_user_ids if _config else frozenset()
-    user = update.effective_user
-    if allowed and (user is None or user.id not in allowed):
-        logger.warning(
-            f"拒絕未授權使用者 {user.id if user else '(unknown)'} 的模型切換請求"
-        )
-        await query.answer(tt.UNAUTHORIZED, show_alert=True)
-        return
-
-    await query.answer()
-
-    if _config is None:
-        await query.edit_message_text(tt.NOT_READY)
-        return
-
-    target = (query.data or "").split(":", 1)[-1].strip().lower()
-    # 舊訊息上的 model:moss 按鈕也跟打字一樣走別名
-    target = _ENGINE_ALIASES.get(target, target)
-    if target not in SUPPORTED_ENGINES:
-        await query.edit_message_text(tt.unknown_model(target))
-        return
-
-    # _model 為 None（切換雙重失敗後）時不擋：讓按鈕觸發重載
-    if target == _config.asr_engine.lower() and _model is not None:
-        await query.edit_message_text(tt.already_active(_engine_display(target)))
-        return
-
-    busy_notice = _transcription_busy_notice()
-    if busy_notice:
-        await query.edit_message_text(busy_notice)
-        return
-
-    logger.info(
-        f"使用者 {user.id if user else '(unknown)'} 透過按鈕要求切換模型："
-        f"{_config.asr_engine} → {target}"
-    )
-    # 把按鈕訊息改為切換中（同時移除按鈕，避免重複點擊）
-    await query.edit_message_text(tt.switching(_engine_display(target)))
-    await _switch_model(target, query.edit_message_text)
 
 
 def _remote_gpu_status_text(query) -> str:
@@ -1347,8 +1118,6 @@ def create_bot(model, config: AppConfig) -> Application:
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("status", cmd_status))
-    app.add_handler(CommandHandler("model", cmd_model))
-    app.add_handler(CallbackQueryHandler(handle_model_callback, pattern=r"^model:"))
     app.add_handler(CommandHandler("stop", cmd_stop))
     app.add_handler(CallbackQueryHandler(handle_stop_callback, pattern=r"^stop:"))
 
