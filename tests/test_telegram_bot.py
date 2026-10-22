@@ -2095,6 +2095,7 @@ def test_cmd_status_shows_remote_gpu_snapshot_with_age(monkeypatch):
     status = RemoteGpuStatus("snapshot", csv_row="NVIDIA L40S, 2048, 46068, 37, 41", age_sec=12)
     text = _status_reply(monkeypatch, _GpuStatusModel(status))
 
+    assert text.splitlines()[0] == "🤖 模型：moss｜🟢 閒置"
     assert "🖥️ GPU：NVIDIA L40S（12 秒前更新）" in text
     assert "2.0 / 45.0 GB" in text and "37%" in text and "41°C" in text
     assert "💾 RAM" in text
@@ -2122,3 +2123,14 @@ def test_cmd_status_remote_gpu_query_failure_still_replies(monkeypatch):
 
     assert "🖥️ GPU：狀態查詢失敗（ConnectionError）" in text
     assert "💾 RAM" in text
+
+
+def test_cmd_status_remote_engine_without_ready_model_skips_local_gpu(monkeypatch):
+    """切換載入中或切換失敗後：引擎是遠端但模型還不能查，不能拿本機顯卡充數。"""
+    local_queries = []
+    monkeypatch.setattr(tb, "query_nvidia_smi", lambda timeout_sec: local_queries.append(1))
+
+    text = _status_reply(monkeypatch, None)
+
+    assert "🖥️ GPU：未就緒" in text.splitlines()
+    assert local_queries == []
