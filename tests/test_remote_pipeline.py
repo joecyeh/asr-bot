@@ -327,6 +327,7 @@ def test_gpu_sampler_samples_each_interval_and_stops_without_waiting():
     assert len(writes) == 3
 
     sampler.stop()  # 迴圈還卡在等待裡：stop 必須立刻回來
+    assert sampler._thread.is_alive()  # stop 若會等執行緒，這時它早已等到逾時結束
     wait.release.put(None)
     sampler._thread.join(5)
     assert not sampler._thread.is_alive()
