@@ -293,7 +293,7 @@ time: their polling loops will compete for updates.
 |---------|-------------|
 | `/start` | Welcome message and feature overview |
 | `/help` | Usage instructions |
-| `/status` | Current file, queue, GPU, RAM, and model status |
+| `/status` | Current file, queue, model, and the GPU and RAM of the machine doing the transcription |
 | `/model` | Show the current engine, or switch it (buttons, or `/model firered\|breeze\|moss`; moss runs on Modal) |
 | `/stop` | Stop a transcription (buttons, or `/stop all`) |
 
@@ -357,12 +357,15 @@ bot set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` in `.env` (copy `token_id` /
   it becomes a summary (audio length, processing time and speed-up, characters,
   speakers).
   User-facing messages never mention Modal or the cloud; the model is shown as moss.
-- **/status**: the GPU line shows the Modal GPU. While transcribing it shows the
-  model, VRAM, utilisation and temperature (the container refreshes it every
-  15 seconds, with an "updated N seconds ago" note); right after submission it
+- **/status**: shows only the machine running the transcription — the Modal
+  container, never the bot host's hardware. While transcribing it shows the GPU
+  model, VRAM, utilisation and temperature plus the container's RAM (used vs. the
+  16 GB it is allocated; refreshed every 15 seconds, with an "updated N seconds
+  ago" note); right after submission it
   shows "starting"; when idle it shows "standing by (shuts down after 2 idle
   minutes)" or "off (not billed)" depending on whether a container is still up,
-  and "not ready" while the engine is loading after a switch or a switch has failed.
+  and "not ready" while the engine is loading after a switch or a switch has failed;
+  none of these states shows a RAM line.
 - **Cleanup**: uploads are deleted when a job ends; leftovers from a killed bot
   are swept at startup and by the daily cleanup once older than 24 hours.
 

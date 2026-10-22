@@ -55,10 +55,12 @@ def test_format_gpu_rows_escapes_the_name_for_html():
     assert "GPU &lt;x&gt; &amp; co" in text
 
 
-def test_read_used_ram_mb_is_total_minus_available(tmp_path):
+def test_read_meminfo_uses_available_not_free(tmp_path):
+    # MemFree 與 MemAvailable 故意不同：已用量要用「總量 − 可用」，不是「總量 − 空閒」
     meminfo = tmp_path / "meminfo"
-    meminfo.write_text("MemTotal: 709276960 kB\nMemFree: 707125652 kB\nMemAvailable: 707125652 kB\n")
-    assert gpu_status.read_used_ram_mb(str(meminfo)) == (709276960 - 707125652) // 1024
+    meminfo.write_text("MemTotal: 16384000 kB\nMemFree: 1024000 kB\nMemAvailable: 8192000 kB\n")
+    assert gpu_status.read_meminfo_mb(str(meminfo)) == (8000, 16000)
+    assert gpu_status.read_used_ram_mb(str(meminfo)) == 8000
 
 
 def test_format_ram_line():

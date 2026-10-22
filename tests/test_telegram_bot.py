@@ -2116,11 +2116,11 @@ class _GpuStatusModel:
         return self._status
 
 
-def _status_reply(monkeypatch, model):
+def _status_reply(monkeypatch, model, engine="modal"):
     async def immediate_to_thread(func, *args, **kwargs):
         return func(*args, **kwargs)
 
-    monkeypatch.setattr(tb, "_config", AppConfig(asr_engine="modal"))
+    monkeypatch.setattr(tb, "_config", AppConfig(asr_engine=engine))
     monkeypatch.setattr(tb, "_model", model)
     monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
     monkeypatch.setattr(tb, "_active_transcription_name", None)
@@ -2155,6 +2155,7 @@ def test_cmd_status_remote_snapshot_without_ram_has_no_ram_line(monkeypatch):
     status = RemoteGpuStatus("snapshot", csv_row="NVIDIA L40S, 2048, 46068, 37, 41", age_sec=3)
     text = _status_reply(monkeypatch, _GpuStatusModel(status))
 
+    assert "🖥️ GPU：NVIDIA L40S（3 秒前更新）" in text.splitlines()
     assert "💾" not in text
 
 
@@ -2182,12 +2183,13 @@ def test_cmd_status_remote_gpu_query_failure_still_replies(monkeypatch):
     assert "💾" not in text
 
 
-def test_cmd_status_remote_engine_without_ready_model_skips_local_gpu(monkeypatch):
+@pytest.mark.parametrize("engine", ["modal", "Modal"])
+def test_cmd_status_remote_engine_without_ready_model_skips_local_gpu(monkeypatch, engine):
     """切換載入中或切換失敗後：引擎是遠端但模型還不能查，不能拿本機顯卡充數。"""
     local_queries = []
     monkeypatch.setattr(tb, "query_nvidia_smi", lambda timeout_sec: local_queries.append(1))
 
-    text = _status_reply(monkeypatch, None)
+    text = _status_reply(monkeypatch, None, engine=engine)
 
     assert "🖥️ GPU：未就緒" in text.splitlines()
     assert local_queries == []
@@ -2324,7 +2326,7 @@ def test_cmd_status_full_layout_with_current_step(monkeypatch):
     monkeypatch.setattr(tb, "_active_transcription_name", "voice.ogg")
     monkeypatch.setattr(tb, "_active_status", status_obj)
     monkeypatch.setattr(tb.asyncio, "to_thread", immediate_to_thread)
-    monkeypatch.setattr(tb, "_ram_status_text", lambda: "💾 RAM：5.1 / 15.6 GB（33%）")
+    monkeypatch.setattr(tb, "_ram_status_text", lambda: "💾 RAM：本機")  # 遠端引擎不該用到
     update = _fake_update()
     asyncio.run(tb.cmd_status(update, None))
 
@@ -2460,3 +2462,28 @@ def test_html_validator_rejects_stray_brackets():
     for bad in ("/model <名稱>", "a & b", "<i>x</i>", "✅ <b>完成", "</b>x<b>", "<b><b>x</b></b>"):
         with pytest.raises(AssertionError):
             _assert_telegram_html(bad)
+
+
+def test_cmd_status_engine_switch_during_query_does_not_mix_machines(monkeypatch):
+    """查遠端 GPU 的途中 /model 切到本機：整塊硬體資訊仍來自同一台，不會接上本機 RAM。"""
+    from src.modal_remote import RemoteGpuStatus
+
+    class _SwitchingModel:
+        def remote_gpu_status(self):
+            tb._model = None  # /model firered 在查詢途中落地
+            tb._config.asr_engine = "firered"
+            return RemoteGpuStatus(
+                "snapshot", csv_row="NVIDIA L40S, 2048, 46068, 37, 41", age_sec=1, ram_used_mb=6144
+            )
+
+    text = _status_reply(monkeypatch, _SwitchingModel())
+
+    assert [line for line in text.splitlines() if line.startswith("💾")] == [
+        "💾 RAM：6.0 / 16.0 GB（38%）"
+    ]
+
+
+def test_local_ram_line_uses_meminfo_used_and_total(monkeypatch):
+    monkeypatch.setattr(tb, "read_meminfo_mb", lambda: (5222, 15974))
+
+    assert tb._ram_status_text() == "💾 RAM：5.1 / 15.6 GB（33%）"
