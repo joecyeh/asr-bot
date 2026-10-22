@@ -20,6 +20,7 @@ used from the command line or as a Telegram Bot.
 - **Vocal enhancement (optional)**: Demucs estimates the vocal stem, then mixes it with the original signal (80% vocals + 20% original by default) to reduce separation artifacts
 - **Speaker labels (optional)**: pyannote community-1 exclusive diarization is used to reconcile speaker segments with transcript chunks; adjacent same-speaker micro-segments are merged automatically
 - **MOSS-Transcribe-Diarize engine (optional)**: [OpenMOSS's 0.9B model](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) produces transcript, speaker labels, and timestamps in a single pass; long recordings are windowed at silence with overlapping windows so speaker numbers stay consistent across the file, and `/stop` interrupts a running window at the next cancel checkpoint (every token on the `hf` path, every 16 tokens on `fast`) instead of waiting for the window to finish
+- **Modal cloud transcription (optional)**: with `ASR_ENGINE=modal` the same MOSS pipeline runs on a Modal cloud GPU (L40S first, falling back to A100 and A10), so the local machine needs no GPU; jobs have a deadline, cancellation and upload cleanup, see [below](#modal-cloud-transcription-optional)
 - **VAD pre-processing**: Silero VAD performs silence-based segmentation with a tunable threshold and splits overlong speech near silence
 - **Robustness**: repetitive-hallucination filtering, retry with the original or normalized audio, explicit markers for unrecognized segments, and lifecycle-based temporary-file cleanup
 - **Telegram Bot**: optional self-hosted Bot API, user whitelist, FIFO processing queue, `/status` for GPU/RAM, and transcript delivery as `.txt` files with duration and processing-time statistics
@@ -190,7 +191,7 @@ uv pip install --python envs/venv_moss/bin/python \
     torch==2.8.0 torchaudio==2.8.0 \
     --index-url https://download.pytorch.org/whl/cu126
 uv pip install --python envs/venv_moss/bin/python \
-    transformers==5.16.1 safetensors==0.6.2 "numpy>=1.26,<3" soundfile
+    transformers==5.16.1 safetensors==0.8.0 "numpy>=1.26,<3" soundfile
 
 uvx --from "huggingface-hub==0.36.2" hf download \
     OpenMOSS-Team/MOSS-Transcribe-Diarize \
@@ -293,7 +294,7 @@ time: their polling loops will compete for updates.
 | `/start` | Welcome message and feature overview |
 | `/help` | Usage instructions |
 | `/status` | Current file, queue, GPU, RAM, and model status |
-| `/model` | Show the current engine, or switch it (buttons, or `/model firered\|breeze\|moss`) |
+| `/model` | Show the current engine, or switch it (buttons, or `/model firered\|breeze\|moss\|modal`) |
 | `/stop` | Stop a transcription (buttons, or `/stop all`) |
 
 ### Self-hosted Telegram Bot API
@@ -314,6 +315,46 @@ docker compose up -d telegram-bot-api
 Before switching from the cloud API to a local server, call `logOut` as
 described in the official documentation. After switching back, the cloud API
 has a 10-minute login wait.
+
+### Modal cloud transcription (optional)
+
+With `ASR_ENGINE=modal` the bot still receives files as usual, but uploads the
+original audio to a [Modal](https://modal.com) cloud GPU that runs the whole
+MOSS pipeline (conversion, Demucs, VAD, MOSS). The local machine only uploads,
+waits and formats the result, so it needs no GPU. Pre-processing and VAD
+settings (`ENABLE_VOCAL_SEPARATION`, `VAD_*`, ...) are sent from the local
+`.env` with every job, so both sides always use the same values.
+
+You need a Modal account with a payment method on file to use GPUs.
+
+```bash
+# 1. Local: install modal and log in (opens a browser)
+uv pip install --python .venv/bin/python -r requirements.txt
+.venv/bin/modal setup
+
+# 2. Build the image and deploy (the first build takes tens of minutes),
+#    then download the weights into a Volume (one-off)
+.venv/bin/modal deploy modal_app.py
+.venv/bin/modal run modal_app.py::download_weights
+```
+
+The Docker container does not mount `~/.modal.toml`, so for the containerised
+bot set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` in `.env` (copy `token_id` /
+`token_secret` from the host's `~/.modal.toml`), set `ASR_ENGINE=modal`, and run
+`docker compose restart asr-bot`. At runtime `/model modal` switches to the
+cloud and `/model moss` switches back to the local GPU.
+
+- **GPU**: falls back in order L40S → A100-40GB → A10 when the preferred type
+  is unavailable; at most 5 containers at once. The GPU actually used is logged.
+- **Time limit and cost**: each job has a local deadline of
+  max(20 minutes, 0.5 × audio length), covering queueing and crash retries;
+  when it expires the cloud job is cancelled. Containers scale to zero after
+  2 idle minutes; that idle wait is billed as GPU time too. /stop, bot shutdown and Ctrl-C in the CLI all terminate the
+  cloud job.
+- **Progress**: the processing message gains a line with the cloud stage
+  (uploading, waiting for a cloud GPU, vocal separation, MOSS window k/n).
+- **Cleanup**: uploads are deleted when a job ends; leftovers from a killed bot
+  are swept at startup and by the daily cleanup once older than 24 hours.
 
 ---
 
@@ -336,6 +377,7 @@ behaviour (decode speed, VRAM, multi-file residency) is covered by the tools in
 ```text
 .
 ├── main.py                     # CLI / Bot entry point
+├── modal_app.py                # Modal cloud transcription: image, Volumes, GPU function
 ├── sidecar/
 │   ├── firered_server.py       # FireRed persistent HTTP server
 │   ├── moss_server.py          # MOSS-Transcribe-Diarize persistent HTTP server
@@ -348,6 +390,9 @@ behaviour (decode speed, VRAM, multi-file residency) is covered by the tools in
 │   ├── firered_model.py        # FireRed sidecar client
 │   ├── breeze_model.py         # Breeze-ASR-26 CT2 (faster-whisper)
 │   ├── moss_model.py           # MOSS sidecar client: windowing + speaker reconciliation
+│   ├── modal_remote.py         # ASR_ENGINE=modal: upload, submit, poll, cancel, cleanup
+│   ├── remote_pipeline.py      # Transcription body run inside the Modal container
+│   ├── remote_contract.py      # Names and data format shared by bot and cloud
 │   ├── diarization.py          # Speaker-label wrapper and segment merging
 │   ├── vad.py                  # Silero VAD
 │   ├── audio_utils.py          # Conversion, enhancement, and cleanup
