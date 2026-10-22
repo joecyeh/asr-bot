@@ -15,6 +15,7 @@ import modal
 from src.remote_contract import (
     APP_NAME,
     CACHE_MOUNT,
+    CONTAINER_MEMORY_MB,
     CACHE_VOLUME_NAME,
     FUNCTION_NAME,
     MODELS_MOUNT,
@@ -109,7 +110,7 @@ def _container_state():
     # 依序備援：L40S 排不到就用 A100-40GB、再不行 A10（皆 ≥24 GB、Ampere 以上、
     # flash-attn 可用）。寫 "A100-40GB" 而非 "A100"，避免被升級成 80 GB
     gpu=["L40S", "A100-40GB", "A10"],
-    memory=16384,
+    memory=CONTAINER_MEMORY_MB,
     cpu=4,
     # 單次執行上限；真正的總時限（含排隊、崩潰重試）在 bot 端
     timeout=7200,

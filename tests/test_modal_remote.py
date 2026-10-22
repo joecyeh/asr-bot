@@ -1296,3 +1296,22 @@ def test_upload_size_switches_to_mb_when_kb_would_reach_1024():
 
     assert _format_size(38_000) == "38 KB"
     assert _format_size(1_048_575) == "1 MB"
+
+
+def test_gpu_status_snapshot_carries_container_ram(modal_credentials, audio):
+    backend = _FakeBackend()
+    engine = _engine(backend, wall_clock=lambda: 1_700_000_000)
+    seen = []
+
+    def spawn_then_query(**kwargs):
+        backend.gpu_snapshots[kwargs["job_id"]] = {"csv": "x, 1, 2, 3, 4", "at": 1_700_000_000, "ram_used_mb": 6144}
+        seen.append(engine.remote_gpu_status())
+        backend.gpu_snapshots[kwargs["job_id"]] = {"csv": "x, 1, 2, 3, 4", "at": 1_700_000_000}
+        seen.append(engine.remote_gpu_status())
+        return _FakeHandle(backend)
+
+    backend.spawn = spawn_then_query
+    backend.poll_script = [_two_segments()]
+    engine.transcribe_remote(audio)
+
+    assert [st.ram_used_mb for st in seen] == [6144, None]
