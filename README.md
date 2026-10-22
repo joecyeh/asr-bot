@@ -351,8 +351,11 @@ bot set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` in `.env` (copy `token_id` /
   when it expires the cloud job is cancelled. Containers scale to zero after
   2 idle minutes; that idle wait is billed as GPU time too. /stop, bot shutdown and Ctrl-C in the CLI all terminate the
   cloud job.
-- **Progress**: the processing message gains a line with the current stage
-  (uploading, waiting for the GPU, vocal separation, speech recognition part k/n).
+- **Progress**: the processing message is a step list (upload, GPU start-up,
+  conversion, vocal separation, speech recognition); finished steps are ticked
+  with their duration and recognition shows a part progress bar. On completion
+  it becomes a summary (audio length, processing time and speed-up, characters,
+  speakers).
   User-facing messages never mention Modal or the cloud; the model is shown as moss.
 - **/status**: the GPU line shows the Modal GPU. While transcribing it shows the
   model, VRAM, utilisation and temperature (the container refreshes it every

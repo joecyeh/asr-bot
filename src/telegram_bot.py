@@ -14,17 +14,20 @@ import subprocess
 import tempfile
 import threading
 from collections import deque
+from html import escape
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from time import monotonic
 
 import torch
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
+    Defaults,
     MessageHandler,
     filters,
 )
@@ -34,13 +37,9 @@ from .audio_utils import cleanup_stale_temp_files, cleanup_temp_files, is_suppor
 from .config import AppConfig, SUPPORTED_ENGINES
 from .gpu_status import NvidiaSmiNoOutput, format_gpu_rows, query_nvidia_smi
 from .logger import get_logger
+from . import telegram_text as tt
 from .remote_contract import SCALEDOWN_WINDOW_SEC
-from .transcriber import (
-    TranscriptionCancelled,
-    TranscriptResult,
-    _format_time,
-    transcribe_file,
-)
+from .transcriber import TranscriptionCancelled, TranscriptResult, transcribe_file
 
 
 # 模型實例（由 setup_bot 時注入）
@@ -119,6 +118,8 @@ class _QueuedTranscription:
 # 因此下載可並行，但較晚收到的檔案不會因下載較快而超車。
 _transcription_queue: deque[_QueuedTranscription] = deque()
 _active_transcription_name: str | None = None
+# 轉錄中那件的狀態訊息物件：/status 從它讀目前步驟
+_active_status: "_TranscriptionStatus | None" = None
 # 從收到音檔到回傳/失敗清理完成都計入，idle 釋放不得只看 GPU lock。
 _processing_audio_count = 0
 _last_audio_activity_at = monotonic()
@@ -148,25 +149,6 @@ def _probe_duration_sec(path: str) -> float | None:
         return None
 
 
-def _format_stats_line(
-    duration_sec: float | None,
-    elapsed_sec: float | None,
-) -> str:
-    """
-    組出「🎧 音檔時長：MM:SS｜⏱️ 總處理耗時：N 秒」統計列（含結尾換行）。
-
-    缺哪項就略過哪項；兩項都沒有時回傳空字串。
-    """
-    parts = []
-    if duration_sec is not None:
-        parts.append(f"🎧 音檔時長：{_format_time(duration_sec)}")
-    if elapsed_sec is not None:
-        parts.append(f"⏱️ 總處理耗時：{round(elapsed_sec)} 秒")
-    if not parts:
-        return ""
-    return "｜".join(parts) + "\n"
-
-
 async def _edit_transcription_status(processing_msg, text: str) -> None:
     """Best-effort 更新排隊/轉錄狀態；暫時性 Telegram 錯誤不可丟棄音檔。"""
     try:
@@ -181,6 +163,9 @@ class _TranscriptionStatus:
 
     結束訊息送出時設 finished，之後才到的階段編輯一律略過；在途的階段編輯
     則會先完成，結束訊息排在它之後——遲到的階段永遠蓋不掉結束訊息。
+
+    遠端引擎顯示步驟清單（每個新階段重畫一次），本機引擎沒有進度回呼，
+    進入席位時顯示一段固定文字。
     """
 
     def __init__(self, message, display_name: str):
@@ -188,14 +173,35 @@ class _TranscriptionStatus:
         self._display_name = display_name
         self._lock = asyncio.Lock()
         self._finished = False
+        self.duration_sec: float | None = None
+        self._plan: list[str] | None = None  # None＝本機引擎
+        self._events: list[tuple[str, float]] = []
+
+    def _render(self) -> str:
+        if self._plan is None:
+            return tt.render_local_progress(self._display_name, self.duration_sec)
+        return tt.render_progress(
+            self._display_name, self._plan, self._events, self.duration_sec
+        )
+
+    def step_label(self) -> str | None:
+        """/status 括號裡的目前步驟；本機引擎沒有步驟。"""
+        return tt.progress_step_label(self._events) if self._plan is not None else None
+
+    async def begin(self, remote: bool, enable_vocal_separation: bool) -> None:
+        """進入轉錄席位：遠端引擎排好步驟清單，本機引擎顯示固定文字。"""
+        async with self._lock:
+            if self._finished:
+                return
+            self._plan = tt.progress_plan(enable_vocal_separation) if remote else None
+            await _edit_transcription_status(self._message, self._render())
 
     async def stage(self, text: str) -> None:
         async with self._lock:
             if self._finished:
                 return
-            await _edit_transcription_status(
-                self._message, f"🎙️ 正在轉錄：{self._display_name}\n{text}"
-            )
+            self._events.append((text, monotonic()))
+            await _edit_transcription_status(self._message, self._render())
 
     async def finish(self, text: str) -> None:
         """送出結束訊息（完成／取消／錯誤／無語音等）；例外照常往外拋。"""
@@ -258,25 +264,19 @@ async def _send_queue_notice(update: Update, entry: _QueuedTranscription):
     async with _queue_notice_lock:
         # 前一件若在等待通知期間已被拒絕/取消，採送出當下的實際位置。
         ahead = list(_transcription_queue).index(entry)
-        if ahead:
-            notice = (
-                f"⏳ 已加入轉錄佇列：{entry.display_name}\n"
-                f"前面還有 {ahead} 件。"
-            )
-        else:
-            notice = f"⏳ 正在接收並檢查：{entry.display_name}\n請稍候..."
+        notice = tt.queued(entry.display_name, ahead) if ahead else tt.receiving(entry.display_name)
         return await update.message.reply_text(notice)
 
 
 @asynccontextmanager
-async def _transcription_slot(processing_msg, entry: _QueuedTranscription):
+async def _transcription_slot(status: _TranscriptionStatus, entry: _QueuedTranscription):
     """
     等候 entry 成為隊首，再取得唯一的 ASR 轉錄席位。
 
     FIFO entry 在下載前就建立，所以實際轉錄順序不受檔案大小或下載速度影響。
     lock 保留為第二層保險；正常時上一件釋放 lock 後才會喚醒下一個 entry。
     """
-    global _active_transcription_name
+    global _active_transcription_name, _active_status
     acquired = False
 
     try:
@@ -284,14 +284,16 @@ async def _transcription_slot(processing_msg, entry: _QueuedTranscription):
         await _transcribe_lock.acquire()
         acquired = True
         _active_transcription_name = entry.display_name
-        await _edit_transcription_status(
-            processing_msg,
-            f"🎙️ 正在轉錄：{entry.display_name}",
+        _active_status = status
+        await status.begin(
+            remote=hasattr(_model, "transcribe_remote"),
+            enable_vocal_separation=bool(_config and _config.enable_vocal_separation),
         )
         yield
     finally:
         if acquired:
             _active_transcription_name = None
+            _active_status = None
             _transcribe_lock.release()
         _finish_queue_entry(entry)
 
@@ -309,7 +311,7 @@ async def _run_transcription_worker(
     因此以 shield 保住 worker，直到它完成後才把取消傳回呼叫端並釋放鎖。
 
     遠端引擎（有 transcribe_remote）才接進度回呼，把雲端階段顯示在 status；
-    本機引擎的狀態訊息維持一行「正在轉錄」。
+    本機引擎沒有進度回呼，狀態訊息維持進入席位時的固定文字。
     """
     global _model_released_for_idle
     # idle 釋放後，模型的 transcribe() 會在 worker 內自動重載
@@ -356,17 +358,12 @@ async def _run_transcription_worker(
         raise cancelled
 
 
-def _duration_limit_message(duration_sec: float | None, config) -> str | None:
+def _duration_limit_message(display_name: str, duration_sec: float | None, config) -> str | None:
     """超過時長上限時回拒絕訊息；未超限或探測不到時長（None）回 None。"""
     limit = config.max_audio_duration_sec if config else 14400.0
     if duration_sec is None or duration_sec <= limit:
         return None
-    return (
-        f"⚠️ 音檔長度 {_format_time(duration_sec)}"
-        f"（約 {duration_sec / 3600:.1f} 小時），"
-        f"超過上限 {limit / 3600:.1f} 小時。\n\n"
-        "建議：切成較短的檔案分次上傳，或在主機上以 CLI 模式處理。"
-    )
+    return tt.too_long(display_name, duration_sec, limit)
 
 
 def _get_logger():
@@ -386,12 +383,8 @@ async def _reject_if_unauthorized(update: Update) -> bool:
     _get_logger().warning(
         f"拒絕未授權使用者 {user.id if user else '(unknown)'} 的音訊請求"
     )
-    await update.message.reply_text("🚫 你沒有使用此 Bot 的權限。")
+    await update.message.reply_text(tt.UNAUTHORIZED)
     return True
-
-
-# 給使用者看的可選模型（modal 以 moss 的名義出現，不另外列）
-_USER_ENGINES_TEXT = "firered / breeze / moss"
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -400,50 +393,22 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     logger.info(f"使用者 {user.id} ({user.full_name}) 啟動了 Bot")
 
-    await update.message.reply_text(
-        "👋 你好！我是 ASR 語音辨識機器人。\n\n"
-        "📎 請傳送語音訊息或上傳音訊檔案，我會幫你轉成文字逐字稿。\n\n"
-        "支援格式：m4a、mp3、ogg、flac、wav、opus 等\n"
-        "⏱️ 逐字稿會附上時間戳記方便對照。\n"
-        "👥 語者標籤：選 moss 模型會自動標註說話者；"
-        "其他模型需由管理員啟用。\n"
-        "🖥️ /status 可查看伺服器狀態。\n"
-        f"🔧 /model 可查看或切換語音辨識模型（{_USER_ENGINES_TEXT}）。"
-    )
+    await update.message.reply_text(tt.START_TEXT)
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """處理 /help 指令。"""
-    await update.message.reply_text(
-        "📖 使用說明：\n\n"
-        "1️⃣ 按住聊天室的 🎤 麥克風即時錄音，放開送出；\n"
-        "2️⃣ 或按 📎 迴紋針上傳現成的音檔（m4a / mp3 / wav…）\n"
-        "3️⃣ 稍等片刻，我會回傳逐字稿\n\n"
-        "🖥️ /status — 查看目前檔案、等待件數與 GPU / RAM 狀態\n"
-        "🔧 /model — 查看目前模型，並可用按鈕切換\n"
-        f"🔧 /model <名稱> — 直接切換模型（{_USER_ENGINES_TEXT}）\n"
-        "⏹ /stop — 停止轉錄（按鈕選單檔，/stop all 停止全部）\n\n"
-        "💡 逐字稿一律以 .txt 檔案回傳，並附上語言、音檔時長與"
-        "包含排隊等待的總處理耗時。"
-    )
+    await update.message.reply_text(tt.HELP_TEXT)
 
 
-# Bot 指令描述（主程式可用 set_my_commands 註冊）
-BOT_COMMANDS = [
-    ("start", "顯示歡迎訊息與功能簡介"),
-    ("help", "顯示使用說明"),
-    ("status", "查看目前檔案、佇列與 GPU / RAM"),
-    ("model", f"查看或切換 ASR 模型（{_USER_ENGINES_TEXT}）"),
-    ("stop", "停止轉錄（單檔或全部）"),
-]
+# Bot 指令描述（啟動時以 set_my_commands 註冊）
+BOT_COMMANDS = tt.BOT_COMMANDS
 
 
-# /model 指令的按鈕清單（label, engine）
+# /model 指令的按鈕清單（label, engine）。
+# MOSS 只走遠端 GPU；本機 MOSS 只能由 .env 的 ASR_ENGINE=moss 啟用
 _MODEL_BUTTONS = [
-    ("FireRed（普通話，準確度優先）", "firered"),
-    ("Breeze-26（台灣國語／台語，速度優先）", "breeze"),
-    # MOSS 只走遠端 GPU；本機 MOSS 只能由 .env 的 ASR_ENGINE=moss 啟用
-    ("MOSS（自動標註語者＋時間戳）", "modal"),
+    (tt.MODEL_BUTTON_LABELS[engine], engine) for engine in ("firered", "breeze", "modal")
 ]
 
 # 引擎顯示名稱（設定與 SUPPORTED_ENGINES 仍用 key；此表僅影響訊息呈現）。
@@ -468,10 +433,7 @@ def _transcription_busy_notice() -> str | None:
     if not busy:
         return None
     count = max(_processing_audio_count, len(_transcription_queue))
-    return (
-        f"⚠️ 目前有 {count} 件音檔處理中／排隊中，"
-        "全部完成後再切換模型。"
-    )
+    return tt.switch_busy(count)
 
 
 def _model_keyboard() -> InlineKeyboardMarkup:
@@ -507,10 +469,10 @@ async def _switch_model(target: str, edit) -> None:
         # 鎖內重查：busy 檢查到取得鎖之間可能有新音檔入列或另一個切換先執行
         # （TOCTOU），以取得鎖當下的狀態為準
         if _processing_audio_count or _transcription_queue:
-            await edit("⚠️ 切換取消：剛有音檔進入佇列，全部完成後再試。")
+            await edit(tt.SWITCH_PREEMPTED)
             return
         if target == _config.asr_engine.lower() and _model is not None:
-            await edit(f"ℹ️ 目前已是 {_engine_display(target)} 模型，無需切換。")
+            await edit(tt.already_active(_engine_display(target)))
             return
 
         old_engine = _config.asr_engine
@@ -550,9 +512,9 @@ async def _switch_model(target: str, edit) -> None:
                 logger.error(f"回退模型 {old_engine} 重載失敗：{e2}", exc_info=True)
                 try:
                     await edit(
-                        f"❌ 切換至 {_engine_display(target)} 失敗，"
-                        f"且回退 {_engine_display(old_engine)} 也失敗，"
-                        "目前無法轉錄。可用 /model 重試載入，或聯絡管理員重啟 Bot。"
+                        tt.switch_double_failed(
+                            _engine_display(target), _engine_display(old_engine)
+                        )
                     )
                 except Exception:
                     logger.warning("更新切換結果訊息失敗", exc_info=True)
@@ -563,8 +525,7 @@ async def _switch_model(target: str, edit) -> None:
             # UI 通知與模型載入分開處理：edit 失敗不代表回退失敗
             try:
                 await edit(
-                    f"❌ 切換至 {_engine_display(target)} 失敗，"
-                    f"已回退至 {_engine_display(old_engine)} 模型。"
+                    tt.switch_failed(_engine_display(target), _engine_display(old_engine))
                 )
             except Exception:
                 logger.warning("回退成功，但更新 Telegram 訊息失敗", exc_info=True)
@@ -575,7 +536,7 @@ async def _switch_model(target: str, edit) -> None:
 
     logger.info(f"ASR 模型已切換：{old_engine} → {target}")
     try:
-        await edit(f"✅ 已切換至 {_engine_display(target)} 模型。")
+        await edit(tt.switched(_engine_display(target)))
     except Exception:
         logger.warning("切換成功，但更新 Telegram 訊息失敗", exc_info=True)
 
@@ -594,14 +555,13 @@ async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
 
     if _config is None:
-        await update.message.reply_text("❌ 系統尚未就緒，請稍後再試。")
+        await update.message.reply_text(tt.NOT_READY)
         return
 
     # 無參數：顯示目前模型與切換按鈕
     if not context.args:
         await update.message.reply_text(
-            f"🔧 目前模型：{_engine_display(_config.asr_engine)}\n\n"
-            "點下方按鈕切換模型（或用 /model <名稱>）：",
+            tt.model_menu(_engine_display(_config.asr_engine)),
             reply_markup=_model_keyboard(),
         )
         return
@@ -609,16 +569,12 @@ async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     target = context.args[0].strip().lower()
     target = _ENGINE_ALIASES.get(target, target)
     if target not in SUPPORTED_ENGINES:
-        await update.message.reply_text(
-            f"⚠️ 未知的模型：{target}\n可用模型：{_USER_ENGINES_TEXT}"
-        )
+        await update.message.reply_text(tt.unknown_model(target))
         return
 
     # _model 為 None（切換雙重失敗後）時不擋：讓 /model <目前引擎> 觸發重載
     if target == _config.asr_engine.lower() and _model is not None:
-        await update.message.reply_text(
-            f"ℹ️ 目前已是 {_engine_display(target)} 模型，無需切換。"
-        )
+        await update.message.reply_text(tt.already_active(_engine_display(target)))
         return
 
     busy_notice = _transcription_busy_notice()
@@ -631,9 +587,7 @@ async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         f"使用者 {user.id if user else '(unknown)'} 要求切換模型："
         f"{_config.asr_engine} → {target}"
     )
-    notice = await update.message.reply_text(
-        f"⏳ 正在切換模型至 {_engine_display(target)}，請稍候...\n（首次使用需下載模型權重）"
-    )
+    notice = await update.message.reply_text(tt.switching(_engine_display(target)))
     await _switch_model(target, notice.edit_text)
 
 
@@ -651,29 +605,25 @@ async def handle_model_callback(
         logger.warning(
             f"拒絕未授權使用者 {user.id if user else '(unknown)'} 的模型切換請求"
         )
-        await query.answer("🚫 你沒有使用此 Bot 的權限。", show_alert=True)
+        await query.answer(tt.UNAUTHORIZED, show_alert=True)
         return
 
     await query.answer()
 
     if _config is None:
-        await query.edit_message_text("❌ 系統尚未就緒，請稍後再試。")
+        await query.edit_message_text(tt.NOT_READY)
         return
 
     target = (query.data or "").split(":", 1)[-1].strip().lower()
     # 舊訊息上的 model:moss 按鈕也跟打字一樣走別名
     target = _ENGINE_ALIASES.get(target, target)
     if target not in SUPPORTED_ENGINES:
-        await query.edit_message_text(
-            f"⚠️ 未知的模型：{target}\n可用模型：{_USER_ENGINES_TEXT}"
-        )
+        await query.edit_message_text(tt.unknown_model(target))
         return
 
     # _model 為 None（切換雙重失敗後）時不擋：讓按鈕觸發重載
     if target == _config.asr_engine.lower() and _model is not None:
-        await query.edit_message_text(
-            f"ℹ️ 目前已是 {_engine_display(target)} 模型，無需切換。"
-        )
+        await query.edit_message_text(tt.already_active(_engine_display(target)))
         return
 
     busy_notice = _transcription_busy_notice()
@@ -686,9 +636,7 @@ async def handle_model_callback(
         f"{_config.asr_engine} → {target}"
     )
     # 把按鈕訊息改為切換中（同時移除按鈕，避免重複點擊）
-    await query.edit_message_text(
-        f"⏳ 正在切換模型至 {_engine_display(target)}，請稍候...\n（首次使用需下載模型權重）"
-    )
+    await query.edit_message_text(tt.switching(_engine_display(target)))
     await _switch_model(target, query.edit_message_text)
 
 
@@ -699,7 +647,7 @@ def _remote_gpu_status_text(query) -> str:
         if status.kind == "snapshot":
             return format_gpu_rows(status.csv_row, name_suffix=f"（{status.age_sec} 秒前更新）")
     except Exception as e:
-        return f"🖥️ GPU：狀態查詢失敗（{type(e).__name__}）"
+        return f"🖥️ GPU：狀態查詢失敗（{escape(type(e).__name__)}）"
     if status.kind == "starting":
         return "🖥️ GPU：啟動中"
     if status.containers:
@@ -726,7 +674,7 @@ def _gpu_status_text() -> str:
     except NvidiaSmiNoOutput:
         return "🖥️ GPU：查詢失敗（nvidia-smi 無輸出）"
     except Exception as e:
-        return f"🖥️ GPU：查詢失敗（{type(e).__name__}）"
+        return f"🖥️ GPU：查詢失敗（{escape(type(e).__name__)}）"
 
 
 def _ram_status_text() -> str:
@@ -759,32 +707,28 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     queue_size = len(_transcription_queue)
 
     if active_name:
-        state = "🔴 轉錄中"
-        work_text = f"🎧 目前檔案：{active_name}"
+        step = _active_status.step_label() if _active_status is not None else None
+        state = tt.status_state(active_name, active=True, step=step)
         waiting = max(0, queue_size - 1)
     elif queue_size:
-        state = "🟡 準備轉錄"
-        work_text = f"🎧 目前檔案：{_transcription_queue[0].display_name}"
+        state = tt.status_state(_transcription_queue[0].display_name, active=False)
         waiting = max(0, queue_size - 1)
     else:
-        state = "🟢 閒置"
-        work_text = ""
-        waiting = 0
+        state = tt.status_state(None)
+        waiting = None
 
-    parts = [f"🤖 模型：{_engine_display(engine)}｜{state}"]
     # 模型狀態：VRAM 數字要對得上（閒置釋放後 VRAM 掉到接近 0 是正常的），
     # 切換雙重失敗後也要讓使用者知道現在傳檔會被退回
+    model_note = None
     if _model is None and _config is not None:
-        parts.append("⚠️ 模型不可用（切換失敗後尚未恢復），請用 /model 重新載入")
+        model_note = tt.MODEL_NOTE_UNAVAILABLE
     elif _model_released_for_idle:
-        parts.append("💤 模型已閒置釋放 VRAM，下次轉錄自動重載")
-    if work_text:
-        parts.append(work_text)
-        parts.append(f"📚 等待中：{waiting} 件")
-    parts.append(gpu_text)
-    if ram_text:
-        parts.append(ram_text)
-    await update.message.reply_text("\n".join(parts))
+        model_note = tt.MODEL_NOTE_RELEASED
+    await update.message.reply_text(
+        tt.render_status(
+            _engine_display(engine), model_note, state, waiting, gpu_text, ram_text
+        )
+    )
 
 
 def _stop_keyboard() -> InlineKeyboardMarkup | None:
@@ -792,10 +736,10 @@ def _stop_keyboard() -> InlineKeyboardMarkup | None:
     entries = list(_transcription_queue)
     rows = []
     for idx, entry in enumerate(entries):
-        state = "轉錄中" if idx == 0 and _active_transcription_name else "排隊中"
+        active = idx == 0 and bool(_active_transcription_name)
         rows.append([
             InlineKeyboardButton(
-                f"⏹ {entry.display_name}（{state}）",
+                tt.stop_button(entry.display_name, active),
                 callback_data=f"stop:{_STOP_MENU_NONCE}:{entry.seq}",
             )
         ])
@@ -807,7 +751,7 @@ def _stop_keyboard() -> InlineKeyboardMarkup | None:
         max_seq = max(e.seq for e in entries)
         rows.append([
             InlineKeyboardButton(
-                "⏹ 全部停止",
+                tt.STOP_ALL_BUTTON,
                 callback_data=f"stop:{_STOP_MENU_NONCE}:all:{max_seq}",
             )
         ])
@@ -826,29 +770,21 @@ def _cancel_entries(target: str, max_seq: int | None = None) -> str:
     """
     entries = list(_transcription_queue)
     if not entries:
-        return "ℹ️ 目前沒有處理中的音檔。"
+        return tt.NOTHING_TO_STOP
     if target == "all":
         hit = [
             e for e in entries if max_seq is None or e.seq <= max_seq
         ]
         if not hit:
-            return "ℹ️ 該選單上的音檔都已完成或已取消。"
+            return tt.STOP_MENU_ALL_DONE
         for e in hit:
             e.cancel_event.set()
-        return (
-            f"⏹️ 已送出停止：全部 {len(hit)} 件。\n"
-            "轉錄中的檔案會在目前段落結束後停止。"
-        )
+        return tt.stop_sent_all(len(hit))
     for idx, e in enumerate(entries):
         if str(e.seq) == target:
             e.cancel_event.set()
-            if idx == 0 and _active_transcription_name:
-                return (
-                    f"⏹️ 已送出停止：{e.display_name}（轉錄中）。\n"
-                    "會在目前段落結束後停止。"
-                )
-            return f"⏹️ 已送出停止：{e.display_name}（排隊中）。"
-    return "ℹ️ 該音檔已完成或不在佇列中。"
+            return tt.stop_sent(e.display_name, active=idx == 0 and bool(_active_transcription_name))
+    return tt.STOP_ENTRY_GONE
 
 
 async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -873,11 +809,9 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     keyboard = _stop_keyboard()
     if keyboard is None:
-        await update.message.reply_text("ℹ️ 目前沒有處理中的音檔。")
+        await update.message.reply_text(tt.NOTHING_TO_STOP)
         return
-    await update.message.reply_text(
-        "選擇要停止的音檔：", reply_markup=keyboard
-    )
+    await update.message.reply_text(tt.STOP_MENU, reply_markup=keyboard)
 
 
 async def handle_stop_callback(
@@ -893,7 +827,7 @@ async def handle_stop_callback(
         logger.warning(
             f"拒絕未授權使用者 {user.id if user else '(unknown)'} 的停止請求"
         )
-        await query.answer("🚫 你沒有使用此 Bot 的權限。", show_alert=True)
+        await query.answer(tt.UNAUTHORIZED, show_alert=True)
         return
 
     await query.answer()
@@ -901,7 +835,7 @@ async def handle_stop_callback(
     parts = (query.data or "").split(":")
     if len(parts) < 3 or parts[1] != _STOP_MENU_NONCE:
         # 重啟前殘留的舊選單：seq 已重算，不可依其操作
-        await query.edit_message_text("ℹ️ 此停止選單已過期，請重新輸入 /stop。")
+        await query.edit_message_text(tt.STOP_MENU_EXPIRED)
         return
     if parts[2] == "all":
         max_seq = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else None
@@ -998,9 +932,9 @@ async def _process_audio(
 
     # 只擋設定未就緒；_model 為 None（模型切換進行中）時照常入列，
     # 進入轉錄席位（等到切換釋放鎖）後再檢查模型可用性——切換期間
-    # 上傳的音檔會排隊等待，而不是被「系統尚未就緒」退件
+    # 上傳的音檔會排隊等待，而不是被「系統還在啟動」退件
     if _config is None:
-        await update.message.reply_text("❌ 系統尚未就緒，請稍後再試。")
+        await update.message.reply_text(tt.NOT_READY)
         return
 
     if await _reject_if_unauthorized(update):
@@ -1010,15 +944,14 @@ async def _process_audio(
     limit_mb = _max_file_mb()
     if file_size and file_size > limit_mb * 1024 * 1024:
         hint = (
-            "建議：以較低位元率壓縮後再傳（例如 32-64kbps 的 opus/m4a，"
+            "以較低位元率壓縮後再傳（例如 32-64kbps 的 opus/m4a，"
             "1 小時錄音約 15-28MB），改用 CLI 模式直接處理原始檔，"
             "或自架 Bot API server 解除限制（見 docker-compose.yml）。"
             if limit_mb == _TELEGRAM_MAX_FILE_MB
             else "請改用 CLI 模式處理此檔案。"
         )
         await update.message.reply_text(
-            f"⚠️ 檔案約 {file_size / 1024 / 1024:.0f}MB，"
-            f"超過目前 Bot API 的 {limit_mb}MB 下載上限。\n\n{hint}"
+            tt.too_large(file_size / 1024 / 1024, limit_mb, hint)
         )
         return
 
@@ -1065,9 +998,10 @@ async def _process_audio(
 
         # 取音檔時長（失敗回 None，只影響統計顯示與上限檢查，不中斷流程）
         duration_sec = await asyncio.to_thread(_probe_duration_sec, temp_input)
+        status.duration_sec = duration_sec
 
         # 時長上限：整檔解碼進 RAM，超長檔會壓垮記憶體，進轉錄佇列前先擋
-        limit_msg = _duration_limit_message(duration_sec, _config)
+        limit_msg = _duration_limit_message(display_name, duration_sec, _config)
         if limit_msg:
             logger.warning(
                 f"音檔時長 {duration_sec:.0f}s 超過上限，拒絕轉錄：{file_name or 'voice'}"
@@ -1077,23 +1011,20 @@ async def _process_audio(
 
         # /stop 檢查：下載期間被取消就不進轉錄席位
         if queue_entry.cancel_event.is_set():
-            await status.finish(f"⏹️ 已取消：{display_name}")
+            await status.finish(tt.cancelled(display_name))
             return
 
         # 2. 轉錄：丟到 worker thread 執行，避免同步推論卡死 bot 的 event loop
         #    （否則轉錄期間 bot 對所有使用者完全無回應）；lock 讓推論一次一件
-        async with _transcription_slot(processing_msg, queue_entry):
+        async with _transcription_slot(status, queue_entry):
             # 排隊等待期間被 /stop 取消：輪到也直接跳過
             if queue_entry.cancel_event.is_set():
-                await status.finish(f"⏹️ 已取消：{display_name}")
+                await status.finish(tt.cancelled(display_name))
                 return
             # 席位內（持轉錄鎖）模型不可能被切換：此時仍為 None 代表
             # 先前的切換雙重失敗，明確告知而非丟 generic 錯誤
             if _model is None:
-                await status.finish(
-                    "❌ 模型目前不可用（切換失敗後尚未恢復），"
-                    "請用 /model 重新載入後再傳一次。"
-                )
+                await status.finish(tt.MODEL_UNAVAILABLE)
                 return
             # 持鎖期間引擎不會變，在此快照供完成訊息標註——
             # 鎖釋放後到訊息送出前可能發生切換，屆時全域值會標錯
@@ -1104,25 +1035,24 @@ async def _process_audio(
                 )
             except TranscriptionCancelled:
                 logger.info(f"轉錄已由 /stop 取消：{display_name}")
-                await status.finish(f"⏹️ 已取消：{display_name}")
+                await status.finish(tt.cancelled(display_name))
                 return
             # 最後一段／單段／direct 路徑的取消在 worker 內沒有下一個
             # 檢查點，會正常跑完——以結果發布前的最終檢查兜底，
             # 已按停止就不得回傳逐字稿（與「已送出停止」的承諾一致）
             if queue_entry.cancel_event.is_set():
                 logger.info(f"轉錄完成但已被 /stop 取消，不回傳：{display_name}")
-                await status.finish(f"⏹️ 已取消：{display_name}")
+                await status.finish(tt.cancelled(display_name))
                 return
 
         if not result.text.strip() and not (result.formatted_text or "").strip():
-            await status.finish("🔇 未偵測到語音內容，請確認音訊是否包含人聲。")
+            await status.finish(tt.no_speech(display_name))
             return
 
         # 3. 準備回覆內容
         output_text = result.formatted_text or result.text
         # 語言代碼轉成使用者看得懂的名稱(輸出經 OpenCC 轉繁,zh 即繁體中文)
         lang_display = {"zh": "繁體中文"}.get(result.language, result.language)
-        lang_info = f"🌐 語言：{lang_display}\n" if lang_display else ""
 
         # 4. 不論長短，一律以 txt 檔回傳逐字稿
         temp_fd, temp_output = tempfile.mkstemp(suffix=".txt", prefix="transcript_")
@@ -1137,22 +1067,28 @@ async def _process_audio(
         stem = os.path.splitext(file_name)[0] if file_name else "transcript"
         # 從開始接收算到逐字稿準備完成，包含下載、檢查、排隊與實際轉錄。
         elapsed_sec = monotonic() - process_start
-        stats_line = _format_stats_line(duration_sec, elapsed_sec)
-        # 標註使用的模型：用轉錄席位內的快照，不讀全域（見席位內註解）
-        engine_tag = (
-            f"🤖 模型：{_engine_display(engine_used)}\n" if engine_used else ""
-        )
         # 字數算辨識出的文字，不含時間戳與語者標籤（逐段短句時那些會佔掉一半）
         char_count = len(result.text.strip()) or len(output_text)
+        speakers = {
+            seg.speaker for seg in (result.time_stamps or []) if getattr(seg, "speaker", None)
+        }
+        # 標註使用的模型：用轉錄席位內的快照，不讀全域（見席位內註解）
         await status.finish(
-            f"{lang_info}{engine_tag}✅ 轉錄完成（{char_count} 字）\n"
-            f"{stats_line}逐字稿檔案如下。"
+            tt.render_summary(
+                display_name,
+                duration_sec,
+                elapsed_sec,
+                char_count,
+                len(speakers),
+                lang_display,
+                _engine_display(engine_used) if engine_used else "",
+            )
         )
         with open(temp_output, "rb") as doc_file:
             await update.message.reply_document(
                 document=doc_file,
                 filename=f"{stem}_逐字稿.txt",
-                caption="📝 完整逐字稿",
+                caption=tt.caption(display_name),
             )
         logger.info(f"已回傳逐字稿檔案（{char_count} 字）")
 
@@ -1160,10 +1096,7 @@ async def _process_audio(
         logger.error(f"處理音訊時發生錯誤：{e}", exc_info=True)
         try:
             # 詳細錯誤只留在伺服器日誌，避免內部路徑等資訊外洩給使用者
-            user_msg = (
-                "❌ 處理音訊時發生錯誤，請稍後再試，"
-                "或確認檔案是否為有效的音訊格式。"
-            )
+            user_msg = tt.failed(display_name)
             if status is not None:
                 await status.finish(user_msg)
             else:
@@ -1212,10 +1145,7 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     audio = update.message.audio
 
     if audio.file_name and not is_supported_audio(audio.file_name):
-        await update.message.reply_text(
-            "⚠️ 不支援此檔案格式。\n"
-            "支援格式：m4a、mp3、ogg、flac、wav、opus、aac"
-        )
+        await update.message.reply_text(tt.UNSUPPORTED_FILE)
         return
 
     logger.info(
@@ -1235,14 +1165,11 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     doc = update.message.document
 
     if not doc.file_name:
-        await update.message.reply_text("⚠️ 無法辨識檔案類型，請上傳音訊檔案。")
+        await update.message.reply_text(tt.UNKNOWN_FILE_TYPE)
         return
 
     if not is_supported_audio(doc.file_name):
-        await update.message.reply_text(
-            "⚠️ 不支援此檔案格式。\n"
-            "支援格式：m4a、mp3、ogg、flac、wav、opus、aac"
-        )
+        await update.message.reply_text(tt.UNSUPPORTED_FILE)
         return
 
     logger.info(
@@ -1374,6 +1301,8 @@ def create_bot(model, config: AppConfig) -> Application:
         .application_class(_BotApplication)
         .token(config.telegram_bot_token)
         .concurrent_updates(True)
+        # 所有訊息與檔案說明都用 HTML（粗體標題）；動態內容在 telegram_text 裡 escape
+        .defaults(Defaults(parse_mode=ParseMode.HTML))
         .post_init(_register_commands)
         .post_shutdown(_cancel_background_tasks)
     )

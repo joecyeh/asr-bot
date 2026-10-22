@@ -6,6 +6,7 @@ nvidia-smi 查詢與格式化。
 """
 
 import subprocess
+from html import escape
 
 _QUERY_FIELDS = "name,memory.used,memory.total,utilization.gpu,temperature.gpu"
 
@@ -28,14 +29,18 @@ def query_nvidia_smi(timeout_sec: float) -> str:
 
 
 def format_gpu_rows(csv_text: str, name_suffix: str = "") -> str:
-    """把 `query_nvidia_smi` 的輸出排成 /status 的 GPU 文字；name_suffix 接在型號後面。"""
+    """
+    把 `query_nvidia_smi` 的輸出排成 /status 的 GPU 文字；name_suffix 接在型號後面。
+
+    Telegram 訊息以 HTML 送出，型號來自外部程式輸出，一律 escape。
+    """
     lines = []
     for row in csv_text.strip().splitlines():
         name, used, total, util, temp = [x.strip() for x in row.split(",")]
         used_gb, total_gb = int(used) / 1024, int(total) / 1024
         pct = int(used) / int(total) * 100
         lines.append(
-            f"🖥️ GPU：{name}{name_suffix}\n"
+            f"🖥️ GPU：{escape(name)}{name_suffix}\n"
             f"📈 VRAM：{used_gb:.1f} / {total_gb:.1f} GB（{pct:.0f}%）\n"
             f"⚙️ 使用率：{util}%｜🌡️ 溫度：{temp}°C"
         )
