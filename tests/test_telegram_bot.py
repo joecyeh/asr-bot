@@ -1,4 +1,5 @@
 import asyncio
+import re
 import os
 import sys
 from types import SimpleNamespace
@@ -117,6 +118,16 @@ def test_cleanup_stale_temp_files_startup_removes_fresh(monkeypatch, tmp_path):
 # /model 指令
 # =====================================================
 
+_HTML_ENTITY = re.compile(r"&(lt|gt|amp|quot|#\d+|#x[0-9a-fA-F]+);")
+
+
+def _assert_telegram_html(text):
+    """bot 預設以 HTML 送出：只允許 <b></b>，其他 < > 與不成實體的 & 會讓 Telegram 整則拒收。"""
+    bare = text.replace("<b>", "").replace("</b>", "")
+    assert "<" not in bare and ">" not in bare, text
+    assert "&" not in _HTML_ENTITY.sub("", bare), text
+
+
 class _FakeSentMessage:
     """reply_text 回傳的訊息物件，記錄後續 edit_text 內容。"""
 
@@ -124,6 +135,7 @@ class _FakeSentMessage:
         self.edits = []
 
     async def edit_text(self, text):
+        _assert_telegram_html(text)
         self.edits.append(text)
         return self
 
@@ -135,6 +147,7 @@ class _FakeMessage:
         self.sent = []
 
     async def reply_text(self, text, reply_markup=None):
+        _assert_telegram_html(text)
         self.replies.append(text)
         self.reply_markups.append(reply_markup)
         sent = _FakeSentMessage()
@@ -152,6 +165,7 @@ class _FakeCallbackQuery:
         self.answers.append((text, show_alert))
 
     async def edit_message_text(self, text, **kwargs):
+        _assert_telegram_html(text)
         self.edits.append(text)
         return self
 
@@ -796,14 +810,6 @@ def test_model_callback_noop_when_already_active(monkeypatch):
     assert tb._model is old_model
 
 
-
-
-
-
-
-
-
-
 def test_display_file_name_strips_paths_controls_and_truncates():
     assert tb._display_file_name(r"C:\audio\meeting.m4a") == "meeting.m4a"
     assert tb._display_file_name("folder/a\n  b.mp3") == "a b.mp3"
@@ -1113,7 +1119,9 @@ def test_process_audio_total_elapsed_includes_download_and_queue(monkeypatch):
 
         assert update.message.documents == ["meeting_逐字稿.txt"]
         assert update.message.sent.edits[0] == tt.render_local_progress("meeting.m4a", 12.0)
-        assert "⏱️ 處理時間：2 分 5 秒（0.1 倍速）" in update.message.sent.edits[-1]
+        # 處理時間從輪到它開始算（200 → 225.4），之前的接收與排隊另列（100 → 200）
+        assert "⏱️ 處理時間：25 秒（0.5 倍速）" in update.message.sent.edits[-1]
+        assert "⏳ 排隊：1 分 40 秒" in update.message.sent.edits[-1]
         # 引擎標註用席位內快照（firered），不受轉錄後的全域值（breeze）影響
         assert "🤖 模型：firered" in update.message.sent.edits[-1]
         # 字數只算辨識文字，不含時間戳／語者標籤
@@ -2375,3 +2383,34 @@ def test_unauthorized_popup_is_plain_text(monkeypatch):
     asyncio.run(tb.handle_model_callback(update, _fake_context()))
 
     assert update.callback_query.answers[0] == ("🚫 你沒有使用這個 Bot 的權限。", True)
+
+
+def test_stage_time_is_taken_before_waiting_for_the_previous_edit(monkeypatch):
+    """前一筆 Telegram 編輯卡住時，後一個階段的時間仍記在它發生的那一刻。"""
+    clock = [0.0]
+    monkeypatch.setattr(tb, "monotonic", lambda: clock[0])
+
+    async def scenario():
+        gate = asyncio.Event()
+        message = _GatedMessage(gate, "⏳ 上傳")
+        status = tb._TranscriptionStatus(message, "a.m4a")
+        await status.begin(remote=True, enable_vocal_separation=False)
+        first = asyncio.create_task(status.stage("上傳中（1 MB）"))
+        await asyncio.sleep(0)  # 第一筆編輯拿到鎖、卡在 gate
+        clock[0] = 0.2
+        second = asyncio.create_task(status.stage("等待 GPU 啟動"))
+        await asyncio.sleep(0)
+        clock[0] = 3.0  # Telegram 回得很慢
+        gate.set()
+        await asyncio.gather(first, second)
+        return message.edits[-1]
+
+    assert "✅ 上傳 1 MB　0:00" in asyncio.run(scenario()).splitlines()
+
+
+def test_html_validator_rejects_stray_brackets():
+    # 測試輔助本身：確保它真的會擋，否則所有走過假訊息的測試都等於沒驗
+    _assert_telegram_html("✅ <b>完成</b>　a&lt;b&gt;&amp;c")
+    for bad in ("/model <名稱>", "a & b", "<i>x</i>"):
+        with pytest.raises(AssertionError):
+            _assert_telegram_html(bad)
