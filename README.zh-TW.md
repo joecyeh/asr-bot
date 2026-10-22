@@ -37,8 +37,7 @@ Silero VAD 段落；MOSS 以自己的 600 秒切窗整檔轉錄。RTX 4060 8GB�
 
 † 已扣除某一個視窗停擺 30 分鐘：整卡用量碰到上限時 WSL2 把顯存溢到系統記憶體而不是
 報 CUDA OOM，直到請求逾時、重試 115 秒完成；實際牆鐘時間 59:23。sidecar 現在會限制
-配置器上限（`MOSS_VRAM_MARGIN_MIB`），讓這種情況變成乾淨的 OOM 與視窗減半重試，見
-[docs/performance-notes.md](docs/performance-notes.md)。
+配置器上限（`MOSS_VRAM_MARGIN_MIB`），讓這種情況變成乾淨的 OOM 與視窗減半重試。
 
 FireRed 仍是預設引擎：2026 年 7 月的抽樣並排檢視中，它在小聲或模糊段落的中文結果最
 合理、明顯幻覺最少，成本也最低。要一次拿到語者標籤與時間戳、且不在意速度與 VRAM 時
@@ -332,8 +331,7 @@ docker 容器沒有掛 `~/.modal.toml`，容器內的 bot 要在 `.env` 設 `MOD
 
 測試以假件取代 sidecar 與 Telegram API，幾秒內跑完；同一套測試在 GitHub Actions
 上每次 push／PR 都會跑。GPU 相關行為（解碼速度、VRAM、多檔常駐）由
-[`scripts/`](scripts/README.md) 的工具量測，結果整理在
-[`docs/performance-notes.md`](docs/performance-notes.md)。
+[`scripts/`](scripts/README.md) 的工具量測。
 
 ---
 
@@ -367,9 +365,6 @@ docker 容器沒有掛 `~/.modal.toml`，容器內的 bot 要在 `.env` 設 `MOD
 │   └── telegram_bot.py         # Telegram Bot
 ├── tests/                      # pytest 單元測試（純 CPU，不需模型權重）
 ├── scripts/                    # 基準測試工具（見 scripts/README.md）
-├── docs/
-│   ├── performance-notes.md    # 時間花在哪、改了什麼、沒採用什麼
-│   └── research/               # 前處理與模型選型研究
 ├── .github/workflows/ci.yml    # push／PR 自動跑單元測試
 ├── Dockerfile                  # WSL2／Linux 薄運行時映像
 ├── docker-compose.yml          # Local Telegram API + ASR Bot
