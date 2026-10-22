@@ -19,6 +19,14 @@ def _isolate_shutdown_flag(monkeypatch):
     monkeypatch.setattr(tb, "_shutting_down", False)
 
 
+@pytest.fixture(autouse=True)
+def _no_invalid_html_sent():
+    """每個測試結束時確認沒有送出不合法的 Telegram HTML（含被產品程式吞掉例外的路徑）。"""
+    _html_violations.clear()
+    yield
+    assert not _html_violations, _html_violations
+
+
 def test_resolve_local_file_path_translates_container_prefix(monkeypatch, tmp_path):
     shared = tmp_path / "tgapi"
     (shared / "token" / "documents").mkdir(parents=True)
@@ -122,10 +130,26 @@ _HTML_ENTITY = re.compile(r"&(lt|gt|amp|quot|#\d+|#x[0-9a-fA-F]+);")
 
 
 def _assert_telegram_html(text):
-    """bot 預設以 HTML 送出：只允許 <b></b>，其他 < > 與不成實體的 & 會讓 Telegram 整則拒收。"""
+    """bot 預設以 HTML 送出：只允許成對的 <b></b>，其他 < > 與不成實體的 & 會讓 Telegram 整則拒收。"""
+    depth = 0
+    for tag in re.findall(r"</?b>", text):
+        depth += 1 if tag == "<b>" else -1
+        assert depth in (0, 1), text  # 不巢狀、不先關後開
+    assert depth == 0, text
     bare = text.replace("<b>", "").replace("</b>", "")
     assert "<" not in bare and ">" not in bare, text
     assert "&" not in _HTML_ENTITY.sub("", bare), text
+
+
+# 假訊息收到的不合法 HTML；進度編輯等路徑會吞掉例外，所以不能只在當下拋錯
+_html_violations = []
+
+
+def _check_telegram_html(text):
+    try:
+        _assert_telegram_html(text)
+    except AssertionError:
+        _html_violations.append(text)
 
 
 class _FakeSentMessage:
@@ -135,7 +159,7 @@ class _FakeSentMessage:
         self.edits = []
 
     async def edit_text(self, text):
-        _assert_telegram_html(text)
+        _check_telegram_html(text)
         self.edits.append(text)
         return self
 
@@ -147,7 +171,7 @@ class _FakeMessage:
         self.sent = []
 
     async def reply_text(self, text, reply_markup=None):
-        _assert_telegram_html(text)
+        _check_telegram_html(text)
         self.replies.append(text)
         self.reply_markups.append(reply_markup)
         sent = _FakeSentMessage()
@@ -165,7 +189,7 @@ class _FakeCallbackQuery:
         self.answers.append((text, show_alert))
 
     async def edit_message_text(self, text, **kwargs):
-        _assert_telegram_html(text)
+        _check_telegram_html(text)
         self.edits.append(text)
         return self
 
@@ -1020,8 +1044,8 @@ def test_transcription_slot_cancelled_while_waiting_removes_entry(monkeypatch):
     asyncio.run(scenario())
 
 
-def test_process_audio_total_elapsed_includes_download_and_queue(monkeypatch):
-    """完成訊息的總耗時要從下載前起算，且涵蓋等待轉錄鎖的時間。"""
+def test_process_audio_splits_processing_time_from_queue_wait(monkeypatch):
+    """處理時間從輪到這一件算；排隊只算檔案備妥後等轉錄鎖的時間，下載不算排隊。"""
     from src.transcriber import TranscriptResult
 
     class _File:
@@ -1049,6 +1073,7 @@ def test_process_audio_total_elapsed_includes_download_and_queue(monkeypatch):
             return self.sent
 
         async def reply_document(self, document, filename, caption):
+            _check_telegram_html(caption)
             document.read()
             self.documents.append(filename)
 
@@ -1119,9 +1144,9 @@ def test_process_audio_total_elapsed_includes_download_and_queue(monkeypatch):
 
         assert update.message.documents == ["meeting_逐字稿.txt"]
         assert update.message.sent.edits[0] == tt.render_local_progress("meeting.m4a", 12.0)
-        # 處理時間從輪到它開始算（200 → 225.4），之前的接收與排隊另列（100 → 200）
+        # 處理時間從輪到它開始算（200 → 225.4）；排隊只算下載完到輪到（150 → 200），下載 100 → 150 不算
         assert "⏱️ 處理時間：25 秒（0.5 倍速）" in update.message.sent.edits[-1]
-        assert "⏳ 排隊：1 分 40 秒" in update.message.sent.edits[-1]
+        assert "⏳ 排隊：50 秒" in update.message.sent.edits[-1]
         # 引擎標註用席位內快照（firered），不受轉錄後的全域值（breeze）影響
         assert "🤖 模型：firered" in update.message.sent.edits[-1]
         # 字數只算辨識文字，不含時間戳／語者標籤
@@ -1629,6 +1654,7 @@ class _DocMessage(_FakeMessage):
         self.documents = []
 
     async def reply_document(self, document, filename, caption=None):
+        _check_telegram_html(caption)
         self.documents.append(filename)
         self.captions = getattr(self, "captions", []) + [caption]
 
@@ -2214,6 +2240,8 @@ def test_malicious_file_name_is_escaped_in_progress_completion_and_cancel(monkey
         edits = message.sent[0].edits
         assert edits and all(evil not in e for e in edits)
         assert all("a&lt;b&gt;&amp;c.m4a" in e for e in edits[-2:])
+        if ending == "result":
+            assert message.captions == ["📄 逐字稿：a&lt;b&gt;&amp;c.m4a"]
 
 
 def test_stop_result_escapes_file_name(monkeypatch):
@@ -2411,6 +2439,6 @@ def test_stage_time_is_taken_before_waiting_for_the_previous_edit(monkeypatch):
 def test_html_validator_rejects_stray_brackets():
     # 測試輔助本身：確保它真的會擋，否則所有走過假訊息的測試都等於沒驗
     _assert_telegram_html("✅ <b>完成</b>　a&lt;b&gt;&amp;c")
-    for bad in ("/model <名稱>", "a & b", "<i>x</i>"):
+    for bad in ("/model <名稱>", "a & b", "<i>x</i>", "✅ <b>完成", "</b>x<b>", "<b><b>x</b></b>"):
         with pytest.raises(AssertionError):
             _assert_telegram_html(bad)
