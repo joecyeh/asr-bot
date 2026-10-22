@@ -15,6 +15,7 @@
 - **人聲增強（可選）**：Demucs 估計 vocal stem，再與原音混合，以降低人聲分離造成的失真；預設為 80% vocals + 20% original
 - **語者標籤（可選）**：使用 pyannote community-1 exclusive diarization 協助語者段落與轉錄片段對齊，並自動合併相鄰的同語者微段
 - **MOSS-Transcribe-Diarize 引擎（可選）**：[OpenMOSS 的 0.9B 模型](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize)一次推論同時輸出轉錄、語者標籤與時間戳；長錄音在靜音處切成重疊的視窗，跨視窗的語者編號保持一致，`/stop` 不必等整窗跑完，會在下一個取消檢查點中斷（`hf` 每個 token、`fast` 每 16 個 token）
+- **Modal 雲端轉錄（可選）**：`ASR_ENGINE=modal` 時同一條 MOSS 管線整檔交給 Modal 雲端 GPU（L40S 優先，排不到自動改用 A100、A10）執行，本機不佔顯卡；有總時限、取消與殘檔清理，見[下方章節](#modal-雲端轉錄可選)
 - **VAD 前處理**：Silero VAD 依靜音切段，門檻可調，過長語音會優先在靜音附近切開
 - **穩健性**：重複幻覺過濾、以原音或正規化音訊重試、無法辨識段落明確標記，以及依生命週期清除暫存檔
 - **Telegram Bot**：可選自架 Bot API、使用者白名單、FIFO 轉錄佇列、`/status` GPU／RAM 狀態，以及附音檔時長與處理時間的 `.txt` 逐字稿
@@ -174,7 +175,7 @@ uv pip install --python envs/venv_moss/bin/python \
     torch==2.8.0 torchaudio==2.8.0 \
     --index-url https://download.pytorch.org/whl/cu126
 uv pip install --python envs/venv_moss/bin/python \
-    transformers==5.16.1 safetensors==0.6.2 "numpy>=1.26,<3" soundfile
+    transformers==5.16.1 safetensors==0.8.0 "numpy>=1.26,<3" soundfile
 
 uvx --from "huggingface-hub==0.36.2" hf download \
     OpenMOSS-Team/MOSS-Transcribe-Diarize \
@@ -267,7 +268,7 @@ docker compose logs -f asr-bot
 | `/start` | 歡迎訊息與功能簡介 |
 | `/help` | 使用說明 |
 | `/status` | 目前檔案、佇列、GPU、RAM 與模型狀態 |
-| `/model` | 查看或切換 ASR 引擎（按鈕，或 `/model firered\|breeze\|moss`） |
+| `/model` | 查看或切換 ASR 引擎（按鈕，或 `/model firered\|breeze\|moss\|modal`） |
 | `/stop` | 停止轉錄（按鈕，或 `/stop all` 停止全部） |
 
 ### 自架 Telegram Bot API
@@ -281,6 +282,39 @@ docker compose up -d telegram-bot-api
 ```
 
 從雲端 API 切換至 local server 前，需依官方文件呼叫 `logOut`。切回雲端 API 後，需等待 10 分鐘才能重新登入。
+
+### Modal 雲端轉錄（可選）
+
+`ASR_ENGINE=modal` 時 bot 照常收檔，但把原始音檔上傳到 [Modal](https://modal.com)
+的雲端 GPU 跑完整條 MOSS 管線（轉檔、Demucs、VAD、MOSS），本機只負責上傳、等結果
+與排版，不佔顯卡。前處理與 VAD 參數（`ENABLE_VOCAL_SEPARATION`、`VAD_*` 等）每件
+工作都從本機 `.env` 送過去，兩邊不會各用各的設定。
+
+需要 Modal 帳號，且帳號要綁付款方式才能用 GPU。
+
+```bash
+# 1. 本機：裝 modal 並登入（會開瀏覽器）
+uv pip install --python .venv/bin/python -r requirements.txt
+.venv/bin/modal setup
+
+# 2. 建映像並部署（首次建映像約數十分鐘），再下載權重到 Volume（一次性）
+.venv/bin/modal deploy modal_app.py
+.venv/bin/modal run modal_app.py::download_weights
+```
+
+docker 容器沒有掛 `~/.modal.toml`，容器內的 bot 要在 `.env` 設 `MODAL_TOKEN_ID` 與
+`MODAL_TOKEN_SECRET`（可從主機 `~/.modal.toml` 的 `token_id`／`token_secret` 複製），
+再設 `ASR_ENGINE=modal` 並 `docker compose restart asr-bot`。執行期也能用
+`/model modal` 切換，`/model moss` 切回本機。
+
+- **GPU**：依序備援 L40S → A100-40GB → A10，前一種排不到就自動用下一種；同時最多
+  5 個容器。實際拿到的型號記在 bot 日誌。
+- **時限與費用**：每件工作有本機總時限 max(20 分鐘, 音檔長度 × 0.5)，含排隊與崩潰
+  重試，到期會取消雲端工作。閒置 2 分鐘後容器縮到零；這 2 分鐘的等待也照 GPU 計費。/stop、關機與 CLI 的
+  Ctrl-C 都會終止雲端工作。
+- **進度**：處理中訊息多一行雲端階段（上傳中、等待雲端 GPU 啟動、人聲分離、MOSS 視窗 k/n）。
+- **清理**：上傳檔在工作結束時刪除；bot 中途被殺留下的殘檔，由啟動時與每日清理掃掉
+  超過 24 小時的。
 
 ---
 
@@ -302,6 +336,7 @@ docker compose up -d telegram-bot-api
 ```text
 .
 ├── main.py                     # CLI／Bot 入口
+├── modal_app.py                # Modal 雲端轉錄的映像、Volume 與 GPU function
 ├── sidecar/
 │   ├── firered_server.py       # FireRed 常駐 HTTP server
 │   ├── moss_server.py          # MOSS-Transcribe-Diarize 常駐 HTTP server
@@ -314,6 +349,9 @@ docker compose up -d telegram-bot-api
 │   ├── firered_model.py        # FireRed sidecar client
 │   ├── breeze_model.py         # Breeze-ASR-26 CT2（faster-whisper）
 │   ├── moss_model.py           # MOSS sidecar client：切窗＋跨窗語者對位
+│   ├── modal_remote.py         # ASR_ENGINE=modal：上傳、提交、輪詢、取消、清理
+│   ├── remote_pipeline.py      # Modal 容器內執行的轉錄本體
+│   ├── remote_contract.py      # 本機與雲端共用的名稱與資料格式
 │   ├── diarization.py          # 語者標籤封裝與段落合併
 │   ├── vad.py                  # Silero VAD
 │   ├── audio_utils.py          # 轉檔、人聲增強與暫存清理
