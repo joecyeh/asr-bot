@@ -2125,7 +2125,8 @@ def _status_reply(monkeypatch, model):
     monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
     monkeypatch.setattr(tb, "_active_transcription_name", None)
     monkeypatch.setattr(tb.asyncio, "to_thread", immediate_to_thread)
-    monkeypatch.setattr(tb, "_ram_status_text", lambda: "💾 RAM：1.0 / 2.0 GB（50%）")
+    # 遠端引擎時不該讀本機 RAM：讀了就會在回覆裡看到這個記號
+    monkeypatch.setattr(tb, "_ram_status_text", lambda: "💾 RAM：本機")
     update = _fake_update()
     asyncio.run(tb.cmd_status(update, None))
     return update.message.replies[-1]
@@ -2134,14 +2135,27 @@ def _status_reply(monkeypatch, model):
 def test_cmd_status_shows_remote_gpu_snapshot_with_age(monkeypatch):
     from src.modal_remote import RemoteGpuStatus
 
-    status = RemoteGpuStatus("snapshot", csv_row="NVIDIA L40S, 2048, 46068, 37, 41", age_sec=12)
+    status = RemoteGpuStatus(
+        "snapshot", csv_row="NVIDIA L40S, 2048, 46068, 37, 41", age_sec=12, ram_used_mb=6144
+    )
     text = _status_reply(monkeypatch, _GpuStatusModel(status))
 
     assert text.splitlines()[:3] == ["📊 <b>目前狀態</b>", "", "🤖 模型：moss"]
     assert "🖥️ GPU：NVIDIA L40S（12 秒前更新）" in text
     assert "2.0 / 45.0 GB" in text and "37%" in text and "41°C" in text
-    assert "💾 RAM" in text
+    # RAM 也是跑這個音檔的那台（容器配置 16 GB），不是 bot 主機
+    assert text.splitlines()[-1] == "💾 RAM：6.0 / 16.0 GB（38%）"
+    assert "本機" not in text
     assert "雲端" not in text and "Modal" not in text
+
+
+def test_cmd_status_remote_snapshot_without_ram_has_no_ram_line(monkeypatch):
+    from src.modal_remote import RemoteGpuStatus
+
+    status = RemoteGpuStatus("snapshot", csv_row="NVIDIA L40S, 2048, 46068, 37, 41", age_sec=3)
+    text = _status_reply(monkeypatch, _GpuStatusModel(status))
+
+    assert "💾" not in text
 
 
 @pytest.mark.parametrize(
@@ -2158,13 +2172,14 @@ def test_cmd_status_remote_gpu_fixed_texts(monkeypatch, kind, containers, expect
     text = _status_reply(monkeypatch, _GpuStatusModel(RemoteGpuStatus(kind, containers=containers)))
 
     assert expected in text.splitlines()
+    assert "💾" not in text  # 沒有在跑這個音檔的電腦，就沒有 RAM 可看
 
 
 def test_cmd_status_remote_gpu_query_failure_still_replies(monkeypatch):
     text = _status_reply(monkeypatch, _GpuStatusModel(error=ConnectionError("down")))
 
     assert "🖥️ GPU：狀態查詢失敗（ConnectionError）" in text
-    assert "💾 RAM" in text
+    assert "💾" not in text
 
 
 def test_cmd_status_remote_engine_without_ready_model_skips_local_gpu(monkeypatch):
@@ -2176,6 +2191,7 @@ def test_cmd_status_remote_engine_without_ready_model_skips_local_gpu(monkeypatc
 
     assert "🖥️ GPU：未就緒" in text.splitlines()
     assert local_queries == []
+    assert "💾" not in text
 
 
 # --- telegram-ui-polish：版型與 HTML ---
@@ -2295,7 +2311,9 @@ def test_cmd_status_full_layout_with_current_step(monkeypatch):
 
     asyncio.run(scenario())
     queue = tb.deque(tb._QueuedTranscription(display_name=n) for n in ("voice.ogg", "b", "c"))
-    gpu = RemoteGpuStatus("snapshot", csv_row="NVIDIA L40S, 18636, 46068, 87, 41", age_sec=12)
+    gpu = RemoteGpuStatus(
+        "snapshot", csv_row="NVIDIA L40S, 18636, 46068, 87, 41", age_sec=12, ram_used_mb=6144
+    )
 
     async def immediate_to_thread(func, *args, **kwargs):
         return func(*args, **kwargs)
@@ -2318,7 +2336,7 @@ def test_cmd_status_full_layout_with_current_step(monkeypatch):
         "🖥️ GPU：NVIDIA L40S（12 秒前更新）\n"
         "📈 VRAM：18.2 / 45.0 GB（40%）\n"
         "⚙️ 使用率：87%｜🌡️ 溫度：41°C\n"
-        "💾 RAM：5.1 / 15.6 GB（33%）"
+        "💾 RAM：6.0 / 16.0 GB（38%）"
     )
 
 

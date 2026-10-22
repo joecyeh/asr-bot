@@ -100,6 +100,7 @@ class RemoteGpuStatus:
     csv_row: Optional[str] = None
     age_sec: Optional[int] = None
     containers: Optional[int] = None
+    ram_used_mb: Optional[int] = None  # 容器已用記憶體；舊快照或讀不到時為 None
 
 
 class _SdkCall:
@@ -430,7 +431,12 @@ class RemoteTranscriber(ASRModelBase):
                 return RemoteGpuStatus("starting")
             # 兩台主機的時差可能讓快照看起來來自未來，當 0 秒
             age = max(0, int(self._wall_clock() - snapshot["at"]))
-            return RemoteGpuStatus("snapshot", csv_row=snapshot["csv"], age_sec=age)
+            return RemoteGpuStatus(
+                "snapshot",
+                csv_row=snapshot["csv"],
+                age_sec=age,
+                ram_used_mb=snapshot.get("ram_used_mb"),
+            )
         containers = self._sdk(self._backend.container_count, self._progress_timeout_sec)
         return RemoteGpuStatus("idle", containers=containers)
 

@@ -260,10 +260,12 @@ def test_two_jobs_in_one_container_load_the_model_once(monkeypatch):
 # --- 批次 8：容器內 GPU 快照 ---
 
 
-def _sampler(sink, query=lambda: "NVIDIA L40S, 2048, 46068, 37, 41", **kwargs):
+def _sampler(sink, query=lambda: "NVIDIA L40S, 2048, 46068, 37, 41", read_ram=lambda: None, **kwargs):
     from src.remote_pipeline import GpuSnapshotSampler
 
-    return GpuSnapshotSampler("abc", sink, query=query, wall_clock=lambda: 1_700_000_000, **kwargs)
+    return GpuSnapshotSampler(
+        "abc", sink, query=query, wall_clock=lambda: 1_700_000_000, read_ram=read_ram, **kwargs
+    )
 
 
 def test_gpu_sample_writes_its_own_key_with_raw_csv_and_wall_time():
@@ -361,3 +363,22 @@ def test_gpu_sampler_spans_the_whole_job_even_when_it_fails(monkeypatch):
 
         assert seen == [True]
         assert sampler.stopped
+
+
+def test_gpu_sample_includes_container_ram_used():
+    writes = []
+
+    _sampler(lambda key, payload: writes.append(payload), read_ram=lambda: 6144).sample_once()
+
+    assert writes[0]["ram_used_mb"] == 6144
+
+
+def test_gpu_sample_still_written_when_ram_read_fails():
+    writes = []
+
+    def broken_ram():
+        raise OSError("no meminfo")
+
+    _sampler(lambda key, payload: writes.append(payload), read_ram=broken_ram).sample_once()
+
+    assert len(writes) == 1 and "ram_used_mb" not in writes[0]

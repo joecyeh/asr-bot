@@ -23,6 +23,8 @@ CACHE_MOUNT = "/cache"
 SCALEDOWN_WINDOW_SEC = 120
 # 容器內 GPU 快照的取樣間隔（給 bot 的 /status）
 GPU_SNAPSHOT_INTERVAL_SEC = 15
+# 配給轉錄容器的記憶體（modal_app 的 memory）；容器裡讀不到真正的總量，/status 用它當分母
+CONTAINER_MEMORY_MB = 16384
 
 
 def gpu_snapshot_key(job_id: str) -> str:

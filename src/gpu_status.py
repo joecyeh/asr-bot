@@ -45,3 +45,24 @@ def format_gpu_rows(csv_text: str, name_suffix: str = "") -> str:
             f"⚙️ 使用率：{util}%｜🌡️ 溫度：{temp}°C"
         )
     return "\n".join(lines)
+
+
+def read_used_ram_mb(meminfo_path: str = "/proc/meminfo") -> int:
+    """
+    已用記憶體（MiB）＝ MemTotal − MemAvailable。
+
+    Modal 容器（gVisor）裡 MemTotal 是整台實體主機的，不能當總量，但這個差值會隨容器
+    自己的用量變動（2026-10 實測：配置 2 GB 後從約 54 MB 變成約 2.1 GB）。
+    """
+    info = {}
+    with open(meminfo_path, encoding="utf-8") as f:
+        for line in f:
+            key, _, rest = line.partition(":")
+            if rest.strip():
+                info[key] = int(rest.strip().split()[0])  # kB
+    return (info["MemTotal"] - info["MemAvailable"]) // 1024
+
+
+def format_ram_line(used_mb: float, total_mb: float) -> str:
+    """/status 的 RAM 列（本機與遠端共用）。"""
+    return f"💾 RAM：{used_mb / 1024:.1f} / {total_mb / 1024:.1f} GB（{used_mb / total_mb * 100:.0f}%）"

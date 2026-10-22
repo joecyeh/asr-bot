@@ -35,10 +35,10 @@ from telegram.ext import (
 from .asr_model import load_model
 from .audio_utils import cleanup_stale_temp_files, cleanup_temp_files, is_supported_audio
 from .config import AppConfig, SUPPORTED_ENGINES
-from .gpu_status import NvidiaSmiNoOutput, format_gpu_rows, query_nvidia_smi
+from .gpu_status import NvidiaSmiNoOutput, format_gpu_rows, format_ram_line, query_nvidia_smi
 from .logger import get_logger
 from . import telegram_text as tt
-from .remote_contract import SCALEDOWN_WINDOW_SEC
+from .remote_contract import CONTAINER_MEMORY_MB, SCALEDOWN_WINDOW_SEC
 from .transcriber import TranscriptionCancelled, TranscriptResult, transcribe_file
 
 
@@ -649,7 +649,10 @@ def _remote_gpu_status_text(query) -> str:
     try:
         status = query()
         if status.kind == "snapshot":
-            return format_gpu_rows(status.csv_row, name_suffix=f"（{status.age_sec} 秒前更新）")
+            text = format_gpu_rows(status.csv_row, name_suffix=f"（{status.age_sec} 秒前更新）")
+            if status.ram_used_mb is not None:
+                text += "\n" + format_ram_line(status.ram_used_mb, CONTAINER_MEMORY_MB)
+            return text
     except Exception as e:
         return f"🖥️ GPU：狀態查詢失敗（{escape(type(e).__name__)}）"
     if status.kind == "starting":
@@ -657,6 +660,13 @@ def _remote_gpu_status_text(query) -> str:
     if status.containers:
         return f"🖥️ GPU：待命中（閒置 {SCALEDOWN_WINDOW_SEC // 60} 分鐘後自動關機）"
     return "🖥️ GPU：未開機（不計費）"
+
+
+def _uses_remote_engine() -> bool:
+    """轉錄跑在遠端：/status 只能顯示那台的狀況，不放本機硬體。"""
+    if hasattr(_model, "remote_gpu_status"):
+        return True
+    return _config is not None and _config.asr_engine.lower() == "modal"
 
 
 def _gpu_status_text() -> str:
@@ -669,7 +679,7 @@ def _gpu_status_text() -> str:
     if remote_query is not None:
         return _remote_gpu_status_text(remote_query)
     # 遠端引擎還在載入，或切換失敗後模型不可用：還不能查，也不能拿本機顯卡充數
-    if _config is not None and _config.asr_engine.lower() == "modal":
+    if _uses_remote_engine():
         return "🖥️ GPU：未就緒"
     try:
         return format_gpu_rows(query_nvidia_smi(timeout_sec=15))
@@ -689,10 +699,8 @@ def _ram_status_text() -> str:
             for line in f:
                 key, _, rest = line.partition(":")
                 info[key] = int(rest.strip().split()[0])  # kB
-        total = info["MemTotal"] / 1024 / 1024
-        avail = info["MemAvailable"] / 1024 / 1024
-        used = total - avail
-        return f"💾 RAM：{used:.1f} / {total:.1f} GB（{used / total * 100:.0f}%）"
+        total_mb = info["MemTotal"] / 1024
+        return format_ram_line(total_mb - info["MemAvailable"] / 1024, total_mb)
     except Exception:
         return ""
 
@@ -702,9 +710,10 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if await _reject_if_unauthorized(update):
         return
 
-    # 查詢丟 worker thread，不卡 event loop
+    # 查詢丟 worker thread，不卡 event loop。/status 看的是跑這個音檔的電腦：
+    # 遠端引擎的 RAM 已在 GPU 區塊裡（容器的），不放 bot 主機的
     gpu_text = await asyncio.to_thread(_gpu_status_text)
-    ram_text = await asyncio.to_thread(_ram_status_text)
+    ram_text = "" if _uses_remote_engine() else await asyncio.to_thread(_ram_status_text)
 
     engine = _config.asr_engine if _config else "(未知)"
     active_name = _active_transcription_name

@@ -9,7 +9,7 @@ import os
 import threading
 import time
 
-from .gpu_status import query_nvidia_smi
+from .gpu_status import query_nvidia_smi, read_used_ram_mb
 from .logger import get_logger
 from .remote_contract import (
     GPU_SNAPSHOT_INTERVAL_SEC,
@@ -74,12 +74,14 @@ class GpuSnapshotSampler:
         wall_clock=time.time,
         interval_sec: float = GPU_SNAPSHOT_INTERVAL_SEC,
         wait=None,
+        read_ram=read_used_ram_mb,
     ):
         self._key = gpu_snapshot_key(job_id)
         self._sink = sink
         self._query = query or (lambda: query_nvidia_smi(timeout_sec=_GPU_QUERY_TIMEOUT_SEC))
         self._wall_clock = wall_clock
         self._interval_sec = interval_sec
+        self._read_ram = read_ram
         self._stop = threading.Event()
         self._wait = wait or self._stop.wait
         self._thread = None
@@ -90,8 +92,16 @@ class GpuSnapshotSampler:
         except Exception as e:
             _logger().warning(f"GPU 快照查詢失敗（不影響轉錄）：{e}")
             return
+        payload = {"csv": csv_text, "at": self._wall_clock()}
+        # /status 的 RAM 也要是這台容器的；讀不到就只送 GPU
         try:
-            self._sink(self._key, {"csv": csv_text, "at": self._wall_clock()})
+            ram_used_mb = self._read_ram()
+            if ram_used_mb is not None:
+                payload["ram_used_mb"] = int(ram_used_mb)
+        except Exception as e:
+            _logger().warning(f"讀取容器記憶體失敗（不影響轉錄）：{e}")
+        try:
+            self._sink(self._key, payload)
         except Exception as e:
             _logger().warning(f"GPU 快照寫入失敗（不影響轉錄）：{e}")
 
