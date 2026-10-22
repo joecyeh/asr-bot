@@ -447,15 +447,15 @@ def _transcription_busy_notice() -> str | None:
 
 
 def _model_keyboard() -> InlineKeyboardMarkup:
-    """組出 /model 的模型切換按鈕（目前使用中的引擎標 ✅）。"""
+    """組出 /model 的模型切換按鈕：只放名稱、排成一列（目前使用中的引擎標 ✅）。"""
     current = _config.asr_engine.lower() if _config else ""
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton(
+    return InlineKeyboardMarkup([[
+        InlineKeyboardButton(
             ("✅ " if engine == current else "") + label,
             callback_data=f"model:{engine}",
-        )]
+        )
         for label, engine in _MODEL_BUTTONS
-    ])
+    ]])
 
 
 async def _switch_model(target: str, edit) -> None:
