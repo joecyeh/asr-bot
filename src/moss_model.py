@@ -324,13 +324,15 @@ class MossModel(SidecarModel):
     # ---- 整檔 ----
 
     def transcribe_long(
-        self, wav_path: str, cancel_event=None, speech=None
+        self, wav_path: str, cancel_event=None, speech=None, on_progress=None
     ) -> list[ASRSegment]:
         """
         整檔轉錄：VAD 規劃視窗 → 逐窗送 sidecar → 跨窗對齊語者編號。
 
         speech：呼叫端已對同一檔案、同一組正式 VAD 參數算好的語音段落
         （人聲分離品質檢查的結果），給了就不再跑一次 VAD。
+        on_progress：選配的進度回呼，每個視窗開始時收到「MOSS 視窗 k/n」；
+        回呼失敗只記警告。
         回傳依時間排序、帶全域語者標籤（Speaker N）的段落；無語音回空列表。
         """
         import torchaudio
@@ -366,10 +368,16 @@ class MossModel(SidecarModel):
         while windows:
             _check_cancelled(cancel_event)
             w_start, w_end = windows.popleft()
+            label = f"MOSS 視窗 {done + 1}/{done + 1 + len(windows)}"
             self._logger.info(
-                f"正在轉錄 MOSS 視窗 {done + 1}/{done + 1 + len(windows)} "
+                f"正在轉錄 {label} "
                 f"({w_start:.1f}s - {w_end:.1f}s, 長度 {w_end - w_start:.1f}s)"
             )
+            if on_progress is not None:
+                try:
+                    on_progress(label)
+                except Exception as e:
+                    self._logger.warning(f"進度回呼失敗（不影響轉錄）：{e}")
             try:
                 started = time.perf_counter()
                 local = self._transcribe_window(wav_path, w_start, w_end, cancel_event)

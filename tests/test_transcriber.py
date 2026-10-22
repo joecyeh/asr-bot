@@ -380,9 +380,10 @@ class _SelfDiarizingModel:
         self._segments = segments
         self.calls = []
 
-    def transcribe_long(self, wav_path, cancel_event=None, speech=None):
+    def transcribe_long(self, wav_path, cancel_event=None, speech=None, on_progress=None):
         self.calls.append((wav_path, cancel_event))
         self.speech = speech
+        self.on_progress = on_progress
         return self._segments
 
     def transcribe(self, *a, **k):
@@ -434,6 +435,80 @@ def test_transcribe_file_self_diarizing_empty_result(tmp_path):
     wav = tmp_path / "in.wav"
     wav.write_bytes(b"fake")
     result = transcriber.transcribe_file(_SelfDiarizingModel([]), str(wav), AppConfig())
+    assert result.text == "" and result.formatted_text == ""
+
+
+# =====================================================
+# 遠端引擎：整檔交給 transcribe_remote，本機不做前處理
+# =====================================================
+
+def test_remote_engine_gets_original_file_without_local_preprocessing(monkeypatch, tmp_path):
+    import threading
+
+    import src.audio_utils as audio_mod
+
+    def forbidden(*a, **k):
+        raise AssertionError("遠端引擎不可在本機轉檔或人聲分離")
+
+    monkeypatch.setattr(transcriber, "convert_to_wav", forbidden)
+    monkeypatch.setattr(audio_mod, "convert_to_wav_hq", forbidden)
+    monkeypatch.setattr(audio_mod, "separate_vocals", forbidden)
+    expected = transcriber.TranscriptResult(text="遠端結果")
+
+    class _Remote:
+        def transcribe_remote(self, file_path, cancel_event=None, on_progress=None):
+            self.args = (file_path, cancel_event, on_progress)
+            return expected
+
+    remote = _Remote()
+    audio = tmp_path / "會議.m4a"
+    audio.write_bytes(b"m4a")
+    cancel = threading.Event()
+
+    def progress(text):
+        return None
+
+    result = transcriber.transcribe_file(
+        remote, str(audio), AppConfig(enable_vocal_separation=True),
+        cancel_event=cancel, on_progress=progress,
+    )
+
+    assert result is expected
+    assert remote.args == (str(audio), cancel, progress)
+
+
+# =====================================================
+# 段落 → 逐字稿（本機 MOSS 與遠端引擎共用）
+# =====================================================
+
+def test_result_from_segments_merges_text_and_labels_speakers():
+    segments = [
+        ASRSegment(text="你好", start_time=1.0, end_time=2.0, speaker="Speaker 1"),
+        ASRSegment(text="Hi", start_time=2.5, end_time=3.0, speaker="Speaker 2"),
+    ]
+
+    result = transcriber.result_from_segments(segments, AppConfig())
+
+    assert result.text == "你好Hi"
+    assert result.language == "zh"
+    assert result.time_stamps == segments
+    assert result.formatted_text.splitlines() == [
+        "[Speaker 1] [00:01 - 00:02]  你好",
+        "[Speaker 2] [00:02 - 00:03]  Hi",
+    ]
+
+
+def test_result_from_segments_without_timestamps_keeps_speakers():
+    segments = [ASRSegment(text="你好", start_time=1.0, end_time=2.0, speaker="Speaker 1")]
+
+    result = transcriber.result_from_segments(segments, AppConfig(enable_timestamps=False))
+
+    assert result.formatted_text == "[Speaker 1]  你好"
+
+
+def test_result_from_segments_empty_is_empty_result():
+    result = transcriber.result_from_segments([], AppConfig())
+
     assert result.text == "" and result.formatted_text == ""
 
 
@@ -505,6 +580,51 @@ def test_separation_reuses_vad_and_starts_sidecar_in_background(monkeypatch, tmp
     assert model.calls[0][0] == h.mix
     assert model.speech == [SpeechSegment(0.0, 95.0)]
     assert h.events == ["close", "demucs", "start_bg"]
+
+
+def _separation_run(monkeypatch, tmp_path, on_progress):
+    wav = tmp_path / "in.wav"
+    wav.write_bytes(b"fake")
+    h = _SeparationHarness(monkeypatch, tmp_path, coverage={})
+    h.coverage[h.src16] = 100.0
+    h.coverage[h.mix] = 95.0
+    model = h.make_model([ASRSegment(text="你好", start_time=1.0, end_time=2.0, speaker="Speaker 1")])
+    return transcriber.transcribe_file(
+        model, str(wav), AppConfig(enable_vocal_separation=True), on_progress=on_progress
+    )
+
+
+def test_progress_reports_conversion_separation_and_recognition_in_order(monkeypatch, tmp_path):
+    stages = []
+
+    _separation_run(monkeypatch, tmp_path, stages.append)
+
+    keywords = ["轉檔", "人聲分離", "語音辨識"]
+    positions = [
+        next(i for i, text in enumerate(stages) if keyword in text) for keyword in keywords
+    ]
+    assert positions == sorted(positions)
+
+
+def test_progress_callback_reaches_self_diarizing_engine(tmp_path):
+    wav = tmp_path / "in.wav"
+    wav.write_bytes(b"fake")
+    model = _SelfDiarizingModel([ASRSegment(text="x", start_time=0.0, end_time=1.0, speaker="Speaker 1")])
+    stages = []
+
+    transcriber.transcribe_file(model, str(wav), AppConfig(), on_progress=stages.append)
+
+    model.on_progress("MOSS 視窗 1/1")
+    assert stages[-1] == "MOSS 視窗 1/1"
+
+
+def test_failing_progress_callback_does_not_stop_transcription(monkeypatch, tmp_path):
+    def broken(text):
+        raise RuntimeError("telegram down")
+
+    result = _separation_run(monkeypatch, tmp_path, broken)
+
+    assert result.text == "你好"
 
 
 def test_separation_prefers_release_gpu_over_close(monkeypatch, tmp_path):
@@ -606,7 +726,7 @@ def test_separation_failure_waits_for_background_vad_and_reuses_it(monkeypatch, 
     # 主流程若沒等 VAD 就往下走，這裡會在 VAD 仍在跑時被呼叫
     model = _SelfDiarizingModel([ASRSegment(text="x", start_time=0.0, end_time=1.0, speaker="Speaker 1")])
 
-    def transcribe_long(wav_path, cancel_event=None, speech=None):
+    def transcribe_long(wav_path, cancel_event=None, speech=None, on_progress=None):
         assert not (vad_started.is_set() and not vad_release.is_set()) or speech is not None
         model.speech = speech
         model.calls.append((wav_path, cancel_event))

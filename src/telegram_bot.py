@@ -173,6 +173,53 @@ async def _edit_transcription_status(processing_msg, text: str) -> None:
         _get_logger().warning(f"更新轉錄狀態失敗，仍繼續處理音檔：{e}")
 
 
+class _TranscriptionStatus:
+    """
+    一件工作的「處理中」訊息：遠端階段編輯與結束訊息共用一把鎖。
+
+    結束訊息送出時設 finished，之後才到的階段編輯一律略過；在途的階段編輯
+    則會先完成，結束訊息排在它之後——遲到的階段永遠蓋不掉結束訊息。
+    """
+
+    def __init__(self, message, display_name: str):
+        self._message = message
+        self._display_name = display_name
+        self._lock = asyncio.Lock()
+        self._finished = False
+
+    async def stage(self, text: str) -> None:
+        async with self._lock:
+            if self._finished:
+                return
+            await _edit_transcription_status(
+                self._message, f"🎙️ 正在轉錄：{self._display_name}\n{text}"
+            )
+
+    async def finish(self, text: str) -> None:
+        """送出結束訊息（完成／取消／錯誤／無語音等）；例外照常往外拋。"""
+        async with self._lock:
+            self._finished = True
+            await self._message.edit_text(text)
+
+
+def _remote_progress_callback(status: _TranscriptionStatus):
+    """
+    給遠端引擎的進度回呼（在 worker thread 呼叫）：去重後把編輯排進 event loop。
+
+    回傳排好的 concurrent future（呼叫端可選擇等待；轉錄本身不等）。
+    """
+    loop = asyncio.get_running_loop()
+    last = {"text": None}
+
+    def on_progress(text: str):
+        if text == last["text"]:
+            return None
+        last["text"] = text
+        return asyncio.run_coroutine_threadsafe(status.stage(text), loop)
+
+    return on_progress
+
+
 def _display_file_name(file_name: str | None) -> str:
     """產生適合 Telegram 狀態訊息的短檔名，移除路徑與控制字元。"""
     name = (file_name or "voice.ogg").replace("\\", "/").rsplit("/", 1)[-1]
@@ -183,6 +230,9 @@ def _display_file_name(file_name: str | None) -> str:
 def _enqueue_transcription(display_name: str) -> tuple[_QueuedTranscription, int]:
     """按 handler 收到 update 的順序入列，回傳 entry 與加入當下的前件數。"""
     entry = _QueuedTranscription(display_name=display_name)
+    if _shutting_down:
+        # 關機途中框架仍會派送已收進 update_queue 的訊息：直接標成取消，不再提交新工作
+        entry.cancel_event.set()
     ahead = len(_transcription_queue)
     _transcription_queue.append(entry)
     if ahead == 0:
@@ -245,7 +295,9 @@ async def _transcription_slot(processing_msg, entry: _QueuedTranscription):
 
 
 async def _run_transcription_worker(
-    temp_input: str, cancel_event: threading.Event | None = None
+    temp_input: str,
+    cancel_event: threading.Event | None = None,
+    status: _TranscriptionStatus | None = None,
 ) -> TranscriptResult:
     """
     在 worker thread 跑同步轉錄；handler 取消時仍等 worker 真正結束。
@@ -253,19 +305,29 @@ async def _run_transcription_worker(
     `asyncio.to_thread` 只能取消等待它的 coroutine，無法停止已開始的 thread。
     若取消後立刻離開 `_transcription_slot`，下一件會在前一件仍使用 GPU 時進場。
     因此以 shield 保住 worker，直到它完成後才把取消傳回呼叫端並釋放鎖。
+
+    遠端引擎（有 transcribe_remote）才接進度回呼，把雲端階段顯示在 status；
+    本機引擎的狀態訊息維持一行「正在轉錄」。
     """
     global _model_released_for_idle
     # idle 釋放後，模型的 transcribe() 會在 worker 內自動重載
     # （FireRed / MOSS 重啟 sidecar；Breeze 重載 CT2 模型）。
     _model_released_for_idle = False
+    extra = {}
+    if status is not None and hasattr(_model, "transcribe_remote"):
+        extra["on_progress"] = _remote_progress_callback(status)
     worker_task = asyncio.create_task(
         asyncio.to_thread(
-            transcribe_file, _model, temp_input, _config, cancel_event
+            transcribe_file, _model, temp_input, _config, cancel_event, **extra
         )
     )
     try:
         return await asyncio.shield(worker_task)
     except asyncio.CancelledError as cancelled:
+        # 關機／重啟：先叫 worker 停下（遠端引擎會因此取消雲端工作、不再計費；
+        # 本機引擎在下一個檢查點停止——docker 30 秒後本來就會強制結束）
+        if cancel_event is not None:
+            cancel_event.set()
         # shutdown 可能重複 cancel handler；無論幾次都不能提早放掉 GPU 鎖。
         while not worker_task.done():
             try:
@@ -282,7 +344,7 @@ async def _run_transcription_worker(
                 worker_task.result()
             except TranscriptionCancelled:
                 # /stop 的預期結果，不是錯誤
-                _get_logger().info("handler 取消後，背景轉錄已依 /stop 停止")
+                _get_logger().info("handler 取消後，背景轉錄已停止（/stop 或關機）")
             except Exception:
                 _get_logger().error(
                     "handler 取消後，背景轉錄仍以錯誤結束", exc_info=True
@@ -337,10 +399,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "📎 請傳送語音訊息或上傳音訊檔案，我會幫你轉成文字逐字稿。\n\n"
         "支援格式：m4a、mp3、ogg、flac、wav、opus 等\n"
         "⏱️ 逐字稿會附上時間戳記方便對照。\n"
-        "👥 語者標籤：選 moss 模型會自動標註說話者；"
+        "👥 語者標籤：選 moss 或 modal 模型會自動標註說話者；"
         "其他模型需由管理員啟用。\n"
         "🖥️ /status 可查看伺服器狀態。\n"
-        "🔧 /model 可查看或切換語音辨識模型（firered / breeze / moss）。"
+        "🔧 /model 可查看或切換語音辨識模型（firered / breeze / moss / modal）。"
     )
 
 
@@ -353,7 +415,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "3️⃣ 稍等片刻，我會回傳逐字稿\n\n"
         "🖥️ /status — 查看目前檔案、等待件數與 GPU / RAM 狀態\n"
         "🔧 /model — 查看目前模型，並可用按鈕切換\n"
-        "🔧 /model <名稱> — 直接切換模型（firered / breeze / moss）\n"
+        "🔧 /model <名稱> — 直接切換模型（firered / breeze / moss / modal）\n"
         "⏹ /stop — 停止轉錄（按鈕選單檔，/stop all 停止全部）\n\n"
         "💡 逐字稿一律以 .txt 檔案回傳，並附上語言、音檔時長與"
         "包含排隊等待的總處理耗時。"
@@ -365,7 +427,7 @@ BOT_COMMANDS = [
     ("start", "顯示歡迎訊息與功能簡介"),
     ("help", "顯示使用說明"),
     ("status", "查看目前檔案、佇列與 GPU / RAM"),
-    ("model", "查看或切換 ASR 模型（firered / breeze / moss）"),
+    ("model", "查看或切換 ASR 模型（firered / breeze / moss / modal）"),
     ("stop", "停止轉錄（單檔或全部）"),
 ]
 
@@ -375,10 +437,11 @@ _MODEL_BUTTONS = [
     ("FireRed（普通話，準確度優先）", "firered"),
     ("Breeze-26（台灣國語／台語，速度優先）", "breeze"),
     ("MOSS（自動標註語者＋時間戳）", "moss"),
+    ("MOSS 雲端（Modal GPU，本機不佔顯卡）", "modal"),
 ]
 
 # 引擎顯示名稱（設定與 SUPPORTED_ENGINES 仍用 key；此表僅影響訊息呈現）
-_ENGINE_DISPLAY = {"breeze": "breeze-26"}
+_ENGINE_DISPLAY = {"breeze": "breeze-26", "modal": "moss（Modal 雲端）"}
 # 使用者輸入的別名 → 引擎 key（讓 /model breeze-26 也通）
 _ENGINE_ALIASES = {"breeze-26": "breeze"}
 
@@ -950,6 +1013,7 @@ async def _process_audio(
         return
 
     processing_msg = None
+    status = None
     temp_input = None
     temp_output = None
     shared_src = None  # 自架 local mode 下 server 寫進共享目錄的原始檔
@@ -963,6 +1027,7 @@ async def _process_audio(
     try:
         # 收件通知依 FIFO 順序逐一送出，避免並發 API 延遲顛倒 2、3 的顯示順序。
         processing_msg = await _send_queue_notice(update, queue_entry)
+        status = _TranscriptionStatus(processing_msg, display_name)
 
         # 1. 下載檔案
         # local 模式下 server 要先從 Telegram 抓完整檔才回應，
@@ -997,12 +1062,12 @@ async def _process_audio(
             logger.warning(
                 f"音檔時長 {duration_sec:.0f}s 超過上限，拒絕轉錄：{file_name or 'voice'}"
             )
-            await processing_msg.edit_text(limit_msg)
+            await status.finish(limit_msg)
             return
 
         # /stop 檢查：下載期間被取消就不進轉錄席位
         if queue_entry.cancel_event.is_set():
-            await processing_msg.edit_text(f"⏹️ 已取消：{display_name}")
+            await status.finish(f"⏹️ 已取消：{display_name}")
             return
 
         # 2. 轉錄：丟到 worker thread 執行，避免同步推論卡死 bot 的 event loop
@@ -1010,12 +1075,12 @@ async def _process_audio(
         async with _transcription_slot(processing_msg, queue_entry):
             # 排隊等待期間被 /stop 取消：輪到也直接跳過
             if queue_entry.cancel_event.is_set():
-                await processing_msg.edit_text(f"⏹️ 已取消：{display_name}")
+                await status.finish(f"⏹️ 已取消：{display_name}")
                 return
             # 席位內（持轉錄鎖）模型不可能被切換：此時仍為 None 代表
             # 先前的切換雙重失敗，明確告知而非丟 generic 錯誤
             if _model is None:
-                await processing_msg.edit_text(
+                await status.finish(
                     "❌ 模型目前不可用（切換失敗後尚未恢復），"
                     "請用 /model 重新載入後再傳一次。"
                 )
@@ -1025,22 +1090,22 @@ async def _process_audio(
             engine_used = _config.asr_engine if _config else ""
             try:
                 result = await _run_transcription_worker(
-                    temp_input, queue_entry.cancel_event
+                    temp_input, queue_entry.cancel_event, status
                 )
             except TranscriptionCancelled:
                 logger.info(f"轉錄已由 /stop 取消：{display_name}")
-                await processing_msg.edit_text(f"⏹️ 已取消：{display_name}")
+                await status.finish(f"⏹️ 已取消：{display_name}")
                 return
             # 最後一段／單段／direct 路徑的取消在 worker 內沒有下一個
             # 檢查點，會正常跑完——以結果發布前的最終檢查兜底，
             # 已按停止就不得回傳逐字稿（與「已送出停止」的承諾一致）
             if queue_entry.cancel_event.is_set():
                 logger.info(f"轉錄完成但已被 /stop 取消，不回傳：{display_name}")
-                await processing_msg.edit_text(f"⏹️ 已取消：{display_name}")
+                await status.finish(f"⏹️ 已取消：{display_name}")
                 return
 
         if not result.text.strip() and not (result.formatted_text or "").strip():
-            await processing_msg.edit_text("🔇 未偵測到語音內容，請確認音訊是否包含人聲。")
+            await status.finish("🔇 未偵測到語音內容，請確認音訊是否包含人聲。")
             return
 
         # 3. 準備回覆內容
@@ -1069,7 +1134,7 @@ async def _process_audio(
         )
         # 字數算辨識出的文字，不含時間戳與語者標籤（逐段短句時那些會佔掉一半）
         char_count = len(result.text.strip()) or len(output_text)
-        await processing_msg.edit_text(
+        await status.finish(
             f"{lang_info}{engine_tag}✅ 轉錄完成（{char_count} 字）\n"
             f"{stats_line}逐字稿檔案如下。"
         )
@@ -1089,8 +1154,8 @@ async def _process_audio(
                 "❌ 處理音訊時發生錯誤，請稍後再試，"
                 "或確認檔案是否為有效的音訊格式。"
             )
-            if processing_msg:
-                await processing_msg.edit_text(user_msg)
+            if status is not None:
+                await status.finish(user_msg)
             else:
                 # 「處理中」提示本身發送失敗:改直接回覆
                 await update.message.reply_text(user_msg)
@@ -1186,11 +1251,57 @@ async def handle_error(update, context) -> None:
     )
 
 
+def _daily_cleanup_once() -> None:
+    """
+    清一次超過 24 小時的殘檔：本機暫存檔，以及遠端引擎的上傳殘檔。
+
+    bot 常駐數月不重啟時，工作中途被殺留下的雲端上傳檔只靠這裡回收。
+    """
+    cleanup_stale_temp_files(24.0)
+    sweep = getattr(_model, "cleanup_stale_uploads", None)
+    if sweep is None:
+        return
+    try:
+        sweep(24.0)
+    except Exception as e:
+        _get_logger().warning(f"每日清理遠端上傳殘檔失敗：{e}")
+
+
 async def _daily_cleanup_loop() -> None:
     """每 24 小時清一次超齡殘檔（bot crash 過的話啟動清理才是主力，這是兜底）。"""
     while True:
         await asyncio.sleep(24 * 3600)
-        await asyncio.to_thread(cleanup_stale_temp_files, 24.0)
+        await asyncio.to_thread(_daily_cleanup_once)
+
+
+# 關機已開始（_BotApplication.stop）；之後才入列的工作一律標成取消
+_shutting_down = False
+
+
+def _cancel_all_transcriptions() -> int:
+    """設起佇列中每件工作（含轉錄中的那件）的取消旗標，回傳件數。"""
+    entries = list(_transcription_queue)
+    for entry in entries:
+        entry.cancel_event.set()
+    return len(entries)
+
+
+class _BotApplication(Application):
+    """
+    關機時先取消所有轉錄，再交給框架收尾。
+
+    PTB 的 stop() 會等處理中的 handler 自己結束、不會取消它們；轉錄可能還要
+    跑很久，docker 30 秒後就強制結束，遠端引擎的雲端工作會沒人取消、繼續計費。
+    先設取消旗標，本機引擎在下一個檢查點停下，遠端引擎則取消雲端工作。
+    """
+
+    async def stop(self) -> None:
+        global _shutting_down
+        _shutting_down = True
+        count = _cancel_all_transcriptions()
+        if count:
+            _get_logger().info(f"關機：已要求停止 {count} 件轉錄")
+        await super().stop()
 
 
 def create_bot(model, config: AppConfig) -> Application:
@@ -1206,9 +1317,10 @@ def create_bot(model, config: AppConfig) -> Application:
     """
     global _model, _config, _active_transcription_name
     global _processing_audio_count, _last_audio_activity_at
-    global _model_released_for_idle
+    global _model_released_for_idle, _shutting_down
     _model = model
     _config = config
+    _shutting_down = False
     _transcription_queue.clear()
     _active_transcription_name = None
     _processing_audio_count = 0
@@ -1249,6 +1361,7 @@ def create_bot(model, config: AppConfig) -> Application:
     # （推論本身由 _transcribe_lock 序列化，不會並發吃 GPU）
     builder = (
         Application.builder()
+        .application_class(_BotApplication)
         .token(config.telegram_bot_token)
         .concurrent_updates(True)
         .post_init(_register_commands)
