@@ -2351,7 +2351,9 @@ def test_cmd_model_menu_and_switch_texts(monkeypatch):
     switch = _fake_update()
     asyncio.run(tb.cmd_model(switch, _fake_context(["breeze"])))
 
-    assert menu.message.replies[0] == "🤖 <b>辨識模型</b>\n目前使用：moss\n\n點按鈕切換："
+    assert menu.message.replies[0] == (
+        "🤖 <b>辨識模型</b>\n目前使用：moss\n💡 一般建議用 MOSS：會分辨說話者，適合多人對話；錄音很小聲時可以試試 FireRed。\n\n點按鈕切換："
+    )
     assert labels == [
         "FireRed · 國語，最快、小聲段落最穩",
         "Breeze-26 · 台灣國語／台語／中英夾雜，較慢",
