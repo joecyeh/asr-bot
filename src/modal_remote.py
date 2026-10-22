@@ -12,6 +12,7 @@ import subprocess
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from typing import Optional
 
 from .asr_base import ASRModelBase, ASRResult
@@ -23,6 +24,7 @@ from .remote_contract import (
     PIPELINE_SETTING_KEYS,
     PROGRESS_DICT_NAME,
     UPLOADS_VOLUME_NAME,
+    gpu_snapshot_key,
     segments_from_json,
 )
 from .transcriber import TranscriptionCancelled, TranscriptResult, result_from_segments
@@ -74,6 +76,21 @@ class RemoteJobFailed(RuntimeError):
 
 class RemoteCallTimeout(Exception):
     """一次 Modal SDK 呼叫在時限內沒有回應（網路或服務卡住）；當作一次連線失敗。"""
+
+
+@dataclass(frozen=True)
+class RemoteGpuStatus:
+    """
+    遠端 GPU 狀態（給 /status）。
+
+    kind：snapshot＝轉錄中且有快照（csv_row、age_sec）；starting＝工作進行中但
+    還沒有快照（上傳中、等 GPU）；idle＝沒有工作（containers＝目前容器數）。
+    """
+
+    kind: str
+    csv_row: Optional[str] = None
+    age_sec: Optional[int] = None
+    containers: Optional[int] = None
 
 
 class _SdkCall:
@@ -234,7 +251,16 @@ class ModalBackend:
         return item.get("stage") if isinstance(item, dict) else None
 
     def clear_progress(self, job_id: str) -> None:
-        self._progress_dict().pop(job_id, None)
+        progress = self._progress_dict()
+        progress.pop(job_id, None)
+        progress.pop(gpu_snapshot_key(job_id), None)
+
+    def read_gpu_snapshot(self, job_id: str) -> Optional[dict]:
+        item = self._progress_dict().get(gpu_snapshot_key(job_id))
+        return item if isinstance(item, dict) else None
+
+    def container_count(self) -> int:
+        return self._function.get_current_stats().num_total_runners
 
     def remove_upload(self, path: str) -> None:
         self._uploads.remove_file(path, recursive=True)
@@ -269,6 +295,8 @@ class RemoteTranscriber(ASRModelBase):
         self._sdk_timeout_sec = sdk_timeout_sec
         self._progress_timeout_sec = progress_timeout_sec
         self._backend = backend if backend is not None else ModalBackend()
+        # 進行中的工作（給 /status 查 GPU 快照）；從產生 job id 到清理完成
+        self._active_job_id: Optional[str] = None
         self._check_prerequisites()
         # bot 在工作中途被殺時，上傳檔沒人刪：載入時先掃一次
         self.cleanup_stale_uploads(_STALE_UPLOAD_HOURS)
@@ -331,6 +359,7 @@ class RemoteTranscriber(ASRModelBase):
     def transcribe_remote(self, file_path, cancel_event=None, on_progress=None):
         """上傳原始音檔、提交遠端工作並等結果，回傳與本機 MOSS 路徑同形的逐字稿。"""
         job_id = uuid.uuid4().hex
+        self._active_job_id = job_id
         remote_path = f"{job_id}/audio{os.path.splitext(file_path)[1]}"
         report = _StageReporter(on_progress, self._logger)
         handle = None
@@ -361,7 +390,7 @@ class RemoteTranscriber(ASRModelBase):
                 spawn_call.on_late_result(self._cancel_best_effort)
                 raise RuntimeError(f"提交遠端工作逾時，請檢查與 Modal 的連線：{e}") from e
             deadline = self._clock() + limit_sec
-            report("等待雲端 GPU 啟動")
+            report("等待 GPU 啟動")
             payload = self._wait_for_result(
                 handle, job_id, cancel_event, report, deadline, limit_sec
             )
@@ -374,6 +403,27 @@ class RemoteTranscriber(ASRModelBase):
         finally:
             # 遠端被取消時容器會被終止、自己的 finally 跑不到，所以清理責任在這裡
             self._cleanup_job(job_id)
+            self._active_job_id = None
+
+    def remote_gpu_status(self) -> RemoteGpuStatus:
+        """
+        給 bot /status 的 GPU 狀態；後端失敗或逾時原樣拋出。
+
+        快照的 at 是容器的 Unix 時間，距今秒數要用 wall clock 算（單調時鐘只給時限用）。
+        """
+        # 只讀一次：轉錄執行緒隨時可能清掉或換件
+        job_id = self._active_job_id
+        if job_id is not None:
+            snapshot = self._sdk(
+                lambda: self._backend.read_gpu_snapshot(job_id), self._progress_timeout_sec
+            )
+            if not snapshot:
+                return RemoteGpuStatus("starting")
+            # 兩台主機的時差可能讓快照看起來來自未來，當 0 秒
+            age = max(0, int(self._wall_clock() - snapshot["at"]))
+            return RemoteGpuStatus("snapshot", csv_row=snapshot["csv"], age_sec=age)
+        containers = self._sdk(self._backend.container_count, self._progress_timeout_sec)
+        return RemoteGpuStatus("idle", containers=containers)
 
     def _cleanup_job(self, job_id: str) -> None:
         for action, call in (

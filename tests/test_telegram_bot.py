@@ -218,7 +218,7 @@ def test_cmd_model_without_args_shows_keyboard(monkeypatch):
     callback_data = [
         btn.callback_data for row in markup.inline_keyboard for btn in row
     ]
-    assert callback_data == ["model:firered", "model:breeze", "model:moss", "model:modal"]
+    assert callback_data == ["model:firered", "model:breeze", "model:modal"]
 
 
 def test_cmd_model_rejects_unknown_model(monkeypatch):
@@ -1566,12 +1566,12 @@ def test_create_bot_registers_global_error_handler(monkeypatch):
 def test_model_keyboard_marks_current_engine(monkeypatch):
     """/model 按鈕要標出目前使用中的引擎，不必先看訊息文字。"""
     config = AppConfig()
-    config.asr_engine = "moss"
+    config.asr_engine = "modal"
     monkeypatch.setattr(tb, "_config", config)
 
     labels = [btn.text for row in tb._model_keyboard().inline_keyboard for btn in row]
 
-    assert [lbl.startswith("✅ ") for lbl in labels] == [False, False, True, False]
+    assert [lbl.startswith("✅ ") for lbl in labels] == [False, False, True]
     assert labels[2].endswith("）")  # 原本的說明文字保留
 
 
@@ -1695,7 +1695,7 @@ def test_remote_engine_shows_each_new_stage_once(monkeypatch):
     from src.transcriber import TranscriptResult
 
     def fake_transcribe(model, path, config, cancel_event=None, on_progress=None):
-        for stage in ("人聲分離", "人聲分離", "MOSS 視窗 1/2"):
+        for stage in ("人聲分離", "人聲分離", "語音辨識 第 1／2 段"):
             _send_stage(on_progress, stage)
         return TranscriptResult(text="你好", formatted_text="你好", language="zh")
 
@@ -1703,7 +1703,7 @@ def test_remote_engine_shows_each_new_stage_once(monkeypatch):
 
     edits = message.sent[0].edits
     separation = [e for e in edits if "人聲分離" in e]
-    window = [e for e in edits if "MOSS 視窗 1/2" in e]
+    window = [e for e in edits if "語音辨識 第 1／2 段" in e]
     assert len(separation) == 1 and len(window) == 1
     assert separation[0].startswith("🎙️ 正在轉錄：a.m4a")
     assert window[0].startswith("🎙️ 正在轉錄：a.m4a")
@@ -1735,10 +1735,10 @@ def test_end_message_waits_for_in_flight_stage_edit_and_blocks_later_ones():
         await asyncio.sleep(0)
         gate.set()
         await asyncio.gather(in_flight, ending)
-        await status.stage("MOSS 視窗 2/2")  # 結束之後才到的階段
+        await status.stage("語音辨識 第 2／2 段")  # 結束之後才到的階段
 
         assert message.edits[-1] == "✅ 轉錄完成"
-        assert not any("MOSS 視窗 2/2" in e for e in message.edits)
+        assert not any("語音辨識 第 2／2 段" in e for e in message.edits)
 
     asyncio.run(scenario())
 
@@ -1769,14 +1769,14 @@ def test_late_stage_never_overwrites_any_end_message(monkeypatch, ending, expect
         return TranscriptResult(text="你好", formatted_text="你好", language="zh")
 
     async def late_stage():
-        future = captured["on_progress"]("MOSS 視窗 2/2")
+        future = captured["on_progress"]("語音辨識 第 2／2 段")
         await asyncio.wrap_future(future)
 
     message = _run_audio(monkeypatch, _RemoteModel(), fake_transcribe, after=late_stage)
 
     edits = message.sent[0].edits
     assert expected in edits[-1]
-    assert not any("MOSS 視窗 2/2" in e for e in edits)
+    assert not any("語音辨識 第 2／2 段" in e for e in edits)
 
 
 class _FlakyStageMessage(_FakeSentMessage):
@@ -1831,7 +1831,8 @@ def test_idle_release_ignores_remote_engine_without_close(monkeypatch):
 def test_modal_engine_display_name_and_completion_tag(monkeypatch):
     from src.transcriber import TranscriptResult
 
-    assert tb._engine_display("modal") == "moss（Modal 雲端）"
+    assert tb._engine_display("modal") == "moss"
+    assert tb._engine_display("moss") == "moss（本機）"
 
     def fake_transcribe(model, path, config, cancel_event=None, on_progress=None):
         return TranscriptResult(text="你好", formatted_text="你好", language="zh")
@@ -1840,7 +1841,79 @@ def test_modal_engine_display_name_and_completion_tag(monkeypatch):
         monkeypatch, _RemoteModel(), fake_transcribe, config=AppConfig(asr_engine="modal")
     )
 
-    assert any("模型：moss（Modal 雲端）" in e for e in message.sent[0].edits)
+    done = message.sent[0].edits[-1]
+    assert "模型：moss" in done
+    assert "Modal" not in done and "雲端" not in done
+
+
+def _record_loads(monkeypatch, engine):
+    config = AppConfig()
+    config.asr_engine = engine
+    load_calls = []
+
+    def fake_load_model(cfg):
+        load_calls.append(cfg.asr_engine)
+        return object()
+
+    monkeypatch.setattr(tb, "_config", config)
+    monkeypatch.setattr(tb, "_model", _SpyModel())
+    monkeypatch.setattr(tb, "load_model", fake_load_model)
+    return config, load_calls
+
+
+def test_cmd_model_moss_switches_to_remote_engine(monkeypatch):
+    config, load_calls = _record_loads(monkeypatch, "firered")
+
+    update = _fake_update()
+    asyncio.run(tb.cmd_model(update, _fake_context(["moss"])))
+
+    assert load_calls == ["modal"]
+    assert config.asr_engine == "modal"
+    assert "Modal" not in update.message.replies[0]
+
+
+def test_model_callback_moss_from_old_keyboard_switches_to_remote_engine(monkeypatch):
+    config, load_calls = _record_loads(monkeypatch, "firered")
+
+    asyncio.run(tb.handle_model_callback(_fake_callback_update("model:moss"), _fake_context()))
+
+    assert load_calls == ["modal"]
+    assert config.asr_engine == "modal"
+
+
+def test_cmd_model_moss_is_noop_when_remote_engine_active(monkeypatch):
+    _, load_calls = _record_loads(monkeypatch, "modal")
+
+    update = _fake_update()
+    asyncio.run(tb.cmd_model(update, _fake_context(["moss"])))
+
+    assert "目前已是 moss 模型" in update.message.replies[0]
+    assert load_calls == []
+
+
+def test_user_facing_model_lists_hide_remote_engine_name(monkeypatch):
+    """使用者只看到一個 moss；說明文字、選單與錯誤訊息都不提 modal、Modal、雲端。"""
+    config = AppConfig()
+    config.asr_engine = "firered"
+    monkeypatch.setattr(tb, "_config", config)
+    monkeypatch.setattr(tb, "_model", object())
+
+    unknown = _fake_update()
+    asyncio.run(tb.cmd_model(unknown, _fake_context(["whisper"])))
+    start = _fake_update()
+    asyncio.run(tb.cmd_start(start, _fake_context()))
+    help_ = _fake_update()
+    asyncio.run(tb.cmd_help(help_, _fake_context()))
+    model_desc = dict(tb.BOT_COMMANDS)["model"]
+    buttons = [btn.text for row in tb._model_keyboard().inline_keyboard for btn in row]
+
+    texts = [unknown.message.replies[0], start.message.replies[0], help_.message.replies[0],
+             model_desc]
+    for text in texts:
+        assert "firered / breeze / moss" in text
+    assert "選 moss 模型會自動標註說話者" in start.message.replies[0]
+    for text in texts + buttons:
+        assert "modal" not in text.lower() and "雲端" not in text
 
 
 def test_cmd_model_modal_rolls_back_when_remote_unavailable(monkeypatch):
@@ -1984,3 +2057,68 @@ def test_audio_arriving_after_shutdown_began_is_cancelled(monkeypatch):
     asyncio.run(app.stop())
 
     assert seen["late_cancelled"] is True
+
+
+# --- 批次 8：/status 的遠端 GPU 列 ---
+
+
+class _GpuStatusModel:
+    """有 remote_gpu_status 的假遠端模型；回傳固定狀態或拋出指定例外。"""
+
+    def __init__(self, status=None, error=None):
+        self._status, self._error = status, error
+
+    def remote_gpu_status(self):
+        if self._error is not None:
+            raise self._error
+        return self._status
+
+
+def _status_reply(monkeypatch, model):
+    async def immediate_to_thread(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    monkeypatch.setattr(tb, "_config", AppConfig(asr_engine="modal"))
+    monkeypatch.setattr(tb, "_model", model)
+    monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
+    monkeypatch.setattr(tb, "_active_transcription_name", None)
+    monkeypatch.setattr(tb.asyncio, "to_thread", immediate_to_thread)
+    monkeypatch.setattr(tb, "_ram_status_text", lambda: "💾 RAM：1.0 / 2.0 GB（50%）")
+    update = _fake_update()
+    asyncio.run(tb.cmd_status(update, None))
+    return update.message.replies[-1]
+
+
+def test_cmd_status_shows_remote_gpu_snapshot_with_age(monkeypatch):
+    from src.modal_remote import RemoteGpuStatus
+
+    status = RemoteGpuStatus("snapshot", csv_row="NVIDIA L40S, 2048, 46068, 37, 41", age_sec=12)
+    text = _status_reply(monkeypatch, _GpuStatusModel(status))
+
+    assert "🖥️ GPU：NVIDIA L40S（12 秒前更新）" in text
+    assert "2.0 / 45.0 GB" in text and "37%" in text and "41°C" in text
+    assert "💾 RAM" in text
+    assert "雲端" not in text and "Modal" not in text
+
+
+@pytest.mark.parametrize(
+    "kind, containers, expected",
+    [
+        ("starting", None, "🖥️ GPU：啟動中"),
+        ("idle", 1, "🖥️ GPU：待命中（閒置 2 分鐘後自動關機）"),
+        ("idle", 0, "🖥️ GPU：未開機（不計費）"),
+    ],
+)
+def test_cmd_status_remote_gpu_fixed_texts(monkeypatch, kind, containers, expected):
+    from src.modal_remote import RemoteGpuStatus
+
+    text = _status_reply(monkeypatch, _GpuStatusModel(RemoteGpuStatus(kind, containers=containers)))
+
+    assert expected in text.splitlines()
+
+
+def test_cmd_status_remote_gpu_query_failure_still_replies(monkeypatch):
+    text = _status_reply(monkeypatch, _GpuStatusModel(error=ConnectionError("down")))
+
+    assert "🖥️ GPU：狀態查詢失敗（ConnectionError）" in text
+    assert "💾 RAM" in text
