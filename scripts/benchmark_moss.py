@@ -1,13 +1,16 @@
-"""比較同一個 MOSS 視窗在 transformers generate() 下 dynamic cache 與 static cache＋compile 的推論，不啟動 Bot 或 HTTP server。
+"""Compare one MOSS window's inference under transformers generate(): dynamic cache vs.
+static cache + compile, without starting the bot or an HTTP server.
 
-（固定以 --decode hf 載入 sidecar；本專案預設的 fast 解碼路徑另見 benchmark_resident.py。）
+(The sidecar is always loaded with --decode hf; for this project's default fast decoding
+path, see benchmark_resident.py.)
 
-在 MOSS 環境執行，例如：
+Run in the MOSS environment, for example:
   envs/venv_moss/bin/python scripts/benchmark_moss.py \
       --input /tmp/sample_5min.wav --output /tmp/moss_benchmark.json
 
-輸入請用代表性的短 WAV（例如 5 分鐘），這支工具不切窗、不做人聲增強。
-報告只記錄效能與輸出雜湊，不儲存逐字稿；輸出一致率不代表辨識準確率。
+Use a representative short WAV as input (5 minutes, say); this tool does not split
+windows or do vocal enhancement. The report records only performance and output hashes,
+not the transcript; the output match rate is not recognition accuracy.
 """
 
 import argparse
@@ -38,7 +41,7 @@ def main():
     if args.output and args.output.resolve() == args.input.resolve():
         parser.error("The report must not overwrite the input audio")
 
-    # 只使用本機權重，不因效能測試下載檔案。
+    # Use only local weights; never download files for a benchmark.
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
     saved_argv = sys.argv
@@ -59,7 +62,8 @@ def main():
     limit = args.max_new_tokens or int(duration * 10) + 512
     server._load_model()
 
-    # 從實際 generate 輸出計數，包含 EOS；不可用字數冒充 token 數。
+    # Count from the real generate output, EOS included; a character count must not
+    # stand in for the token count.
     original_generate = server.MODEL.generate
     counts = {}
 
@@ -82,7 +86,8 @@ def main():
         for compiled in (False, True):
             server.MODEL.generation_config.cache_implementation = "static" if compiled else "dynamic"
             server.MODEL.generation_config.disable_compile = not compiled
-            # 丟棄前一輪保留的 cache，避免基準模式混入靜態快取的顯存。
+            # Drop the cache kept by the previous round so the baseline mode does not
+            # include the static cache's VRAM.
             server.MODEL._cache = None
             server.gc.collect()
             torch.cuda.empty_cache()

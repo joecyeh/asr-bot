@@ -1,4 +1,4 @@
-"""Telegram 使用者文字（純函式）：定稿文字逐字比對。"""
+"""Telegram user text (pure functions): final wording compared verbatim."""
 
 import pytest
 
@@ -33,7 +33,7 @@ def test_title_line_without_name_has_no_separator():
     assert tt.title_line("📊", "目前狀態") == "📊 <b>目前狀態</b>"
 
 
-# --- 進度清單 ---
+# --- Progress list ---
 
 _FULL_EVENTS = [("上傳中（12.34 MB）", 0), ("等待 GPU 啟動", 3), ("轉檔", 22), ("人聲分離", 26)]
 
@@ -121,7 +121,7 @@ def test_summary_omits_missing_speakers_and_language():
     assert "🤖 模型：moss" in text
 
 
-# --- 其他畫面 ---
+# --- Other screens ---
 
 
 def test_receiving_and_queued():
@@ -157,7 +157,7 @@ def test_rejections_before_download():
 
 def test_stop_texts():
     assert tt.STOP_MENU == "⏹️ <b>要停止哪一個？</b>"
-    assert tt.stop_button("a<b>.m4a", active=True) == "⏹ a<b>.m4a（轉錄中）"  # 按鈕不解析 HTML
+    assert tt.stop_button("a<b>.m4a", active=True) == "⏹ a<b>.m4a（轉錄中）"  # buttons do not parse HTML
     assert tt.stop_button("b.m4a", active=False) == "⏹ b.m4a（排隊中）"
     assert tt.stop_sent("a.m4a", active=True) == (
         "⏹️ 已送出停止：a.m4a\n轉錄中的檔案會在幾秒內停止。"
@@ -221,13 +221,13 @@ def test_unplanned_step_keeps_fixed_order_and_times_the_step_before_it():
     assert lines[-5:] == ["✅ 上傳", "✅ 啟動 GPU", "✅ 轉檔　0:05", "⏳ 人聲分離", "▫️ 語音辨識"]
 
 
-# --- 第 1 輪審查 ---
+# --- Review round 1 ---
 
 
 def test_progress_retry_clears_previous_part_count():
     events = _FULL_EVENTS + [
         ("語音辨識", 100), ("語音辨識 第 3／8 段", 160),
-        ("轉檔", 200), ("人聲分離", 204), ("語音辨識", 280),  # 容器崩潰後重跑
+        ("轉檔", 200), ("人聲分離", 204), ("語音辨識", 280),  # rerun after a container crash
     ]
     assert _render(events).splitlines()[-1] == "⏳ 語音辨識"
     assert tt.progress_step_label(events) == "語音辨識"
@@ -249,7 +249,7 @@ def test_too_long_rounds_seconds_up_below_an_hour():
 
 
 def test_plain_recognition_event_clears_part_count():
-    events = [("語音辨識", 0), ("語音辨識 第 3／8 段", 5), ("語音辨識", 9)]  # 重跑時輪詢漏掉前兩步
+    events = [("語音辨識", 0), ("語音辨識 第 3／8 段", 5), ("語音辨識", 9)]  # on the rerun the polling missed the first two steps
     assert _render(events).splitlines()[-1] == "⏳ 語音辨識"
     assert tt.progress_step_label(events) == "語音辨識"
 

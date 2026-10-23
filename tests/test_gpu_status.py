@@ -1,4 +1,4 @@
-"""nvidia-smi 查詢與格式化（本機 /status 與雲端快照共用）。"""
+"""nvidia-smi query and formatting (shared by the local /status and the cloud snapshots)."""
 
 from types import SimpleNamespace
 
@@ -56,7 +56,8 @@ def test_format_gpu_rows_escapes_the_name_for_html():
 
 
 def test_read_meminfo_uses_available_not_free(tmp_path):
-    # MemFree 與 MemAvailable 故意不同：已用量要用「總量 − 可用」，不是「總量 − 空閒」
+    # MemFree and MemAvailable differ on purpose: used memory must be "total − available",
+    # not "total − free"
     meminfo = tmp_path / "meminfo"
     meminfo.write_text("MemTotal: 16384000 kB\nMemFree: 1024000 kB\nMemAvailable: 8192000 kB\n")
     assert gpu_status.read_meminfo_mb(str(meminfo)) == (8000, 16000)

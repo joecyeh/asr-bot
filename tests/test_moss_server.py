@@ -1,7 +1,8 @@
-"""sidecar/moss_server.py 的介面契約測試。
+"""Interface contract tests for sidecar/moss_server.py.
 
-模組在 import 時解析 argv 並 import transformers／soundfile（主環境沒有），
-故以 stub 模組 + 動態載入建立可測環境；MODEL／PROCESSOR 以假物件替換。
+The module parses argv and imports transformers / soundfile (missing from the main
+environment) at import time, so stub modules + dynamic loading build a testable
+environment; MODEL / PROCESSOR are swapped for fakes.
 """
 import importlib.util
 import io
@@ -21,7 +22,7 @@ _SERVER = os.path.join(_REPO, "sidecar", "moss_server.py")
 def server(tmp_path, monkeypatch):
     import numpy as np
 
-    # transformers stub：只需要 server 用到的四個名字
+    # transformers stub: only the four names the server uses
     class _StoppingCriteria:
         pass
 
@@ -96,7 +97,7 @@ class _Inputs(dict):
 
 
 class _FakeModel:
-    """逐 token 產生，每步呼叫 stopping criteria——模擬 generate 的取消語意。"""
+    """Produce one token per step, calling the stopping criteria each step: mimics generate's cancel semantics."""
 
     def __init__(self, n_tokens=5, on_step=None, raise_oom=False):
         self.n_tokens = n_tokens
@@ -140,19 +141,19 @@ def test_resolve_attn(server, monkeypatch):
     monkeypatch.setattr(iu, "find_spec", lambda name: None)
     assert server.resolve_attn("auto", use_gpu=True) == "sdpa"
     assert server.resolve_attn("auto", use_gpu=False) == "sdpa"
-    # FA2 只支援 CUDA：CPU 明確指定也退 sdpa
+    # FA2 supports only CUDA: on CPU even an explicit choice falls back to sdpa
     assert server.resolve_attn("flash_attention_2", use_gpu=False) == "sdpa"
     assert server.resolve_attn("sdpa", use_gpu=True) == "sdpa"
 
 
 def test_decode_flag_defaults_to_fast(server):
-    """--decode 預設 fast（E08–E11 驗證後切換）；hf 為位元固定的保守路徑。"""
+    """--decode defaults to fast (switched after E08–E11 verified it); hf is the bit-exact conservative path."""
     assert server.ARGS.decode == "fast"
     assert server.DECODE_CHOICES == ("hf", "fast")
 
 
 def test_fast_decode_dispatch_and_cancel_flag(server, tiny_wav, monkeypatch):
-    """DECODE=fast 時 transcribe 走 _fast_generate，不呼叫 generate；取消旗標與 token 原樣回傳。"""
+    """With DECODE=fast, transcribe goes through _fast_generate without calling generate; the cancel flag and tokens come back as is."""
     import torch
 
     class _NoGenerate:
@@ -178,7 +179,7 @@ def test_fast_decode_dispatch_and_cancel_flag(server, tiny_wav, monkeypatch):
 
 
 def test_release_endpoint_clears_fast_caches(server, monkeypatch):
-    """/release：清掉預配置 cache 池；模型未載入回 503。CPU 模式下不碰 CUDA。"""
+    """/release: clears the preallocated cache pool; returns 503 when the model is not loaded. CPU mode does not touch CUDA."""
     server.MODEL = None
     assert _post(server, "/release", {})["code"] == 503
     server.MODEL = object()
@@ -193,7 +194,7 @@ def test_release_endpoint_clears_fast_caches(server, monkeypatch):
 
 
 def test_fast_cache_keeps_single_bucket(server, monkeypatch):
-    """換桶時先釋放舊桶（含編譯結果），同桶重用並歸零。"""
+    """Switching buckets frees the old bucket first (compiled results included); the same bucket is reused and zeroed."""
     import types
 
     made = []
@@ -229,7 +230,7 @@ def test_transcribe_completes_and_reports_not_cancelled(server, tiny_wav):
 
 
 def test_cancel_stops_generation_at_next_token(server, tiny_wav):
-    """推論進行中收到 /cancel（同 req_id）→ 下一步就停，回傳 cancelled=true。"""
+    """A /cancel (same req_id) during inference → stops at the next step and returns cancelled=true."""
     server.PROCESSOR = _FakeProcessor()
 
     def on_step(step):
@@ -244,7 +245,7 @@ def test_cancel_stops_generation_at_next_token(server, tiny_wav):
 
 
 def test_cancel_with_other_req_id_is_ignored(server, tiny_wav):
-    """早到／晚到或別的請求的 /cancel 不得影響本請求。"""
+    """An early or late /cancel, or one for another request, must not affect this request."""
     server.PROCESSOR = _FakeProcessor()
     assert _post(server, "/cancel", {"req_id": "stale"})["code"] == 200
     server.MODEL = _FakeModel(n_tokens=4)
@@ -254,7 +255,7 @@ def test_cancel_with_other_req_id_is_ignored(server, tiny_wav):
 
 
 def test_cancel_arriving_before_transcribe_takes_effect_on_first_step(server, tiny_wav):
-    """/cancel 比 /transcribe 早到（監看執行緒搶先）→ 第一步就停。"""
+    """/cancel arrives before /transcribe (the watcher thread got there first) → stops at the first step."""
     server.PROCESSOR = _FakeProcessor()
     _post(server, "/cancel", {"req_id": "early"})
     server.MODEL = _FakeModel(n_tokens=50)
@@ -275,7 +276,7 @@ def test_oom_maps_to_503_with_oom_flag_and_clears_cache(server, tiny_wav, monkey
     assert out["code"] == 503
     assert out["payload"]["oom"] is True
     assert order == ["gc", "empty_cache"]
-    assert not server._infer_lock.locked()  # 例外路徑必須釋放推論鎖
+    assert not server._infer_lock.locked()  # the exception path must release the inference lock
 
 
 def test_post_rejects_missing_file_and_unknown_path(server):
@@ -290,10 +291,10 @@ def test_post_while_loading_is_503(server, tiny_wav):
     assert _post(server, "/transcribe", {"path": tiny_wav})["code"] == 503
 
 
-# ---------- fast 解碼迴圈邊界 ----------
+# ---------- fast decoding loop edge cases ----------
 
 def _fast_loop_harness(server, scripted_tokens, eos=5, vocab=8):
-    """用假 forward 跑真的 _fast_generate：scripted_tokens[i] 是第 i 步（含 prefill 為第 0 步）要輸出的 token。"""
+    """Run the real _fast_generate with a fake forward: scripted_tokens[i] is the token output at step i (prefill is step 0)."""
     import types
 
     import torch
@@ -342,7 +343,7 @@ def test_fast_generate_stops_at_first_eos_including_prefill_token(server, eos_at
     ids, cancelled = server._fast_generate(inputs, prompt_len=3, max_new_tokens=40, req_id="r")
     assert ids.tolist() == [7] * eos_at + [5]
     assert len(ids) == expect_len and not cancelled
-    # 最多多跑一批（16 步）就該停，不可跑到上限
+    # It should stop after at most one extra batch (16 steps), never run to the limit
     assert calls["forward"] < eos_at + 17
 
 
@@ -353,12 +354,12 @@ def test_fast_generate_respects_max_new_tokens_and_cancel(server):
     server._cancel_req_id = "r"
     inputs, calls = _fast_loop_harness(server, [7] * 100)
     ids, cancelled = server._fast_generate(inputs, prompt_len=3, max_new_tokens=100, req_id="r")
-    assert cancelled and calls["forward"] == 0 and len(ids) == 0  # 取消早於 prefill：不跑
+    assert cancelled and calls["forward"] == 0 and len(ids) == 0  # cancelled before prefill: nothing runs
     server._cancel_req_id = None
 
 
 def test_release_reports_failure_when_compiled_state_cannot_reset(server, monkeypatch):
-    """已編譯過卻 reset 失敗 → /release 回 500，client 才會改走關閉 sidecar。"""
+    """Compiled before but the reset fails → /release returns 500, so the client closes the sidecar instead."""
     import types
 
     server.MODEL = types.SimpleNamespace(forward=lambda **k: None)
@@ -375,12 +376,12 @@ def test_release_reports_failure_when_compiled_state_cannot_reset(server, monkey
     assert out["code"] == 500
     server._fast_compiled = False
     monkeypatch.setattr(server.torch, "compile", lambda *a, **k: None)
-    out = _post(server, "/release", {})  # 未編譯過：斷言視為正常
+    out = _post(server, "/release", {})  # never compiled: the assertion error counts as normal
     assert out["code"] == 200
 
 
 def test_resolve_decode_falls_back_to_hf_without_cuda_or_flash_attn(server, monkeypatch):
-    """預設 fast 不能讓沒裝 flash-attn 或沒 GPU 的人啟動失敗：退回 hf。"""
+    """The fast default must not make startup fail for people without flash-attn or a GPU: fall back to hf."""
     assert server.resolve_decode("hf", True) == "hf"
     assert server.resolve_decode("fast", False) == "hf"
     monkeypatch.setattr(server.importlib.util, "find_spec", lambda name: None)
@@ -390,13 +391,13 @@ def test_resolve_decode_falls_back_to_hf_without_cuda_or_flash_attn(server, monk
 
 
 def test_apply_vram_budget_uses_free_minus_margin(server, monkeypatch):
-    """上限 = 啟動時剩餘 − 保留額度（以整卡總量為分母）；額度 0 或剩餘不足則不設。"""
+    """Cap = free memory at startup − the margin (the card's total as denominator); no cap when the margin is 0 or free memory falls short."""
     calls = []
     monkeypatch.setattr(server.torch.cuda, "mem_get_info", lambda: (6 * 2**30, 8 * 2**30), raising=False)
     monkeypatch.setattr(server.torch.cuda, "set_per_process_memory_fraction",
                         lambda f: calls.append(f), raising=False)
     assert server.apply_vram_budget(0) == 0 and calls == []
-    assert server.apply_vram_budget(7000) == 0 and calls == []  # 剩餘 6 GiB 扣不起 7000 MiB
+    assert server.apply_vram_budget(7000) == 0 and calls == []  # 6 GiB free cannot cover 7000 MiB
     budget = server.apply_vram_budget(1024)
     assert budget == 5 * 2**30
     assert calls == [pytest.approx(5 / 8)]

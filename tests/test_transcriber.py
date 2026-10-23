@@ -13,7 +13,7 @@ from src.vad import SpeechSegment
 
 
 class FakeModel:
-    """回傳固定結果的假 ASR 模型。"""
+    """A fake ASR model that returns a fixed result."""
 
     def __init__(self, results=None, error=None):
         self._results = results or []
@@ -42,7 +42,7 @@ def test_is_hallucination_loop_detects_repetition():
 
 
 def test_is_hallucination_loop_keeps_normal_speech():
-    # 台灣口語常見的自然重複不可誤殺
+    # Natural repeats common in colloquial Taiwanese Mandarin must not be filtered out by mistake
     assert not transcriber._is_hallucination_loop("對對對就是這樣")
     assert not transcriber._is_hallucination_loop("哈哈哈哈好好笑")
     assert not transcriber._is_hallucination_loop("每天要吃兩次藥，吃完要observe一下")
@@ -50,7 +50,7 @@ def test_is_hallucination_loop_keeps_normal_speech():
 
 
 def test_separation_catastrophic_gate():
-    """混音 VAD 覆蓋驟減(<50% 且差 >30s)才回退;正常略縮不觸發。"""
+    """Fall back only when the mix's VAD coverage drops sharply (<50% and >30s less); a normal small shrink does not trigger it."""
 
     class _L:
         def info(self, *a): pass
@@ -61,7 +61,7 @@ def test_separation_catastrophic_gate():
 
 
 def test_separation_catastrophic_short_file_total_loss():
-    """短檔整段被錯殺:損失 20s 雖 <30s 絕對值,仍須按比例觸發回退。"""
+    """A short file whose speech was wrongly cut whole: the 20s loss is under the 30s absolute limit, but the ratio must still trigger the fallback."""
 
     class _L:
         def info(self, *a): pass
@@ -71,7 +71,7 @@ def test_separation_catastrophic_short_file_total_loss():
 
 
 def test_separation_catastrophic_long_file_unchanged():
-    """長檔小幅縮減不觸發(維持原行為:損失 20s < 30s)。"""
+    """A small shrink on a long file does not trigger it (keeps the old behavior: a 20s loss < 30s)."""
 
     class _L:
         def info(self, *a): pass
@@ -81,11 +81,11 @@ def test_separation_catastrophic_long_file_unchanged():
 
 
 # =====================================================
-# 引擎自帶語者分離（MOSS）路由
+# Routing for engines with built-in speaker diarization (MOSS)
 # =====================================================
 
 class _SelfDiarizingModel:
-    """有 transcribe_long 的假引擎：整檔一次回傳帶語者的段落。"""
+    """A fake engine with transcribe_long: returns the whole file's segments, with speakers, at once."""
 
     def __init__(self, segments):
         self._segments = segments
@@ -119,7 +119,7 @@ def test_transcribe_file_routes_self_diarizing_engine(monkeypatch, tmp_path):
     cancel = threading.Event()
     result = transcriber.transcribe_file(model, str(wav), config, cancel_event=cancel)
 
-    assert model.calls == [(str(wav), cancel)]  # cancel_event 要原樣傳給引擎
+    assert model.calls == [(str(wav), cancel)]  # cancel_event must reach the engine as is
     assert result.text == "你好Hi"
     assert result.language == "zh"
     assert result.formatted_text.splitlines() == [
@@ -149,7 +149,7 @@ def test_transcribe_file_self_diarizing_empty_result(tmp_path):
 
 
 # =====================================================
-# 遠端引擎：整檔交給 transcribe_remote，本機不做前處理
+# Remote engine: the whole file goes to transcribe_remote, with no local preprocessing
 # =====================================================
 
 def test_remote_engine_gets_original_file_without_local_preprocessing(monkeypatch, tmp_path):
@@ -223,19 +223,20 @@ def test_result_from_segments_empty_is_empty_result():
 
 
 # =====================================================
-# 人聲分離：VAD 重用、sidecar 背景啟動
+# Vocal separation: VAD reuse, sidecar starting in the background
 # =====================================================
 
 class _SeparationHarness:
-    """把 transcribe_file 的人聲分離流程換成假件，記錄 VAD 呼叫與引擎收到的段落。"""
+    """Swap transcribe_file's vocal separation steps for fakes; record VAD calls and the segments the engine gets."""
 
     def __init__(self, monkeypatch, tmp_path, coverage, converted=True):
         import src.audio_utils as audio_mod
 
         self.vad_calls = []
         self.events = []
-        self.coverage = coverage  # path → 覆蓋秒數
-        # converted=True：輸入經 ffmpeg 轉成 16k（is_temp），背景原音 VAD 對 src16 做
+        self.coverage = coverage  # path → seconds of coverage
+        # converted=True: ffmpeg turned the input into 16k (is_temp), and the background
+        # VAD on the original runs on src16
         self.src16 = None
         if converted:
             src16 = tmp_path / "src16.wav"
@@ -358,7 +359,7 @@ def test_separation_prefers_release_gpu_over_close(monkeypatch, tmp_path):
 
 
 def test_separation_catastrophic_reuses_original_vad(monkeypatch, tmp_path):
-    """災難回退：引擎拿到原音檔與對原音算的段落，不再跑第三次 VAD。"""
+    """Catastrophic fallback: the engine gets the original audio and the segments computed on it, with no third VAD run."""
     wav = tmp_path / "in.wav"
     wav.write_bytes(b"fake")
     h = _SeparationHarness(monkeypatch, tmp_path, coverage={})
@@ -433,7 +434,7 @@ def test_empty_mix_and_original_reports_no_speech(monkeypatch, tmp_path):
 
 
 def test_separation_vad_failure_passes_and_lets_engine_detect(monkeypatch, tmp_path):
-    """品質檢查的 VAD 失敗 → 視為通過、用混音，但段落交 None 讓引擎自己算。"""
+    """Quality-check VAD fails → treat it as passed and use the mix, but pass None segments so the engine computes its own."""
     wav = tmp_path / "in.wav"
     wav.write_bytes(b"fake")
     h = _SeparationHarness(monkeypatch, tmp_path, coverage={})
@@ -451,7 +452,7 @@ def test_separation_vad_failure_passes_and_lets_engine_detect(monkeypatch, tmp_p
 
 
 def test_separation_failure_waits_for_background_vad_and_reuses_it(monkeypatch, tmp_path):
-    """Demucs 失敗：不可讓下游與還在跑的原音 VAD 同時用 Silero；等它做完並重用（asr_wav 就是 source_wav）。"""
+    """Demucs fails: downstream must not use Silero while the VAD on the original is still running; wait for it and reuse it (asr_wav is source_wav)."""
     import threading
 
     import src.audio_utils as audio_mod
@@ -482,7 +483,8 @@ def test_separation_failure_waits_for_background_vad_and_reuses_it(monkeypatch, 
         raise RuntimeError("demucs boom")
 
     monkeypatch.setattr(audio_mod, "separate_vocals", failing_separate)
-    # 主流程若沒等 VAD 就往下走，這裡會在 VAD 仍在跑時被呼叫
+    # If the main flow went on without waiting for the VAD, this would be called while
+    # the VAD is still running
     model = _SelfDiarizingModel([ASRSegment(text="x", start_time=0.0, end_time=1.0, speaker="Speaker 1")])
 
     def transcribe_long(wav_path, cancel_event=None, speech=None, on_progress=None):
@@ -495,13 +497,13 @@ def test_separation_failure_waits_for_background_vad_and_reuses_it(monkeypatch, 
     threading.Timer(0.2, vad_release.set).start()
     transcriber.transcribe_file(model, str(wav), AppConfig(enable_vocal_separation=True))
 
-    assert calls == [str(src16)]  # 只跑一次 VAD，且是背景那次
+    assert calls == [str(src16)]  # VAD runs only once, and it is the background run
     assert model.calls[0][0] == str(src16)
     assert model.speech == [SpeechSegment(0.0, 7.0)]
 
 
 def test_hq_temp_is_removed_when_main_conversion_fails(monkeypatch, tmp_path):
-    """16k 轉檔失敗時，背景已產生的 44.1k 中繼檔不可殘留。"""
+    """When the 16k conversion fails, the 44.1k intermediate file already made in the background must not be left behind."""
     import src.audio_utils as audio_mod
 
     hq = tmp_path / "asr_hq_x" / "in_hq.wav"
@@ -519,7 +521,7 @@ def test_hq_temp_is_removed_when_main_conversion_fails(monkeypatch, tmp_path):
 
 
 def test_hq_temp_is_removed_on_early_cancel(monkeypatch, tmp_path):
-    """轉檔後立刻被 /stop：尚未納入 temp_audio 的 44.1k 中繼檔也要清掉。"""
+    """/stop right after conversion: the 44.1k intermediate file not yet in temp_audio must be cleaned up too."""
     import threading
 
     import src.audio_utils as audio_mod
@@ -537,7 +539,7 @@ def test_hq_temp_is_removed_on_early_cancel(monkeypatch, tmp_path):
 
 
 def test_separation_with_raw_wav_input_runs_orig_vad_after_demucs(monkeypatch, tmp_path):
-    """使用者直接上傳 .wav（不經轉檔）：不在 Demucs 期間整檔載入原始取樣率做 VAD，改對 orig16 做。"""
+    """The user uploads a .wav directly (no conversion): VAD runs on orig16 instead of loading the whole file at its original sample rate during Demucs."""
     wav = tmp_path / "in.wav"
     wav.write_bytes(b"fake")
     h = _SeparationHarness(monkeypatch, tmp_path, coverage={}, converted=False)

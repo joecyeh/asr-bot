@@ -1,12 +1,15 @@
-"""同一 bot 行程連續轉錄多個檔案，量 sidecar 常駐與多檔累積（VRAM／RSS）。
+"""Transcribe several files in a row in one bot process, measuring the resident sidecar
+and what builds up across files (VRAM / RSS).
 
-主環境執行：
+Run in the main environment:
   MOSS_DECODE=fast .venv/bin/python scripts/benchmark_resident.py \
       --inputs a.wav b.m4a ... [--passes 2] [--save-dir DIR]
 
-第一趟第一檔：sidecar 尚未啟動（人聲增強模式延後載入）→ Demucs 後才啟動，等同單檔 E2E。
-之後每檔：Demucs 前只 /release，MOSS 常駐。每檔印總耗時、逐字稿 SHA256、
-sidecar RSS 與 GPU 用量（趨勢用）；--save-dir 時每檔寫 JSON（含段落）供比對。
+First file of the first pass: the sidecar has not started yet (vocal enhancement mode
+loads it late) and starts after Demucs, the same as a single-file E2E run.
+Each later file: only /release before Demucs, with MOSS staying resident. Each file
+prints the total time, the transcript SHA256, sidecar RSS and GPU use (for trends); with
+--save-dir each file writes JSON (with segments) for comparison.
 """
 
 import argparse

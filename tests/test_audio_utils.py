@@ -1,4 +1,4 @@
-"""音訊轉檔的行為契約測試(ffmpeg 串流改寫的回歸防護)。"""
+"""Behavior contract tests for audio conversion (regression guard for the ffmpeg streaming rewrite)."""
 import os
 import subprocess
 import sys
@@ -13,7 +13,7 @@ from src.audio_utils import cleanup_temp_files, convert_to_wav, convert_to_wav_h
 
 @pytest.fixture
 def tone_m4a(tmp_path):
-    """2 秒 440Hz 立體聲 m4a 測試音檔。"""
+    """A 2-second 440Hz stereo m4a test file."""
     p = tmp_path / "tone.m4a"
     subprocess.run(
         [
@@ -58,7 +58,7 @@ def test_convert_to_wav_hq_44k_stereo(tone_m4a):
 
 
 def test_convert_to_wav_passthrough_for_wav(tmp_path):
-    """輸入已是 wav → 直接回傳原路徑,不產生暫存檔。"""
+    """Input already wav → return the original path, with no temp file."""
     p = tmp_path / "a.wav"
     with wave.open(str(p), "wb") as w:
         w.setnchannels(1)
@@ -69,7 +69,7 @@ def test_convert_to_wav_passthrough_for_wav(tmp_path):
 
 
 def test_convert_to_wav_raises_on_garbage(tmp_path):
-    """壞檔要拋例外,不得產出看似成功的空 wav。"""
+    """A broken file must raise, never produce an empty wav that looks like success."""
     p = tmp_path / "junk.m4a"
     p.write_bytes(b"not audio at all")
     with pytest.raises(Exception):
@@ -77,7 +77,7 @@ def test_convert_to_wav_raises_on_garbage(tmp_path):
 
 
 def test_ffmpeg_convert_has_timeout(monkeypatch, tmp_path):
-    """轉檔子行程必須帶 timeout,掛住的 ffmpeg 不得永久佔住轉錄鎖。"""
+    """The conversion subprocess must have a timeout, so a hung ffmpeg never holds the transcription lock forever."""
     import src.audio_utils as au
 
     captured = {}
@@ -96,7 +96,7 @@ def test_ffmpeg_convert_has_timeout(monkeypatch, tmp_path):
 
 
 def test_convert_cleans_partial_output_on_keyboard_interrupt(monkeypatch, tmp_path):
-    """Ctrl-C(KeyboardInterrupt)也要清掉部分寫入的 wav 與空暫存目錄。"""
+    """Ctrl-C (KeyboardInterrupt) must also clean up the partly written wav and the empty temp directory."""
     import src.audio_utils as au
 
     created = {}
@@ -119,4 +119,4 @@ def test_convert_cleans_partial_output_on_keyboard_interrupt(monkeypatch, tmp_pa
     src_file.write_bytes(b"x")
     with pytest.raises(KeyboardInterrupt):
         au.convert_to_wav(str(src_file))
-    assert not os.path.exists(created["dir"])  # 部分輸出與空目錄都要收掉
+    assert not os.path.exists(created["dir"])  # both the partial output and the empty directory are removed

@@ -33,7 +33,7 @@ class _FakeModel:
 
 
 class _Harness:
-    """一個容器的狀態：共用設定、計數的模型載入、假 Volume 與假進度項。"""
+    """One container's state: shared settings, a counting model loader, fake Volumes and fake progress entries."""
 
     def __init__(self):
         self.events = []
@@ -83,7 +83,7 @@ def _fake_transcribe(result, record=None):
     return fake
 
 
-# --- 6.1 回傳 JSON 契約 ---
+# --- 6.1 Returned JSON contract ---
 
 
 def test_job_returns_json_only_payload_with_gpu_name(monkeypatch):
@@ -121,7 +121,7 @@ class _SpyLogger:
         return [m for level, m in self.records if level == "WARNING"]
 
 
-# --- 6.2 設定套用到模型實際讀到的值 ---
+# --- 6.2 Settings applied to the values the model actually reads ---
 
 
 def test_job_settings_reach_the_values_the_model_reads(monkeypatch):
@@ -153,7 +153,7 @@ def test_settings_outside_the_pipeline_list_are_ignored_with_warning(monkeypatch
     assert any("telegram_bot_token" in w for w in spy.warnings())
 
 
-# --- 6.3 管線例外轉成內建 RuntimeError ---
+# --- 6.3 Pipeline exceptions become a built-in RuntimeError ---
 
 
 def test_pipeline_timeout_becomes_plain_runtime_error(monkeypatch):
@@ -168,7 +168,7 @@ def test_pipeline_timeout_becomes_plain_runtime_error(monkeypatch):
     assert "TimeoutError" in str(raised.value) and "sidecar 逾時" in str(raised.value)
 
 
-# --- 6.4 讀檔前 reload、結束 commit、commit 失敗不蓋結果 ---
+# --- 6.4 Reload before reading, commit at the end, a failed commit never masks the result ---
 
 
 def test_uploads_reload_before_transcription_and_cache_commit_after(monkeypatch):
@@ -176,7 +176,7 @@ def test_uploads_reload_before_transcription_and_cache_commit_after(monkeypatch)
 
     def record(model, path, config, on_progress):
         harness.events.append("transcribe")
-        assert path == "/uploads/job1/audio.m4a"  # 上傳 Volume 的掛載點 + 相對路徑
+        assert path == "/uploads/job1/audio.m4a"  # the uploads Volume's mount point + the relative path
 
     monkeypatch.setattr(
         remote_pipeline, "transcribe_file", _fake_transcribe(_two_segment_result(), record)
@@ -211,7 +211,7 @@ def test_cache_commit_failure_does_not_hide_the_pipeline_error(monkeypatch):
     assert "ValueError" in str(raised.value) and "壞檔" in str(raised.value)
 
 
-# --- 6.5 階段寫入進度項 ---
+# --- 6.5 Stages written to the progress entry ---
 
 
 def test_pipeline_stages_are_written_to_the_progress_entry(monkeypatch):
@@ -251,7 +251,7 @@ def test_each_run_of_a_job_gets_its_own_run_id(monkeypatch):
     assert first != second
 
 
-# --- 6.6 無語音正規化 ---
+# --- 6.6 No-speech normalization ---
 
 
 def test_no_speech_becomes_empty_segments_and_an_empty_transcript(monkeypatch):
@@ -267,7 +267,7 @@ def test_no_speech_becomes_empty_segments_and_an_empty_transcript(monkeypatch):
     assert restored.text == "" and restored.formatted_text == ""
 
 
-# --- 6.7 模型跨工作重用 ---
+# --- 6.7 Model reused across jobs ---
 
 
 def test_two_jobs_in_one_container_load_the_model_once(monkeypatch):
@@ -294,7 +294,7 @@ def test_container_loads_with_moss_constant():
     assert engines == ["moss"]
 
 
-# --- 批次 8：容器內 GPU 快照 ---
+# --- Batch 8: GPU snapshots in the container ---
 
 
 def _sampler(sink, query=lambda: "NVIDIA L40S, 2048, 46068, 37, 41", read_ram=lambda: None, **kwargs):
@@ -349,7 +349,7 @@ def test_gpu_sample_query_failure_writes_nothing():
 
 
 class _StepWait:
-    """取樣迴圈的等待替身：每次等待都通報一次，直到測試放行。"""
+    """Stand-in for the sampling loop's wait: reports each wait until the test releases it."""
 
     def __init__(self):
         import queue
@@ -372,13 +372,13 @@ def test_gpu_sampler_samples_each_interval_and_stops_without_waiting():
     sampler = _sampler(lambda key, payload: writes.append(key), wait=wait)
 
     sampler.start()
-    wait.entered.get(timeout=5)  # 啟動即取樣一次，之後進入等待
+    wait.entered.get(timeout=5)  # samples once at start, then enters the wait
     wait.step()
     wait.step()
     assert len(writes) == 3
 
-    sampler.stop()  # 迴圈還卡在等待裡：stop 必須立刻回來
-    assert sampler._thread.is_alive()  # stop 若會等執行緒，這時它早已等到逾時結束
+    sampler.stop()  # the loop is still stuck in the wait: stop must return at once
+    assert sampler._thread.is_alive()  # had stop waited for the thread, the thread would have timed out and ended by now
     wait.release.put(None)
     sampler._thread.join(5)
     assert not sampler._thread.is_alive()

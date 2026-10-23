@@ -3,5 +3,5 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def _default_engine_env(monkeypatch):
-    """測試不可依賴主 checkout 的 .env(load_dotenv 會向上層目錄搜尋)。"""
+    """Tests must not depend on the main checkout's .env (load_dotenv searches parent directories)."""
     monkeypatch.setenv("ASR_ENGINE", "modal")
