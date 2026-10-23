@@ -1174,6 +1174,100 @@ def test_progress_callback_accepts_the_clients_run_keyword(monkeypatch):
     assert any("✅ 人聲分離" in e and "⏳ 語音辨識" in e for e in edits)
 
 
+def test_remote_engine_shows_a_repeated_stage_again_after_a_new_run(monkeypatch):
+    from src.transcriber import TranscriptResult
+
+    def fake_transcribe(model, path, config, cancel_event=None, on_progress=None):
+        for stage, run in (("人聲分離", "r1"), ("人聲分離", "r1"), ("人聲分離", "r2")):
+            _send_stage(on_progress, stage, run=run)
+        return TranscriptResult(text="你好", formatted_text="你好", language="zh")
+
+    message = _run_audio(monkeypatch, _RemoteModel(), fake_transcribe)
+
+    # Once for r1 (its repeat is dropped) and once more for r2's first stage
+    assert len([e for e in message.sent[0].edits if "⏳ 人聲分離" in e]) == 2
+
+
+def _steps_after_polls(monkeypatch, polls):
+    """
+    Run (seconds, report) pairs through the real client reporter into the bot's step
+    list: a string is a client-side stage, a dict a polled container progress entry.
+    """
+    import logging
+
+    from src.modal_remote import _StageReporter
+
+    clock = [0.0]
+    monkeypatch.setattr(tb, "monotonic", lambda: clock[0])
+
+    async def scenario():
+        message = _FakeSentMessage()
+        status = tb._TranscriptionStatus(message, "a.m4a")
+        await status.begin(enable_vocal_separation=True)
+        on_progress = tb._remote_progress_callback(status)
+        futures = []
+        report = _StageReporter(
+            lambda *args, **kwargs: futures.append(on_progress(*args, **kwargs)),
+            logging.getLogger("test"),
+        )
+        for at, polled in polls:
+            clock[0] = at
+            if isinstance(polled, str):
+                report(polled)
+            else:
+                report(polled["stage"], run=polled["run"])
+            for future in filter(None, futures):
+                await asyncio.wrap_future(future)
+            futures.clear()
+        return message.edits[-1].splitlines()
+
+    return asyncio.run(scenario())
+
+
+def _item(run, stage):
+    return {"run": run, "stage": stage}
+
+
+def test_rerun_after_a_crash_during_conversion_times_the_new_conversion(monkeypatch):
+    # The rerun's first stage is the same text as the last one the bot saw
+    lines = _steps_after_polls(monkeypatch, [
+        (0, _item("r1", "轉檔")),
+        (100, _item("r2", "轉檔")),
+        (130, _item("r2", "人聲分離")),
+        (140, _item("r2", "語音辨識 第 1／9 段")),
+    ])
+    assert "✅ 轉檔　0:30" in lines
+    assert "✅ 人聲分離　0:10" in lines
+
+
+def test_rerun_whose_conversion_was_missed_drops_the_old_times(monkeypatch):
+    # Crashed during 人聲分離; the polls missed the rerun's short 轉檔
+    lines = _steps_after_polls(monkeypatch, [
+        (0, _item("r1", "轉檔")),
+        (12, _item("r1", "人聲分離")),
+        (130, _item("r2", "人聲分離")),
+        (140, _item("r2", "語音辨識 第 1／9 段")),
+    ])
+    assert "✅ 轉檔" in lines  # nothing from the first run's 轉檔
+    assert "✅ 人聲分離　0:10" in lines
+
+
+def test_rerun_after_the_first_run_missed_conversion(monkeypatch):
+    lines = _steps_after_polls(monkeypatch, [
+        (0, "上傳中（5.00 MB）"),
+        (1, "等待 GPU 啟動"),
+        (12, _item("r1", "人聲分離")),
+        (40, _item("r1", "語音辨識 第 1／9 段")),
+        (100, _item("r2", "轉檔")),
+        (130, _item("r2", "人聲分離")),
+        (140, _item("r2", "語音辨識")),
+    ])
+    assert lines[-5:] == [
+        "✅ 上傳 5.00 MB　0:01", "✅ 啟動 GPU　0:11", "✅ 轉檔　0:30", "✅ 人聲分離　0:10",
+        "⏳ 語音辨識",
+    ]
+
+
 class _GatedMessage:
     """處理中訊息替身：含 gated_text 的編輯要等 gate 才完成。"""
 
