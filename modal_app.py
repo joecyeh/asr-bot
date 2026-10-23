@@ -8,8 +8,6 @@ Modal App：在雲端 GPU 跑 asr_bot 的 MOSS 轉錄管線（ASR_ENGINE=modal �
 推導的 envs/ 預設路徑原樣成立；程式碼以執行期掛載帶入，改程式不必重建映像。
 """
 
-import time
-
 import modal
 
 from src.remote_contract import (
@@ -133,8 +131,9 @@ def transcribe_job(job_id: str, audio_path: str, settings: dict) -> dict:
         gpu_name = torch.cuda.get_device_name() if torch.cuda.is_available() else None
         print(f"[asr-bot] 工作 {job_id} 使用 GPU：{gpu_name}", flush=True)
 
-        def progress_sink(jid: str, text: str) -> None:
-            progress_dict[jid] = {"stage": text, "at": time.time()}
+        def progress_sink(jid: str, item: dict) -> None:
+            # run_job builds the whole entry; this only stores it
+            progress_dict[jid] = item
 
         def gpu_snapshot_sink(key: str, payload: dict) -> None:
             # 鍵與內容由取樣器產生，這裡只負責寫入
