@@ -103,6 +103,11 @@ def _container_state():
     return _state
 
 
+def store_progress(key: str, value: dict) -> None:
+    """Sink for progress entries and GPU snapshots; run_job and the sampler build them, this only stores."""
+    progress_dict[key] = value
+
+
 @app.function(
     name=FUNCTION_NAME,
     # 依序備援：L40S 排不到就用 A100-40GB、再不行 A10（皆 ≥24 GB、Ampere 以上、
@@ -131,14 +136,6 @@ def transcribe_job(job_id: str, audio_path: str, settings: dict) -> dict:
         gpu_name = torch.cuda.get_device_name() if torch.cuda.is_available() else None
         print(f"[asr-bot] 工作 {job_id} 使用 GPU：{gpu_name}", flush=True)
 
-        def progress_sink(jid: str, item: dict) -> None:
-            # run_job builds the whole entry; this only stores it
-            progress_dict[jid] = item
-
-        def gpu_snapshot_sink(key: str, payload: dict) -> None:
-            # 鍵與內容由取樣器產生，這裡只負責寫入
-            progress_dict[key] = payload
-
         return run_job(
             job_id,
             audio_path,
@@ -146,9 +143,9 @@ def transcribe_job(job_id: str, audio_path: str, settings: dict) -> dict:
             state=_container_state(),
             uploads_volume=uploads_volume,
             cache_volume=cache_volume,
-            progress_sink=progress_sink,
+            progress_sink=store_progress,
             gpu_name=gpu_name,
-            gpu_sampler_factory=lambda jid: GpuSnapshotSampler(jid, gpu_snapshot_sink),
+            gpu_sampler_factory=lambda jid: GpuSnapshotSampler(jid, store_progress),
         )
     except RuntimeError:
         raise

@@ -163,19 +163,30 @@ class _SdkCall:
 
 
 class _StageReporter:
-    """把階段文字交給呼叫端的回呼：只在文字改變時回報，回呼失敗只記警告。"""
+    """
+    Pass stage texts to the caller's callback as on_progress(text, run=run).
+
+    Within one run a text is reported only when it changes. A new run (the
+    container restarted the job) is always reported, even when its first stage
+    repeats the last text, so the bot can start a new round. The client's own
+    stages (upload, waiting for the GPU) have run=None. A failing callback only
+    logs a warning.
+    """
 
     def __init__(self, on_progress, logger):
         self._on_progress = on_progress
         self._logger = logger
         self._last = None
+        self._run = None
 
-    def __call__(self, text: str) -> None:
-        if self._on_progress is None or text == self._last:
+    def __call__(self, text: str, run=None) -> None:
+        if self._on_progress is None:
             return
-        self._last = text
+        if run == self._run and text == self._last:
+            return
+        self._run, self._last = run, text
         try:
-            self._on_progress(text)
+            self._on_progress(text, run=run)
         except Exception as e:
             self._logger.warning(f"進度回呼失敗（不影響轉錄）：{e}")
 
@@ -256,9 +267,9 @@ class ModalBackend:
             )
         return self._progress
 
-    def read_progress(self, job_id: str) -> Optional[str]:
+    def read_progress(self, job_id: str) -> Optional[dict]:
         item = self._progress_dict().get(job_id)
-        return item.get("stage") if isinstance(item, dict) else None
+        return item if isinstance(item, dict) else None
 
     def clear_progress(self, job_id: str) -> None:
         progress = self._progress_dict()
@@ -495,14 +506,15 @@ class RemoteTranscriber(ASRModelBase):
 
     def _report_remote_stage(self, job_id, report) -> None:
         try:
-            stage = self._sdk(
+            item = self._sdk(
                 lambda: self._backend.read_progress(job_id), self._progress_timeout_sec
             )
         except Exception as e:
             self._logger.debug(f"讀取遠端進度失敗（不影響轉錄）：{e}")
             return
-        if stage:
-            report(stage)
+        # An entry that is not a dict comes from an older container; skip it
+        if isinstance(item, dict) and item.get("stage"):
+            report(item["stage"], run=item.get("run"))
 
     def _cancel_late_submission(self, spawn_call) -> None:
         try:

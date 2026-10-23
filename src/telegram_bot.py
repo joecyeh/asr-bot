@@ -226,7 +226,8 @@ def _remote_progress_callback(status: _TranscriptionStatus):
     loop = asyncio.get_running_loop()
     last = {"text": None}
 
-    def on_progress(text: str):
+    def on_progress(text: str, run=None):
+        # run (the container run's id) is not used yet; texts are deduplicated alone
         if text == last["text"]:
             return None
         last["text"] = text
