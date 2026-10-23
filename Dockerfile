@@ -1,22 +1,18 @@
 # asr-bot 薄運行時映像
 #
 # 策略:映像只裝系統依賴(ffmpeg 等,約數百 MB)。
-# Python venv(.venv / envs/venv_firered / envs/venv_diar)與模型權重
-# 共約 20GB,不打包進映像,由 docker-compose.yml 以「與主機相同的
-# 絕對路徑」掛載進容器——venv 的 symlink 與 config.py 的絕對路徑
-# 因此原樣可用,程式碼或環境更新都不需重建映像。
+# The Python venv (.venv) is not baked in: docker-compose.yml mounts it at the same
+# absolute path as on the host, so its symlinks work as they are and code or
+# dependency updates need no rebuild.
 #
-# GPU:由 compose 的 device reservation 帶入(NVIDIA container runtime
-# 會把驅動連同 nvidia-smi 注入容器,/status 指令直接可用)。
+# The bot host runs no model (MOSS runs on Modal GPUs, see modal_app.py),
+# so the image needs no GPU support; ffmpeg stays for ffprobe, which reads the length
+# of uploaded audio.
 FROM ubuntu:24.04
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ffmpeg \
-        libgomp1 \
-        # MOSS fast 路徑的 torch.compile 需要 Triton 用 gcc 編譯核心啟動程式
-        gcc \
-        libc6-dev \
         ca-certificates \
         tzdata \
     && rm -rf /var/lib/apt/lists/*
