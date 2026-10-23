@@ -1,10 +1,11 @@
 """
-Telegram 送給使用者的文字（純函式，不碰 Telegram API）。
+Text the bot sends to Telegram users (pure functions, no Telegram API calls).
 
-訊息以 HTML 格式送出（create_bot 設定 Defaults(parse_mode=HTML)）：標題用 <b>，
-所有動態內容（檔名、使用者輸入、GPU 型號…）一律經 html.escape，靜態文字不含
-< > &。版型：第一行「圖示 <b>標題</b>　檔名」，空一行接「圖示 標籤：值」明細，
-建議放最後一行並以 💡 開頭。
+Messages are sent as HTML (create_bot sets Defaults(parse_mode=HTML)): titles use <b>,
+all dynamic content (file names, user input, GPU model…) goes through html.escape, and
+static text has no < > &. Layout: the first line is "icon <b>title</b>" with the file
+name after a full-width space, then a blank line and "icon label：value" details; a tip
+goes on the last line and starts with 💡.
 """
 
 import math
@@ -13,7 +14,7 @@ from html import escape
 
 
 def format_duration_zh(seconds: float) -> str:
-    """59 秒／1 分 1 秒／1 小時 9 分：音檔長度與處理時間用。"""
+    """59 秒／1 分 1 秒／1 小時 9 分: for the audio length and the processing time."""
     total = int(seconds)
     if total < 60:
         return f"{total} 秒"
@@ -25,18 +26,18 @@ def format_duration_zh(seconds: float) -> str:
 
 
 def format_step_time(seconds: float) -> str:
-    """進度清單裡單一步驟的耗時，m:ss。"""
+    """Time of one step in the progress list, m:ss."""
     minutes, secs = divmod(int(seconds), 60)
     return f"{minutes}:{secs:02d}"
 
 
 def title_line(icon: str, title: str, name: str | None = None) -> str:
-    """第一行：圖示＋粗體標題，有檔名時以全形空白接在後面。"""
+    """First line: icon + bold title, then the file name after a full-width space when there is one."""
     line = f"{icon} <b>{title}</b>"
     return f"{line}　{escape(name)}" if name else line
 
 
-# --- 收件、排隊與結束 ---
+# --- Receiving, queueing and endings ---
 
 
 def receiving(name: str) -> str:
@@ -63,8 +64,8 @@ def failed(name: str) -> str:
 
 
 def too_long(name: str, duration_sec: float, limit_sec: float) -> str:
-    # 長度無條件進位到顯示精度（1 小時以上到分、以下到秒），
-    # 才不會出現「長度 4 小時，上限 4 小時」這種看不出超過的寫法
+    # Round the length up to the shown precision (minutes from 1 hour up, seconds
+    # below), so it never reads like "長度 4 小時，上限 4 小時" with no visible excess
     shown = math.ceil(duration_sec / 60) * 60 if duration_sec >= 3600 else math.ceil(duration_sec)
     return (
         f"{title_line('⚠️', '音檔太長', name)}\n"
@@ -82,17 +83,17 @@ def too_large(size_mb: float, limit_mb: int, hint: str) -> str:
 
 UNSUPPORTED_FILE = f"{title_line('⚠️', '不支援這種檔案')}\n請傳音訊檔：m4a、mp3、ogg、flac、wav、opus、aac"
 UNKNOWN_FILE_TYPE = f"{title_line('⚠️', '認不出檔案類型')}\n請上傳音訊檔案。"
-# 也用在 callback 彈窗（不解析 HTML），所以不能有標籤
+# Also used in callback pop-ups (no HTML parsing), so no tags
 UNAUTHORIZED = "🚫 你沒有使用這個 Bot 的權限。"
 NOT_READY = "⏳ 系統還在啟動，請稍後再試。"
 
 
 def caption(name: str) -> str:
-    """逐字稿檔案的說明。"""
+    """Caption of the transcript file."""
     return f"📄 逐字稿：{escape(name)}"
 
 
-# --- 進度清單 ---
+# --- Progress list ---
 
 _STEP_UPLOAD = "上傳"
 _STEP_GPU = "啟動 GPU"
@@ -104,7 +105,7 @@ _ASR_PART = re.compile(r"^語音辨識 第 (\d+)／(\d+) 段$")
 
 
 def progress_plan(enable_vocal_separation: bool) -> list[str]:
-    """遠端引擎會走過的步驟；人聲分離關閉時不列。"""
+    """Steps the remote engine goes through; 人聲分離 is left out when vocal separation is off."""
     plan = [_STEP_UPLOAD, _STEP_GPU, _STEP_CONVERT]
     if enable_vocal_separation:
         plan.append(_STEP_VOCAL)
@@ -164,13 +165,15 @@ def _progress_state(events):
         unknown = None
         if current is not None and step != current:
             ends.setdefault(current, at)
-            # 換步驟就清掉段數：容器崩潰重跑時，新一輪的語音辨識不沿用上一輪的 k／n
+            # A new step clears the part count: when the container crashes and reruns,
+            # the new run's 語音辨識 does not keep the old run's k／n
             part = None
         starts.setdefault(step, at)
         if detail is not None:
             details[step] = detail
         if step == _STEP_ASR:
-            # 不帶段數的「語音辨識」也覆寫：重跑時輪詢可能漏掉前兩步，直接看到新一輪的開頭
+            # 語音辨識 without a part count overwrites it too: on a rerun the polling may
+            # miss the two steps before it and see the new run's start directly
             part = k_n
         current = step
     return starts, ends, details, part, current, unknown
@@ -191,7 +194,8 @@ def progress_step_label(events) -> str | None:
 
 def render_progress(name: str, plan: list[str], events, duration_sec: float | None) -> str:
     """
-    遠端引擎的轉錄中訊息：步驟清單（✅ 完成、⏳ 目前、▫️ 尚未開始）。
+    The remote engine's in-progress message: a list of steps (✅ done, ⏳ current,
+    ▫️ not started).
 
     events are (stage text, monotonic seconds), optionally with a run (see
     _progress_state). Steps before the current one count as done, without a time if
@@ -199,7 +203,8 @@ def render_progress(name: str, plan: list[str], events, duration_sec: float | No
     its own first time.
     """
     starts, ends, details, part, current, unknown = _progress_state(events)
-    # 實際收到的步驟一定顯示（例如設定說不做人聲分離、遠端卻回報了），照固定順序插入
+    # A step actually received is always shown (e.g. the settings say no vocal
+    # separation but the remote reported it), inserted in the fixed order
     plan = [step for step in _ALL_STEPS if step in plan or step in starts]
     current_idx = plan.index(current) if current in plan else -1
     lines = [title_line("🎙️", "轉錄中", name)]
@@ -223,7 +228,7 @@ def render_progress(name: str, plan: list[str], events, duration_sec: float | No
     return "\n".join(lines)
 
 
-# --- 完成摘要 ---
+# --- Completion summary ---
 
 
 def render_summary(
@@ -237,7 +242,7 @@ def render_summary(
     queue_sec: float | None = None,
 ) -> str:
     """
-    完成訊息；缺的明細整列省略。
+    The completion message; a missing detail leaves out its whole line.
 
     Processing time starts when this file takes the slot; the wait before that is
     listed on its own line, and only from 10 seconds up.
@@ -259,7 +264,7 @@ def render_summary(
     return "\n".join(lines)
 
 
-# --- /start、/help、指令選單 ---
+# --- /start, /help, command menu ---
 
 START_TEXT = (
     "👋 <b>嗨，我是語音轉文字機器人</b>\n\n"
@@ -336,7 +341,7 @@ STOP_ENTRY_GONE = "ℹ️ 這個檔案已經完成或不在佇列中。"
 
 
 def stop_button(name: str, active: bool) -> str:
-    """按鈕文字不解析 HTML，檔名照原樣。"""
+    """Button text is not parsed as HTML, so the file name goes in as is."""
     return f"⏹ {name}（{'轉錄中' if active else '排隊中'}）"
 
 
