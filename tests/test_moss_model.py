@@ -43,7 +43,7 @@ class _CC:
 
 
 def _bare_model(config=None):
-    """不啟動 sidecar 的 MossModel 實例。"""
+    """A MossModel instance that does not start the sidecar."""
     model = MossModel.__new__(MossModel)
     model._config = config or AppConfig()
     model._logger = _SpyLogger()
@@ -74,7 +74,7 @@ def test_vocal_separation_defers_sidecar_until_first_use(monkeypatch, separate):
     assert events.count("start") == 1
 
 
-# ---------- 輸出解析 ----------
+# ---------- Output parsing ----------
 
 def test_parse_moss_output_extracts_segments():
     raw = "[0.48][S01]Welcome everyone[1.66][12.26][S02]The new pipeline[13.81]"
@@ -86,12 +86,12 @@ def test_parse_moss_output_extracts_segments():
 
 def test_parse_moss_output_tolerates_whitespace_and_skips_garbage():
     raw = "前言雜訊 [1.0] [S01] 你好 [2.0]\n[2.5][S02]  [3.0][x][S01]bad[4.0][5.0][S03]再見[4.0]"
-    # 空白文字段、格式不符、end<start 的都略過
+    # Blank text segments, malformed ones and those with end<start are all skipped
     assert parse_moss_output(raw) == [(1.0, 2.0, "S01", "你好")]
     assert parse_moss_output("") == []
 
 
-# ---------- 視窗規劃 ----------
+# ---------- Window planning ----------
 
 def test_plan_windows_single_window_when_short():
     speech = [SpeechSegment(1.0, 5.0), SpeechSegment(6.0, 9.0)]
@@ -99,7 +99,7 @@ def test_plan_windows_single_window_when_short():
 
 
 def test_plan_windows_cuts_at_silence_and_overlaps():
-    # 每段 20 秒、間隔 2 秒；視窗 100 秒、重疊 30 秒
+    # 20-second segments 2 seconds apart; 100-second windows overlapping by 30 seconds
     speech = [SpeechSegment(i * 22.0, i * 22.0 + 20.0) for i in range(10)]
     total = speech[-1].end_sec + 5
     wins = plan_windows(speech, 0.0, total, window_sec=100, overlap_sec=30)
@@ -108,49 +108,51 @@ def test_plan_windows_cuts_at_silence_and_overlaps():
     for start, end in wins:
         assert end - start <= 100 + 1e-6
     for (s0, e0), (s1, e1) in zip(wins, wins[1:]):
-        assert s1 == pytest.approx(e0 - 30)  # 後窗起點 = 前窗終點 − 重疊
-        # 切點落在靜音區（不在任何語音段內）
+        assert s1 == pytest.approx(e0 - 30)  # next window's start = previous window's end − overlap
+        # The cut falls in silence (inside no speech segment)
         assert not any(seg.start_sec < e0 < seg.end_sec for seg in speech)
     assert wins[-1][1] == pytest.approx(min(total, speech[-1].end_sec + 1.0))
 
 
 def test_plan_windows_skips_long_silence_between_clusters():
-    """兩群語音之間隔了遠超過視窗的靜音：靜音不得被塞進視窗，也不得超過視窗長度。"""
+    """Two speech groups separated by silence far longer than a window: the silence must not be packed into a window, and no window may exceed the window length."""
     speech = [SpeechSegment(0.0, 50.0), SpeechSegment(52.0, 90.0),
               SpeechSegment(1000.0, 1040.0), SpeechSegment(1042.0, 1080.0)]
     wins = plan_windows(speech, 0.0, 1100.0, window_sec=100, overlap_sec=30)
 
     assert all(e - s <= 100 + 1e-6 for s, e in wins)
     assert wins[0] == (0.0, pytest.approx(91.0))
-    # 第二群：重疊區（61-91）到 1000 之間全是靜音，放棄重疊、從語音前 1 秒起頭
+    # Second group: all silence from the overlap (61-91) to 1000, so drop the overlap and
+    # start 1 second before the speech
     assert wins[1][0] == pytest.approx(999.0)
     assert wins[-1][1] == pytest.approx(1081.0)
 
 
 def test_plan_windows_trims_leading_silence_but_keeps_overlap_speech():
-    """重疊區內有前窗語音時，起點只修剪到那段語音之前，不可跳過重疊區。"""
+    """When the overlap holds speech from the previous window, trim the start only to just before that speech; never skip the overlap."""
     speech = [SpeechSegment(0.0, 40.0), SpeechSegment(70.0, 95.0), SpeechSegment(97.0, 140.0)]
     wins = plan_windows(speech, 0.0, 150.0, window_sec=100, overlap_sec=30)
 
     assert len(wins) == 2
     cut = wins[0][1]
-    assert 95.0 < cut < 97.0  # 切在 95-97 的靜音中點
-    # 後窗起點 = cut−30 ≈ 66，落在靜音（40-70）裡 → 修剪到 70−1 = 69
+    assert 95.0 < cut < 97.0  # cut at the midpoint of the 95-97 silence
+    # Next window's start = cut−30 ≈ 66, inside the silence (40-70) → trimmed to 70−1 = 69
     assert wins[1][0] == pytest.approx(69.0)
 
 
 def test_plan_windows_respects_start_and_splits_overlong_segment():
-    # 單一 200 秒語音段（VAD 不拆段時）；視窗 100 秒 → 不得出現超過視窗的窗
+    # A single 200-second speech segment (when VAD does not split it); with 100-second
+    # windows, no window may be longer than that
     speech = [SpeechSegment(0.0, 200.0)]
     wins = plan_windows(speech, 50.0, 200.0, window_sec=100, overlap_sec=10)
     assert wins[0][0] >= 50.0
     assert all(e - s <= 100 + 1e-6 for s, e in wins)
     assert wins[-1][1] == 200.0
-    # 起點之後沒有語音 → 空
+    # No speech after the start → empty
     assert plan_windows(speech, 250.0, 300.0, window_sec=100) == []
 
 
-# ---------- 語者對位 ----------
+# ---------- Speaker alignment ----------
 
 def _seg(start, end, speaker, text="x"):
     return ASRSegment(text=text, start_time=start, end_time=end, speaker=speaker)
@@ -169,12 +171,12 @@ def test_map_speakers_first_window_assigns_in_order_of_appearance():
 
 def test_map_speakers_votes_by_overlap_in_overlap_region():
     prev = [_seg(90, 100, "Speaker 1"), _seg(100, 110, "Speaker 2")]
-    # 本窗從 85 開始，前窗終點（cut）為 110
+    # This window starts at 85; the previous window's end (cut) is 110
     new = [
-        _LocalSegment(91, 99, "S01", "a"),    # 與 Speaker 1 重疊 8 秒
-        _LocalSegment(99, 101, "S01", "b"),   # 與 Speaker 1 重疊 1、Speaker 2 重疊 1
-        _LocalSegment(101, 109, "S02", "c"),  # 與 Speaker 2 重疊 8 秒
-        _LocalSegment(120, 125, "S03", "d"),  # 重疊區外的新人
+        _LocalSegment(91, 99, "S01", "a"),    # overlaps Speaker 1 by 8 seconds
+        _LocalSegment(99, 101, "S01", "b"),   # overlaps Speaker 1 by 1 and Speaker 2 by 1
+        _LocalSegment(101, 109, "S02", "c"),  # overlaps Speaker 2 by 8 seconds
+        _LocalSegment(120, 125, "S03", "d"),  # a new person outside the overlap
     ]
     mapping, next_id = map_speakers(prev, new, cut_sec=110, next_id=3)
     assert mapping == {"S01": "Speaker 1", "S02": "Speaker 2", "S03": "Speaker 3"}
@@ -210,7 +212,8 @@ def test_transcribe_long_merges_windows_and_reconciles_speakers(monkeypatch):
 
     def fake_window(wav_path, start, end, cancel_event):
         calls.append((start, end))
-        # 每窗：本地 S01 = 全域第一位、S02 = 第二位，但第二窗標籤互換
+        # Each window: local S01 = the first global speaker and S02 = the second, but the
+        # second window swaps the labels
         if not calls[:-1]:
             return [
                 _LocalSegment(1, 20, "S01", "第一位"),
@@ -218,8 +221,9 @@ def test_transcribe_long_merges_windows_and_reconciles_speakers(monkeypatch):
                 _LocalSegment(44, 64, "S01", "第一位再說"),
                 _LocalSegment(66, 86, "S02", "第二位再說"),
             ]
-        # 第二窗從 57 開始（前窗終點 87 − 重疊 30）：重疊區 57-87 內
-        # 兩位語者都有出現，本地標籤才對得回去；本窗標籤刻意與前窗互換
+        # The second window starts at 57 (previous end 87 − overlap 30): both speakers
+        # appear in the 57-87 overlap, so the local labels can be mapped back; this window
+        # swaps the labels on purpose
         return [
             _LocalSegment(58, 64, "S02", "第一位再說（重疊區尾巴）"),
             _LocalSegment(66, 86, "S01", "第二位再說（重疊區重複）"),
@@ -238,7 +242,8 @@ def test_transcribe_long_merges_windows_and_reconciles_speakers(monkeypatch):
         ("Speaker 2", "第二位"),
         ("Speaker 1", "第一位再說"),
         ("Speaker 2", "第二位再說"),
-        # 重疊區內的段落以前窗為準（不重複）；第二窗的 S01↔S02 依重疊對回
+        # Segments in the overlap follow the previous window (no duplicates); the second
+        # window's S01↔S02 are mapped back by overlap
         ("Speaker 1", "第一位新內容"),
         ("Speaker 2", "第二位新內容"),
     ]
@@ -270,8 +275,8 @@ def test_transcribe_long_halves_window_on_oom_and_continues(monkeypatch):
     model._transcribe_window = fake_window
     result = model.transcribe_long("dummy.wav")
 
-    assert calls[0] > 100  # 第一次用 200 秒窗 OOM
-    assert all(d <= 100 + 1e-6 for d in calls[1:])  # 之後全部 ≤ 100 秒
+    assert calls[0] > 100  # the first try, with a 200-second window, hits OOM
+    assert all(d <= 100 + 1e-6 for d in calls[1:])  # all later ones ≤ 100 seconds
     assert result and all(s.speaker == "Speaker 1" for s in result)
     assert any("shrinking to 100s" in w for w in model._logger.warnings)
 
@@ -302,7 +307,7 @@ def test_transcribe_long_checks_cancel_between_windows(monkeypatch):
 
     def fake_window(wav_path, start, end, cancel_event):
         calls.append(start)
-        cancel.set()  # 第一窗跑完後使用者按了 /stop
+        cancel.set()  # the user pressed /stop after the first window finished
         return []
 
     model._transcribe_window = fake_window
@@ -311,7 +316,7 @@ def test_transcribe_long_checks_cancel_between_windows(monkeypatch):
     assert len(calls) == 1
 
 
-# ---------- 單一視窗 ----------
+# ---------- Single window ----------
 
 def test_transcribe_window_offsets_converts_and_filters(monkeypatch, tmp_path):
     import src.vad as vad_mod
@@ -328,9 +333,9 @@ def test_transcribe_window_offsets_converts_and_filters(monkeypatch, tmp_path):
     out = model._transcribe_window("in.wav", 100.0, 160.0, None)
 
     assert [(s.start, s.end, s.speaker, s.text) for s in out] == [
-        (101.0, 102.0, "S01", "你好"),  # 時間加上視窗起點；幻覺與空白段被丟
+        (101.0, 102.0, "S01", "你好"),  # times shifted by the window start; hallucination and blank segments dropped
     ]
-    assert not seg_file.exists()  # 暫存檔用完即刪
+    assert not seg_file.exists()  # the temp file is deleted once used
 
 
 def test_transcribe_window_raises_cancelled_when_sidecar_cancelled(monkeypatch, tmp_path):
@@ -347,7 +352,7 @@ def test_transcribe_window_raises_cancelled_when_sidecar_cancelled(monkeypatch, 
 
 
 def test_request_posts_cancel_when_event_set_during_inflight_request():
-    """請求進行中設起 cancel_event → 對 sidecar 送 /cancel（同一 req_id）。"""
+    """cancel_event set during a request → send /cancel to the sidecar (same req_id)."""
     model = _bare_model()
     model._ensure_alive = lambda: False
     posts = []
@@ -356,7 +361,7 @@ def test_request_posts_cancel_when_event_set_during_inflight_request():
     def fake_post(path, payload, timeout):
         posts.append((path, payload))
         if path == "/transcribe":
-            cancel.set()  # 模擬推論中途使用者按 /stop
+            cancel.set()  # simulates the user pressing /stop mid-inference
             deadline = time.monotonic() + 3
             while time.monotonic() < deadline and len(posts) < 2:
                 time.sleep(0.05)
@@ -401,7 +406,7 @@ def test_http_oom_maps_to_window_too_large():
     assert "boom" in str(exc2)
 
 
-# ---------- 背景啟動 ----------
+# ---------- Background start ----------
 
 def _alive_proc():
     return type("Proc", (), {"poll": lambda self: None})()
@@ -428,10 +433,10 @@ def test_start_in_background_starts_once_and_ensure_alive_joins(monkeypatch):
     events = []
     model = _bg_model(monkeypatch, events)
     model.start_in_background()
-    model.start_in_background()  # 已有執行緒：不重複
-    assert model._ensure_alive() is False  # join 後已活著，不再啟動
+    model.start_in_background()  # a thread already exists: no second one
+    assert model._ensure_alive() is False  # alive after join, so no new start
     assert events == ["start"]
-    model.start_in_background()  # 已在跑：不動作
+    model.start_in_background()  # already running: nothing happens
     assert events == ["start"]
 
 
@@ -452,7 +457,7 @@ def test_start_in_background_failure_falls_back_to_sync_start(monkeypatch):
 
 
 def test_close_waits_for_background_start(monkeypatch):
-    """close 要先等背景啟動結束再收行程，否則執行緒會在 close 後才把 sidecar 生出來。"""
+    """close must wait for the background start to finish before reaping the process, or the thread spawns the sidecar after close."""
     events = []
     gate = threading.Event()
 
@@ -504,7 +509,7 @@ def test_release_gpu_posts_release_when_alive(monkeypatch):
 
 def test_release_gpu_noop_when_not_running(monkeypatch):
     events = []
-    model = _bg_model(monkeypatch, events)  # 尚未啟動
+    model = _bg_model(monkeypatch, events)  # not started yet
     posted = []
     monkeypatch.setattr(model, "_post_json", lambda *a, **k: posted.append(a))
     model.release_gpu()

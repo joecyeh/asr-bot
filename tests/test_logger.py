@@ -1,4 +1,4 @@
-"""Logger 相容性測試。"""
+"""Logger compatibility tests."""
 
 import logging
 import sys
@@ -7,7 +7,7 @@ from src.logger import get_logger, write_console_text
 
 
 class Cp950Stream:
-    """模擬遇到無法以 cp950 編碼字元時會失敗的輸出流。"""
+    """Simulate an output stream that fails on characters cp950 cannot encode."""
 
     encoding = "cp950"
 

@@ -15,13 +15,13 @@ from src.config import AppConfig
 
 @pytest.fixture(autouse=True)
 def _isolate_shutdown_flag(monkeypatch):
-    """關機測試會把全域「關機中」旗標設起；每個測試前重設、結束後還原，避免順序相依。"""
+    """Shutdown tests set the global "shutting down" flag; reset it before each test and restore it after, so tests do not depend on order."""
     monkeypatch.setattr(tb, "_shutting_down", False)
 
 
 @pytest.fixture(autouse=True)
 def _no_invalid_html_sent():
-    """每個測試結束時確認沒有送出不合法的 Telegram HTML（含被產品程式吞掉例外的路徑）。"""
+    """At the end of each test, check that no invalid Telegram HTML was sent (including paths where product code swallows the exception)."""
     _html_violations.clear()
     yield
     assert not _html_violations, _html_violations
@@ -42,7 +42,8 @@ def test_resolve_local_file_path_translates_container_prefix(monkeypatch, tmp_pa
     )
     assert got == str(f)
 
-    # PTB get_file() 會把主機上不存在的絕對路徑包成完整 URL，也要能解析
+    # PTB get_file() wraps an absolute path missing on the host into a full URL; that
+    # must resolve too
     wrapped = (
         "http://localhost:8081/file/bottoken:AAA"
         "//var/lib/telegram-bot-api/token/documents/file_1.m4a"
@@ -51,7 +52,7 @@ def test_resolve_local_file_path_translates_container_prefix(monkeypatch, tmp_pa
 
 
 def test_resolve_local_file_path_raises_when_mapping_broken(monkeypatch, tmp_path):
-    """local mode 下映射到的檔案不存在 = 設定錯誤，應明確報錯而非 fallback。"""
+    """In local mode, a mapped file that does not exist is a configuration error: report it clearly instead of falling back."""
     import pytest
 
     config = AppConfig()
@@ -97,12 +98,12 @@ def test_cleanup_stale_temp_files(monkeypatch, tmp_path):
     au.cleanup_stale_temp_files(max_age_hours=24.0)
 
     assert not stale.exists()
-    assert fresh.exists()  # 週期清理不動未超齡檔案（可能正在處理中）
+    assert fresh.exists()  # periodic cleanup leaves files under the age limit alone (they may be in progress)
     assert other.exists()
 
 
 def test_cleanup_stale_temp_files_startup_removes_fresh(monkeypatch, tmp_path):
-    """啟動清理（0 小時門檻）：殘檔再新也清——單一實例下必為上一輪殘留。"""
+    """Startup cleanup (0-hour threshold): leftovers go however new they are; with a single instance they must be left from the last run."""
     import src.audio_utils as au
 
     monkeypatch.setattr(au.tempfile, "gettempdir", lambda: str(tmp_path))
@@ -130,18 +131,19 @@ _HTML_ENTITY = re.compile(r"&(lt|gt|amp|quot|#\d+|#x[0-9a-fA-F]+);")
 
 
 def _assert_telegram_html(text):
-    """bot 預設以 HTML 送出：只允許成對的 <b></b>，其他 < > 與不成實體的 & 會讓 Telegram 整則拒收。"""
+    """The bot sends HTML by default: only paired <b></b> is allowed; any other < > or an & that is not an entity makes Telegram reject the whole message."""
     depth = 0
     for tag in re.findall(r"</?b>", text):
         depth += 1 if tag == "<b>" else -1
-        assert depth in (0, 1), text  # 不巢狀、不先關後開
+        assert depth in (0, 1), text  # no nesting, no closing before opening
     assert depth == 0, text
     bare = text.replace("<b>", "").replace("</b>", "")
     assert "<" not in bare and ">" not in bare, text
     assert "&" not in _HTML_ENTITY.sub("", bare), text
 
 
-# 假訊息收到的不合法 HTML；進度編輯等路徑會吞掉例外，所以不能只在當下拋錯
+# Invalid HTML received by the fake messages; paths such as progress edits swallow
+# exceptions, so raising on the spot is not enough
 _html_violations = []
 
 
@@ -153,7 +155,7 @@ def _check_telegram_html(text):
 
 
 class _FakeSentMessage:
-    """reply_text 回傳的訊息物件，記錄後續 edit_text 內容。"""
+    """The message object returned by reply_text, recording later edit_text contents."""
 
     def __init__(self):
         self.edits = []
@@ -215,7 +217,7 @@ def _fake_context(args=None):
 
 
 # =====================================================
-# /stop 指令
+# /stop command
 # =====================================================
 
 def test_cmd_stop_without_jobs_reports_idle(monkeypatch):
@@ -229,7 +231,7 @@ def test_cmd_stop_without_jobs_reports_idle(monkeypatch):
 
 
 def test_cmd_stop_shows_keyboard_with_states(monkeypatch):
-    """按鈕逐件列出：隊首轉錄中、其餘排隊中，多件時多一顆全部停止。"""
+    """Buttons list each file: the head as transcribing, the rest as queued, plus a stop-all button when there are several."""
     e1 = tb._QueuedTranscription(display_name="a.m4a")
     e2 = tb._QueuedTranscription(display_name="b.m4a")
     monkeypatch.setattr(tb, "_config", AppConfig())
@@ -299,7 +301,7 @@ def test_stop_callback_rejects_unauthorized_user(monkeypatch):
 
 
 def test_stop_callback_stale_nonce_rejected(monkeypatch):
-    """重啟前殘留的舊按鈕（nonce 不符）：不得操作，提示重新 /stop。"""
+    """An old button left from before a restart (nonce mismatch): must not act, and asks for /stop again."""
     entry = tb._QueuedTranscription(display_name="a.m4a")
     monkeypatch.setattr(tb, "_config", AppConfig())
     monkeypatch.setattr(tb, "_transcription_queue", tb.deque([entry]))
@@ -312,14 +314,14 @@ def test_stop_callback_stale_nonce_rejected(monkeypatch):
 
 
 def test_stop_callback_all_respects_menu_generation(monkeypatch):
-    """舊選單的「全部停止」只取消選單產生當下的工作，不誤殺後續入列的。"""
+    """An old menu's "stop all" cancels only the jobs present when the menu was made, never ones queued later."""
     e1 = tb._QueuedTranscription(display_name="a.m4a")
     e2 = tb._QueuedTranscription(display_name="b.m4a")
-    e3 = tb._QueuedTranscription(display_name="later.m4a")  # 選單之後才入列
+    e3 = tb._QueuedTranscription(display_name="later.m4a")  # queued after the menu
     monkeypatch.setattr(tb, "_config", AppConfig())
     monkeypatch.setattr(tb, "_transcription_queue", tb.deque([e1, e2, e3]))
 
-    # 模擬選單在只有 e1、e2 時產生（max_seq = e2.seq）
+    # Simulate the menu being made when only e1 and e2 existed (max_seq = e2.seq)
     update = _fake_callback_update(f"stop:{tb._STOP_MENU_NONCE}:all:{e2.seq}")
     asyncio.run(tb.handle_stop_callback(update, _fake_context()))
 
@@ -375,7 +377,8 @@ def test_process_audio_cancel_after_last_poll_discards_result(
         )
 
         assert any("已取消" in e for e in update.message.sent[0].edits)
-        # _FakeMessage 沒有 reply_document：若誤走回傳路徑會直接 AttributeError
+        # _FakeMessage has no reply_document: taking the reply path by mistake raises
+        # AttributeError at once
         assert all(
             "轉錄完成" not in e for e in update.message.sent[0].edits
         )
@@ -386,7 +389,7 @@ def test_process_audio_cancel_after_last_poll_discards_result(
 def test_process_audio_cancelled_during_download_skips_transcription(
     monkeypatch, tmp_path
 ):
-    """下載期間被 /stop：不得進轉錄席位，回報「已取消」。"""
+    """/stop during the download: must not take the transcription slot; reports "已取消"."""
 
     class _File:
         file_path = None
@@ -394,7 +397,7 @@ def test_process_audio_cancelled_during_download_skips_transcription(
         async def download_to_drive(self, path):
             with open(path, "wb") as f:
                 f.write(b"audio")
-            # 模擬下載期間使用者按下 /stop（entry 已在佇列中）
+            # Simulate the user pressing /stop during the download (the entry is already queued)
             tb._transcription_queue[0].cancel_event.set()
 
     class _Bot:
@@ -437,7 +440,7 @@ def test_display_file_name_strips_paths_controls_and_truncates():
 
 
 def test_queue_notices_are_sent_in_fifo_position_order(monkeypatch):
-    """第一則 Telegram API 回覆很慢時，後面的 2/3 也不得搶先顯示。"""
+    """When the first Telegram API reply is slow, the later 2/3 must not show up first."""
 
     async def scenario():
         monkeypatch.setattr(tb, "_queue_notice_lock", asyncio.Lock())
@@ -487,7 +490,7 @@ def test_queue_notices_are_sent_in_fifo_position_order(monkeypatch):
 
 
 def test_transcription_queue_uses_receive_order_not_ready_order(monkeypatch):
-    """B/C 即使比 A 先完成下載，也必須按收到 update 的 A/B/C 順序轉錄。"""
+    """Even if B/C finish downloading before A, they must be transcribed in the A/B/C order their updates arrived."""
 
     class _StatusMessage:
         def __init__(self):
@@ -524,7 +527,7 @@ def test_transcription_queue_uses_receive_order_not_ready_order(monkeypatch):
                 entered[index].set()
                 await release[index].wait()
 
-        # 模擬 B/C 小檔先下載好、先抵達 slot。
+        # Simulate the small B/C files downloading first and reaching the slot first.
         tasks = [
             asyncio.create_task(run_one(1)),
             asyncio.create_task(run_one(2)),
@@ -559,7 +562,7 @@ def test_transcription_queue_uses_receive_order_not_ready_order(monkeypatch):
 
 
 def test_transcription_slot_notice_failure_still_processes_audio(monkeypatch):
-    """轉錄狀態 edit 失敗是非核心 UI 錯誤，不得丟棄已下載的音檔。"""
+    """A failed transcription status edit is a non-core UI error and must not discard the downloaded audio."""
 
     class _StatusMessage:
         async def edit_text(self, text):
@@ -587,7 +590,7 @@ def test_transcription_slot_notice_failure_still_processes_audio(monkeypatch):
 
 
 def test_failed_head_before_transcription_wakes_next_entry(monkeypatch):
-    """下載/格式檢查失敗的隊首移除後，後一件不可永久卡住。"""
+    """After a queue head whose download / format check failed is removed, the next one must not get stuck forever."""
     async def scenario():
         monkeypatch.setattr(tb, "_transcribe_lock", asyncio.Lock())
         monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
@@ -604,7 +607,7 @@ def test_failed_head_before_transcription_wakes_next_entry(monkeypatch):
 
 
 def test_transcription_slot_cancelled_while_waiting_removes_entry(monkeypatch):
-    """等待 FIFO 輪次時取消 handler，必須移除自己且不可阻塞後續。"""
+    """Cancelling the handler while it waits for its FIFO turn must remove itself and not block later ones."""
 
     class _StatusMessage:
         async def edit_text(self, text):
@@ -639,7 +642,7 @@ def test_transcription_slot_cancelled_while_waiting_removes_entry(monkeypatch):
 
 
 def test_process_audio_splits_processing_time_from_queue_wait(monkeypatch):
-    """處理時間從輪到這一件算；排隊只算檔案備妥後等轉錄鎖的時間，下載不算排隊。"""
+    """Processing time counts from this file's turn; queueing counts only the wait for the transcription lock after the file is ready, not the download."""
     from src.transcriber import TranscriptResult
 
     class _File:
@@ -650,9 +653,11 @@ def test_process_audio_splits_processing_time_from_queue_wait(monkeypatch):
                 f.write(b"audio")
 
     class _Bot:
-        # **kwargs：生產碼會帶 read_timeout 等 PTB 參數，假物件要照單全收
+        # **kwargs: production code passes PTB parameters such as read_timeout, and the
+        # fake must accept them all
         async def get_file(self, file_id, **kwargs):
-            # 大檔下載逾時修正的回歸防護：拿掉 read_timeout 這個測試要爆
+            # Regression guard for the large-file download timeout fix: this test must fail
+            # if read_timeout is removed
             assert kwargs.get("read_timeout") == 180
             return _File()
 
@@ -714,7 +719,7 @@ def test_process_audio_splits_processing_time_from_queue_wait(monkeypatch):
         )
         context = SimpleNamespace(bot=_Bot())
         first_entry, _ = tb._enqueue_transcription("first.m4a")
-        await tb._transcribe_lock.acquire()  # 模擬 first_entry 正在轉錄
+        await tb._transcribe_lock.acquire()  # simulates first_entry being transcribed
         process_task = asyncio.create_task(
             tb._process_audio(
                 update,
@@ -724,22 +729,24 @@ def test_process_audio_splits_processing_time_from_queue_wait(monkeypatch):
                 file_size=5,
             )
         )
-        # 等下載完成（帶真實 timeout：介面不符等回歸會讓下載永遠不發生，
-        # 這裡要明確失敗而非 100% CPU 永久空轉）
+        # Wait for the download to finish (with a real timeout: a regression such as an
+        # interface mismatch would keep the download from ever happening, and this must
+        # fail clearly rather than spin at 100% CPU forever)
         await asyncio.wait_for(downloaded.wait(), timeout=5)
 
         assert "前面還有 1 件" in update.message.replies[0]
-        clock[0] = 200.0  # 排隊等待 50 秒後才輪到
+        clock[0] = 200.0  # its turn comes after 50 seconds of queueing
         tb._transcribe_lock.release()
         tb._finish_queue_entry(first_entry)
         await process_task
 
         assert update.message.documents == ["meeting_逐字稿.txt"]
         assert update.message.sent.edits[0].startswith("🎙️ <b>轉錄中</b>　meeting.m4a")
-        # 處理時間從輪到它開始算（200 → 225.4）；排隊只算下載完到輪到（150 → 200），下載 100 → 150 不算
+        # Processing time counts from its turn (200 → 225.4); queueing counts only from
+        # download done to its turn (150 → 200), not the download (100 → 150)
         assert "⏱️ 處理時間：25 秒" in update.message.sent.edits[-1].splitlines()
         assert "⏳ 排隊：50 秒" in update.message.sent.edits[-1]
-        # 字數只算辨識文字，不含時間戳／語者標籤
+        # The character count covers only the recognized text, not timestamps / speaker labels
         assert "📝 字數：3 字" in update.message.sent.edits[-1]
         assert not tb._transcription_queue
 
@@ -747,7 +754,7 @@ def test_process_audio_splits_processing_time_from_queue_wait(monkeypatch):
 
 
 def test_cancelled_handler_keeps_gpu_slot_until_worker_finishes(monkeypatch):
-    """to_thread 無法被取消；handler 即使重複取消也要等 worker 結束才交棒。"""
+    """to_thread cannot be cancelled; even when the handler is cancelled repeatedly, it must wait for the worker to finish before handing over."""
     from src.transcriber import TranscriptResult
 
     class _StatusMessage:
@@ -797,7 +804,7 @@ def test_cancelled_handler_keeps_gpu_slot_until_worker_finishes(monkeypatch):
         await worker_started.wait()
         first.cancel()
         await asyncio.sleep(0)
-        first.cancel()  # 模擬 shutdown 的重複 cancellation
+        first.cancel()  # simulates shutdown's repeated cancellation
 
         second_entry, _ = tb._enqueue_transcription("second.m4a")
         second = asyncio.create_task(second_job())
@@ -823,7 +830,7 @@ def test_cancelled_handler_keeps_gpu_slot_until_worker_finishes(monkeypatch):
 
 
 def test_transcription_worker_error_propagates_without_leaking_task(monkeypatch):
-    """未取消時 worker 的原始錯誤要正常傳出，不能被 shield 吞掉。"""
+    """When not cancelled, the worker's original error must propagate normally, not be swallowed by the shield."""
     import pytest
 
     async def failing_to_thread(func, *args, **kwargs):
@@ -838,7 +845,7 @@ def test_transcription_worker_error_propagates_without_leaking_task(monkeypatch)
 
 
 def test_cancelled_handler_logs_late_worker_error(monkeypatch):
-    """handler 取消後 worker 才失敗時，仍要留下模型錯誤供診斷。"""
+    """When the worker fails after the handler is cancelled, the model error must still be logged for diagnosis."""
     import pytest
 
     class _Logger:
@@ -900,7 +907,7 @@ def test_probe_duration_returns_none_on_garbage_output(monkeypatch):
 
 
 def test_cmd_status_shows_active_file_and_waiting_count(monkeypatch):
-    """轉錄中要顯示目前檔名，並只把其餘 entry 算成等待件數。"""
+    """While transcribing, show the current file name and count only the other entries as waiting."""
     from src.modal_remote import RemoteGpuStatus
 
     async def immediate_to_thread(func, *args, **kwargs):
@@ -929,7 +936,7 @@ def test_cmd_status_shows_active_file_and_waiting_count(monkeypatch):
 
 
 def test_cmd_status_shows_head_file_during_download(monkeypatch):
-    """隊首尚在下載/檢查時要顯示準備中的檔名，而不是誤報閒置。"""
+    """While the queue head is still downloading / being checked, show the preparing file's name instead of wrongly reporting idle."""
     from src.modal_remote import RemoteGpuStatus
 
     async def immediate_to_thread(func, *args, **kwargs):
@@ -959,7 +966,7 @@ def test_cmd_status_shows_head_file_during_download(monkeypatch):
 
 
 def test_duration_limit_message_rejects_overlong():
-    """5 小時檔要被擋,訊息含實際時長與上限。"""
+    """A 5-hour file must be blocked, with the actual length and the limit in the message."""
     from src.config import AppConfig
     import src.telegram_bot as tb
 
@@ -971,14 +978,14 @@ def test_duration_limit_message_rejects_overlong():
 
 
 def test_duration_limit_message_passes_normal_and_unknown():
-    """1 小時放行;探測不到時長(None)也放行。"""
+    """1 hour passes; an unknown length (None) passes too."""
     from src.config import AppConfig
     import src.telegram_bot as tb
 
     config = AppConfig()
     assert tb._duration_limit_message("a", 3600.0, config) is None
     assert tb._duration_limit_message("a", None, config) is None
-    assert tb._duration_limit_message("a", 14400.0, config) is None  # 剛好等於上限
+    assert tb._duration_limit_message("a", 14400.0, config) is None  # exactly at the limit
 
 
 def test_duration_limit_message_respects_config(monkeypatch):
@@ -991,7 +998,7 @@ def test_duration_limit_message_respects_config(monkeypatch):
 
 
 def test_handlers_ignore_updates_without_message_or_user():
-    """channel_post 等非私訊 update(message/effective_user 為 None)不得炸例外。"""
+    """Non-private-message updates such as channel_post (message/effective_user is None) must not raise."""
     import src.telegram_bot as tb
 
     class _Upd:
@@ -999,11 +1006,11 @@ def test_handlers_ignore_updates_without_message_or_user():
         effective_user = None
 
     for handler in (tb.handle_voice, tb.handle_audio, tb.handle_document):
-        asyncio.run(handler(_Upd(), None))  # 不得拋 AttributeError
+        asyncio.run(handler(_Upd(), None))  # must not raise AttributeError
 
 
 def test_process_audio_reports_error_when_processing_msg_fails(monkeypatch):
-    """收件提示失敗時要回報錯誤，且不可留下堵住後續的 queue entry。"""
+    """When the receipt notice fails, report the error and leave no queue entry blocking later ones."""
     import src.telegram_bot as tb
     from src.config import AppConfig
 
@@ -1030,13 +1037,13 @@ def test_process_audio_reports_error_when_processing_msg_fails(monkeypatch):
         effective_user = _User()
 
     upd = _Upd()
-    asyncio.run(tb._process_audio(upd, None, "fid"))  # 不得往外拋
+    asyncio.run(tb._process_audio(upd, None, "fid"))  # must not raise
     assert any("❌" in r for r in upd.message.replies)
     assert not tb._transcription_queue
 
 
 def test_create_bot_registers_global_error_handler(monkeypatch):
-    """create_bot 必須註冊全域 error handler,漏網例外才會進自家日誌。"""
+    """create_bot must register a global error handler so uncaught exceptions reach our own log."""
     import src.telegram_bot as tb
     from src.config import AppConfig
 
@@ -1054,11 +1061,11 @@ def test_create_bot_registers_global_error_handler(monkeypatch):
 
 
 # =====================================================
-# 遠端引擎（Modal）：進度顯示、結束訊息互斥、關機取消、每日掃除
+# Remote engine (Modal): progress display, mutually exclusive end messages, shutdown cancel, daily sweep
 # =====================================================
 
 class _DocMessage(_FakeMessage):
-    """可接收逐字稿檔案的使用者訊息替身。"""
+    """Stand-in for the user's message that can receive the transcript file."""
 
     def __init__(self):
         super().__init__()
@@ -1071,7 +1078,7 @@ class _DocMessage(_FakeMessage):
 
 
 class _RemoteModel:
-    """有 transcribe_remote 的假遠端引擎（bot 只看這個屬性判斷是不是遠端）。"""
+    """A fake remote engine with transcribe_remote (the bot only checks this attribute to tell whether it is remote)."""
 
     def transcribe_remote(self, file_path, cancel_event=None, on_progress=None):
         raise AssertionError("bot 經 transcribe_file 分派，不直接呼叫")
@@ -1081,7 +1088,7 @@ def _run_audio(
     monkeypatch, model, fake_transcribe, after=None, message=None, config=None,
     file_name="a.m4a", probe=True,
 ):
-    """以真的 worker thread 跑一次 _process_audio，回傳使用者訊息替身。"""
+    """Run _process_audio once on a real worker thread and return the stand-in user message."""
 
     class _File:
         file_path = None
@@ -1118,7 +1125,7 @@ def _run_audio(
 
 
 def _send_stage(on_progress, text, **kwargs):
-    """從 worker thread 送出階段，並等 bot 排好的編輯完成（不靠計時）。"""
+    """Send a stage from the worker thread and wait for the edit the bot schedules to finish (no timing)."""
     future = on_progress(text, **kwargs)
     if future is not None:
         future.result(timeout=5)
@@ -1269,7 +1276,7 @@ def test_rerun_after_the_first_run_missed_conversion(monkeypatch):
 
 
 class _GatedMessage:
-    """處理中訊息替身：含 gated_text 的編輯要等 gate 才完成。"""
+    """Processing-message stand-in: edits containing gated_text finish only after the gate opens."""
 
     def __init__(self, gate, gated_text):
         self.gate, self.gated_text = gate, gated_text
@@ -1290,12 +1297,12 @@ def test_end_message_waits_for_in_flight_stage_edit_and_blocks_later_ones():
         await status.begin(enable_vocal_separation=True)
 
         in_flight = asyncio.create_task(status.stage("人聲分離"))
-        await asyncio.sleep(0)  # 階段編輯已拿到鎖、卡在 gate
+        await asyncio.sleep(0)  # the stage edit has the lock and is stuck at the gate
         ending = asyncio.create_task(status.finish("✅ 轉錄完成"))
         await asyncio.sleep(0)
         gate.set()
         await asyncio.gather(in_flight, ending)
-        await status.stage("語音辨識 第 2／2 段")  # 結束之後才到的階段
+        await status.stage("語音辨識 第 2／2 段")  # a stage that arrives after the end
 
         assert message.edits[-1] == "✅ 轉錄完成"
         assert not any("2／2" in e for e in message.edits)
@@ -1340,7 +1347,7 @@ def test_late_stage_never_overwrites_any_end_message(monkeypatch, ending, expect
 
 
 class _FlakyStageMessage(_FakeSentMessage):
-    """處理中訊息替身：階段編輯一律失敗（Telegram 暫時出錯），其他編輯正常。"""
+    """Processing-message stand-in: stage edits always fail (a transient Telegram error); other edits work."""
 
     async def edit_text(self, text):
         if "⏳ 人聲分離" in text:
@@ -1442,7 +1449,7 @@ def test_shutdown_sets_cancel_flag_before_waiting_for_worker(monkeypatch):
 
 
 class _UploadsBackend:
-    """只實作掃除會用到的 ModalBackend 介面。"""
+    """Implements only the ModalBackend interface the sweep uses."""
 
     def __init__(self):
         self.listing = []
@@ -1491,7 +1498,7 @@ def test_daily_cleanup_survives_remote_sweep_failure(monkeypatch):
 
 
 def test_application_stop_cancels_every_job_before_waiting_for_handlers(monkeypatch):
-    """PTB 的 stop() 會等處理中的 handler 自己結束（不取消）；取消必須在那之前。"""
+    """PTB's stop() waits for running handlers to end on their own (no cancel); cancelling must come before that."""
     from telegram.ext import Application
 
     app = tb.create_bot(model=object(), config=AppConfig(telegram_bot_token="123:abc"))
@@ -1511,7 +1518,7 @@ def test_application_stop_cancels_every_job_before_waiting_for_handlers(monkeypa
 
 
 def test_audio_arriving_after_shutdown_began_is_cancelled(monkeypatch):
-    """框架關機時仍會處理已收進 update_queue 的訊息；那些新工作也要直接標成取消。"""
+    """During shutdown the framework still handles messages already in update_queue; those new jobs must be marked cancelled at once."""
     from telegram.ext import Application
 
     app = tb.create_bot(model=object(), config=AppConfig(telegram_bot_token="123:abc"))
@@ -1519,7 +1526,7 @@ def test_audio_arriving_after_shutdown_began_is_cancelled(monkeypatch):
     seen = {}
 
     async def framework_stop(self):
-        entry, _ = tb._enqueue_transcription("late.m4a")  # 關機途中才派送的音訊
+        entry, _ = tb._enqueue_transcription("late.m4a")  # audio dispatched in the middle of shutdown
         seen["late_cancelled"] = entry.cancel_event.is_set()
 
     monkeypatch.setattr(Application, "stop", framework_stop)
@@ -1529,11 +1536,11 @@ def test_audio_arriving_after_shutdown_began_is_cancelled(monkeypatch):
     assert seen["late_cancelled"] is True
 
 
-# --- 批次 8：/status 的遠端 GPU 列 ---
+# --- Batch 8: remote GPU line in /status ---
 
 
 class _GpuStatusModel:
-    """有 remote_gpu_status 的假遠端模型；回傳固定狀態或拋出指定例外。"""
+    """A fake remote model with remote_gpu_status; returns a fixed status or raises the given exception."""
 
     active_job_id = None
 
@@ -1596,7 +1603,7 @@ def test_cmd_status_shows_remote_gpu_snapshot_with_age(monkeypatch):
     assert text.splitlines()[:3] == ["📊 <b>目前狀態</b>", "", "🤖 模型：MOSS"]
     assert "🖥️ GPU：NVIDIA L40S（12 秒前更新）" in text
     assert "2.0 / 45.0 GB" in text and "37%" in text and "41°C" in text
-    # RAM 也是跑這個音檔的那台（容器配置 16 GB），不是 bot 主機
+    # The RAM also belongs to the machine running this audio (16 GB container), not the bot host
     assert text.splitlines()[-1] == "💾 RAM：6.0 / 16.0 GB（38%）"
     assert "本機" not in text
     assert "雲端" not in text and "Modal" not in text and "視窗" not in text
@@ -1626,7 +1633,7 @@ def test_cmd_status_remote_gpu_fixed_texts(monkeypatch, kind, containers, expect
     text = _status_reply(monkeypatch, _GpuStatusModel(RemoteGpuStatus(kind, containers=containers)))
 
     assert expected in text.splitlines()
-    assert "💾" not in text  # 沒有在跑這個音檔的電腦，就沒有 RAM 可看
+    assert "💾" not in text  # no computer is running this audio, so there is no RAM to show
 
 
 def test_cmd_status_remote_gpu_query_failure_still_replies(monkeypatch):
@@ -1654,7 +1661,7 @@ def test_cmd_status_idle_has_no_queue_or_step_line(monkeypatch):
     assert "📚 排隊" not in text and "⏳ 步驟：" not in text
 
 
-# --- telegram-ui-polish：版型與 HTML ---
+# --- telegram-ui-polish: layout and HTML ---
 
 
 def test_create_bot_registers_no_model_handlers(monkeypatch):
@@ -1985,7 +1992,7 @@ def test_unauthorized_popup_is_plain_text(monkeypatch):
 
 
 def test_stage_time_is_taken_before_waiting_for_the_previous_edit(monkeypatch):
-    """前一筆 Telegram 編輯卡住時，後一個階段的時間仍記在它發生的那一刻。"""
+    """When the previous Telegram edit is stuck, the next stage's time is still recorded at the moment it happened."""
     clock = [0.0]
     monkeypatch.setattr(tb, "monotonic", lambda: clock[0])
 
@@ -1995,11 +2002,11 @@ def test_stage_time_is_taken_before_waiting_for_the_previous_edit(monkeypatch):
         status = tb._TranscriptionStatus(message, "a.m4a")
         await status.begin(enable_vocal_separation=False)
         first = asyncio.create_task(status.stage("上傳中（1 MB）"))
-        await asyncio.sleep(0)  # 第一筆編輯拿到鎖、卡在 gate
+        await asyncio.sleep(0)  # the first edit has the lock and is stuck at the gate
         clock[0] = 0.2
         second = asyncio.create_task(status.stage("等待 GPU 啟動"))
         await asyncio.sleep(0)
-        clock[0] = 3.0  # Telegram 回得很慢
+        clock[0] = 3.0  # Telegram replies very slowly
         gate.set()
         await asyncio.gather(first, second)
         return message.edits[-1]
@@ -2028,7 +2035,8 @@ def test_stage_time_is_taken_when_the_progress_callback_is_called(monkeypatch):
 
 
 def test_html_validator_rejects_stray_brackets():
-    # 測試輔助本身：確保它真的會擋，否則所有走過假訊息的測試都等於沒驗
+    # The test helper itself: make sure it really rejects, or every test that goes
+    # through the fake messages verifies nothing
     _assert_telegram_html("✅ <b>完成</b>　a&lt;b&gt;&amp;c")
     for bad in ("/model <名稱>", "a & b", "<i>x</i>", "✅ <b>完成", "</b>x<b>", "<b><b>x</b></b>"):
         with pytest.raises(AssertionError):

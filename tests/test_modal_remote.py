@@ -25,9 +25,9 @@ _MAX_TEST_POLLS = 10_000
 
 
 class _RunawayPolling(BaseException):
-    """輪詢次數失控：讓還沒實作停止條件的紅燈直接失敗，而不是卡住測試。
+    """Runaway polling: a failing test whose stop condition is not built yet fails at once instead of hanging.
 
-    繼承 BaseException，程式裡的 `except Exception` 攔不到。
+    It inherits BaseException, so the code's `except Exception` cannot catch it.
     """
 
 
@@ -42,7 +42,7 @@ class _FakeHandle:
             raise _RunawayPolling(f"輪詢超過 {_MAX_TEST_POLLS} 次仍未結束")
         script = self._backend.poll_script
         item = script.pop(0) if script else PENDING
-        if callable(item):  # 讓測試在某次輪詢時觸發動作（例如設取消旗標）
+        if callable(item):  # lets a test trigger an action at a given poll (setting the cancel flag, say)
             item = item()
         if isinstance(item, BaseException):
             raise item
@@ -57,9 +57,10 @@ class _FakeHandle:
 
 
 class _FakeBackend:
-    """實作 ModalBackend 介面的假後端；各行為可在測試中改寫。
+    """Fake backend implementing the ModalBackend interface; each behavior can be overridden in a test.
 
-    poll_script 依序是 PENDING／結果 dict／例外；用完後一律回報尚未完成。
+    poll_script holds PENDING / a result dict / an exception in turn; once it runs out it
+    always reports not done.
     progress_script holds what read_progress returns in turn (container progress
     entries); None once it runs out.
     """
@@ -128,7 +129,7 @@ class _FakeBackend:
 
 
 class _FakeClock:
-    """單調時鐘替身：sleep 依 step 推進（step=None 時推進傳入的秒數）。"""
+    """Monotonic clock stand-in: sleep advances by step (by the given seconds when step=None)."""
 
     def __init__(self, step=None):
         self.now = 1000.0
@@ -192,7 +193,7 @@ def _modal_config(**overrides):
     return config
 
 
-# --- 2.2 引擎註冊 ---
+# --- 2.2 Engine registration ---
 
 
 def test_load_model_returns_remote_engine_without_starting_processes(
@@ -213,7 +214,7 @@ def test_remote_engine_rejects_per_segment_transcribe(modal_credentials):
         model.transcribe("seg.wav")
 
 
-# --- 2.3 前置檢查 ---
+# --- 2.3 Preflight checks ---
 
 
 def test_missing_credentials_names_the_token_variable(monkeypatch, tmp_path):
@@ -260,7 +261,7 @@ def test_ready_backend_loads_and_checks_deployment_once(modal_credentials, no_su
     assert backend.verify_calls == 1
 
 
-# --- 4.1 上傳、job id、參數子集 ---
+# --- 4.1 Upload, job id, settings subset ---
 
 
 def test_upload_keeps_extension_and_submits_paths_not_bytes(modal_credentials, audio):
@@ -320,7 +321,7 @@ def _spied(engine):
     return engine
 
 
-# --- 4.2 輪詢到完成 ---
+# --- 4.2 Polling until done ---
 
 
 def test_polls_until_done_and_builds_transcript(modal_credentials, audio):
@@ -369,7 +370,7 @@ def test_gpu_name_only_goes_to_log(modal_credentials, audio):
     assert result == _engine(without_gpu).transcribe_remote(audio)
 
 
-# --- 4.3 結束清理 ---
+# --- 4.3 Cleanup at the end ---
 
 
 def test_success_removes_upload_dir_and_progress(modal_credentials, audio):
@@ -395,7 +396,7 @@ def test_cleanup_failure_keeps_result_and_warns(modal_credentials, audio):
     assert "volume unreachable" in engine._logger.text("WARNING")
 
 
-# --- 4.4 暫時性錯誤容忍、放棄前取消 ---
+# --- 4.4 Tolerating transient errors, cancelling before giving up ---
 
 
 def test_short_disconnects_are_retried(modal_credentials, audio):
@@ -418,7 +419,7 @@ def test_five_consecutive_poll_failures_cancel_then_fail(modal_credentials, audi
     assert backend.cancel_calls == 1
 
 
-# --- 4.5 遠端失敗與格式不符 ---
+# --- 4.5 Remote failures and format mismatches ---
 
 
 def test_remote_failure_is_not_retried(modal_credentials, audio):
@@ -442,7 +443,7 @@ def test_payload_without_segments_is_an_error(modal_credentials, audio):
         _engine(backend).transcribe_remote(audio)
 
 
-# --- 4.6 取消（/stop 與 Ctrl-C）---
+# --- 4.6 Cancelling (/stop and Ctrl-C) ---
 
 
 def test_stop_during_polling_cancels_remote_job(modal_credentials, audio):
@@ -505,7 +506,7 @@ def test_ctrl_c_cancels_remote_cleans_up_and_reraises(modal_credentials, audio):
     assert backend.cleared == [job_id]
 
 
-# --- 4.7 進度回報 ---
+# --- 4.7 Progress reports ---
 
 
 def _entry(stage, run="r1"):
@@ -522,7 +523,7 @@ def test_progress_reports_upload_wait_then_only_changed_stages(modal_credentials
         audio, on_progress=lambda text, run=None: stages.append((text, run))
     )
 
-    assert stages[0] == ("上傳中（1 KB）", None)  # 300 bytes：不到 1 MB 用 KB，無條件進位
+    assert stages[0] == ("上傳中（1 KB）", None)  # 300 bytes: under 1 MB uses KB, always rounded up
     assert stages[1] == ("等待 GPU 啟動", None)
     # Container stages carry their run, so the bot can tell a rerun
     assert stages[2:] == [("人聲分離", "r1"), ("語音辨識 第 1／8 段", "r1")]
@@ -698,12 +699,12 @@ def test_failing_progress_callback_does_not_affect_transcription(modal_credentia
     assert result.text == "你好Hi"
 
 
-# --- 4.8 本機總時限、取消失敗的記錄 ---
+# --- 4.8 Local deadline, logging failed cancels ---
 
 
 def test_short_file_times_out_at_twenty_minutes(modal_credentials, audio):
     backend = _FakeBackend()
-    clock = _FakeClock(step=601)  # 第三次輪詢時已過 1202 秒
+    clock = _FakeClock(step=601)  # 1202 seconds have passed by the third poll
 
     with pytest.raises(RuntimeError, match="timed out") as err:
         _engine(backend, clock=clock, duration=600.0).transcribe_remote(audio)
@@ -715,7 +716,7 @@ def test_short_file_times_out_at_twenty_minutes(modal_credentials, audio):
 def test_long_file_gets_half_its_duration(modal_credentials, audio):
     backend = _FakeBackend()
     backend.poll_script = [PENDING, PENDING, _two_segments()]
-    clock = _FakeClock(step=1000)  # 第三次輪詢在提交後 2000 秒，時限 2079 秒
+    clock = _FakeClock(step=1000)  # the third poll is 2000 seconds after submission; the deadline is 2079 seconds
 
     result = _engine(backend, clock=clock, duration=4158.0).transcribe_remote(audio)
 
@@ -745,7 +746,7 @@ def test_failed_cancel_on_timeout_logs_call_id(modal_credentials, audio):
     assert "fc-123" in engine._logger.text("ERROR")
 
 
-# --- 4.9 殘留上傳檔掃除 ---
+# --- 4.9 Sweeping leftover uploads ---
 
 _NOW = 1_800_000_000.0
 _HOUR = 3600.0
@@ -791,11 +792,11 @@ def test_sweep_failure_does_not_block_loading(modal_credentials):
     _engine(backend)
 
 
-# --- 4.10 真實 ModalBackend（假 modal 模組）---
+# --- 4.10 Real ModalBackend (fake modal module) ---
 
 
 class _FakeModalSDK:
-    """模仿 modal 1.6.2 的最小子集；所有呼叫依序記進 events。"""
+    """A minimal subset mimicking modal 1.6.2; every call is recorded in events, in order."""
 
     def __init__(self):
         import types
@@ -816,7 +817,7 @@ class _FakeModalSDK:
         class AuthError(Exception):
             pass
 
-        class FunctionTimeoutError(Exception):  # 與真的一樣：不是內建 TimeoutError 的子類別
+        class FunctionTimeoutError(Exception):  # like the real one: not a subclass of the built-in TimeoutError
             pass
 
         class OutputExpiredError(Exception):
@@ -1073,7 +1074,7 @@ def test_backend_removes_upload_recursively_and_lists_entries(fake_modal):
     assert backend.list_uploads() == [("abc", 123.0)]
 
 
-# --- 第 1 輪審查：查長度、Ctrl-C、順序、回傳格式 ---
+# --- Review round 1: length check, Ctrl-C, order, result format ---
 
 
 def test_stop_while_probing_duration_does_not_submit(modal_credentials, audio):
@@ -1085,7 +1086,7 @@ def test_stop_while_probing_duration_does_not_submit(modal_credentials, audio):
     backend = _FakeBackend()
 
     def probe_and_stop(path):
-        cancel.set()  # ffprobe 最多可跑 30 秒，期間使用者按 /stop
+        cancel.set()  # ffprobe can run up to 30 seconds, during which the user presses /stop
         return 600.0
 
     engine = _engine(backend, probe_duration=probe_and_stop)
@@ -1145,11 +1146,11 @@ def test_malformed_segments_are_a_format_error_not_silence(modal_credentials, au
         _engine(backend).transcribe_remote(audio)
 
 
-# --- 第 1 輪審查：Modal SDK 呼叫卡住時的上限（使用者決定：每次 30 秒、讀進度 10 秒）---
+# --- Review round 1: limits when a Modal SDK call hangs (user's decision: 30 seconds per call, 10 seconds to read progress) ---
 
 
 def _watchdog(fn, seconds=10):
-    """在背景執行緒跑 fn；超過 seconds 還沒結束就判定卡住。回傳 (結果, 例外)。"""
+    """Run fn on a background thread; if it has not finished after seconds, treat it as stuck. Returns (result, exception)."""
     import threading
 
     box = {}
@@ -1157,7 +1158,7 @@ def _watchdog(fn, seconds=10):
     def run():
         try:
             box["value"] = fn()
-        except BaseException as exc:  # noqa: BLE001 — 測試要看到任何結束方式
+        except BaseException as exc:  # noqa: BLE001 — the test must see every way it can end
             box["error"] = exc
 
     worker = threading.Thread(target=run, daemon=True)
@@ -1170,7 +1171,7 @@ def _watchdog(fn, seconds=10):
 
 @pytest.fixture
 def stuck():
-    """一個不會自己放行的閘門；測試結束時放行，讓卡住的假呼叫收尾。"""
+    """A gate that never opens by itself; it opens when the test ends so stuck fake calls can finish."""
     import threading
 
     gate = threading.Event()
@@ -1253,9 +1254,9 @@ def test_ctrl_c_while_submitting_cancels_the_job_once_it_is_accepted(modal_crede
     original_spawn = backend.spawn
 
     def spawn_interrupted_mid_flight(**kwargs):
-        handle = original_spawn(**kwargs)  # 雲端已接受工作
-        _thread.interrupt_main()  # 使用者在提交途中按 Ctrl-C
-        time.sleep(0.3)  # 回傳 handle 之前
+        handle = original_spawn(**kwargs)  # the cloud has accepted the job
+        _thread.interrupt_main()  # the user presses Ctrl-C during submission
+        time.sleep(0.3)  # before the handle is returned
         return handle
 
     backend.spawn = spawn_interrupted_mid_flight
@@ -1276,7 +1277,7 @@ def test_stuck_deployment_check_is_reported_as_a_connection_problem(modal_creden
     assert isinstance(error, RuntimeError) and "connect" in str(error)
 
 
-# --- 第 2 輪審查：提交逾時後晚到的 handle ---
+# --- Review round 2: a handle arriving late after the submit timeout ---
 
 
 def test_submit_timeout_cancels_the_job_when_its_handle_arrives_late(modal_credentials, audio, stuck):
@@ -1286,8 +1287,8 @@ def test_submit_timeout_cancels_the_job_when_its_handle_arrives_late(modal_crede
     original_spawn = backend.spawn
 
     def slow_spawn(**kwargs):
-        handle = original_spawn(**kwargs)  # 雲端已接受
-        stuck.wait()  # handle 卡在回程
+        handle = original_spawn(**kwargs)  # the cloud has accepted it
+        stuck.wait()  # the handle is stuck on the way back
         return handle
 
     backend.spawn = slow_spawn
@@ -1296,15 +1297,15 @@ def test_submit_timeout_cancels_the_job_when_its_handle_arrives_late(modal_crede
     _, error = _watchdog(lambda: engine.transcribe_remote(audio))
 
     assert isinstance(error, RuntimeError) and "connect" in str(error)
-    assert backend.cancel_calls == 0  # 本機已放棄，handle 還沒回來
-    stuck.set()  # handle 遲到
+    assert backend.cancel_calls == 0  # the host has given up and the handle is not back yet
+    stuck.set()  # the handle arrives late
     deadline = time.monotonic() + 5
     while backend.cancel_calls == 0 and time.monotonic() < deadline:
         time.sleep(0.01)
     assert backend.cancel_calls == 1
 
 
-# --- 第 3 輪審查：提交途中連按兩次 Ctrl-C ---
+# --- Review round 3: Ctrl-C pressed twice during submission ---
 
 
 def test_second_ctrl_c_while_waiting_for_submission_still_cancels_late_handle(modal_credentials, audio, stuck):
@@ -1317,7 +1318,7 @@ def test_second_ctrl_c_while_waiting_for_submission_still_cancels_late_handle(mo
     original_spawn = backend.spawn
 
     def slow_spawn(**kwargs):
-        handle = original_spawn(**kwargs)  # 雲端已接受，handle 卡在回程
+        handle = original_spawn(**kwargs)  # the cloud has accepted it; the handle is stuck on the way back
         stuck.wait()
         return handle
 
@@ -1325,11 +1326,11 @@ def test_second_ctrl_c_while_waiting_for_submission_still_cancels_late_handle(mo
 
     def press_ctrl_c_twice():
         time.sleep(0.3)
-        os.kill(os.getpid(), signal.SIGINT)  # 第一次：主執行緒在等提交
+        os.kill(os.getpid(), signal.SIGINT)  # first: the main thread is waiting for the submission
         time.sleep(0.3)
-        os.kill(os.getpid(), signal.SIGINT)  # 第二次：主執行緒在補救等待
+        os.kill(os.getpid(), signal.SIGINT)  # second: the main thread is in the recovery wait
         time.sleep(0.3)
-        stuck.set()  # handle 晚到
+        stuck.set()  # the handle arrives late
 
     threading.Thread(target=press_ctrl_c_twice, daemon=True).start()
 
@@ -1342,7 +1343,7 @@ def test_second_ctrl_c_while_waiting_for_submission_still_cancels_late_handle(mo
     assert backend.cancel_calls == 1
 
 
-# --- 批次 8：/status 的 GPU 狀態 ---
+# --- Batch 8: GPU status in /status ---
 
 
 def test_gpu_status_counts_upload_and_cleanup_as_in_progress(modal_credentials, audio):
