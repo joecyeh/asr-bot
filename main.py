@@ -1,9 +1,9 @@
 """
-ASR Bot — 應用程式入口。
+ASR Bot — application entry point.
 
-支援兩種模式：
-  1. CLI 模式：python3 main.py --input 音檔.m4a [--output 逐字稿.txt]
-  2. Telegram Bot 模式：python3 main.py --bot
+Two modes:
+  1. CLI mode: python3 main.py --input audio.m4a [--output transcript.txt]
+  2. Telegram Bot mode: python3 main.py --bot
 """
 
 import argparse
@@ -17,16 +17,18 @@ from src.asr_model import load_model
 from src.transcriber import transcribe_file
 
 
-# CLI 原子寫入的專屬子目錄:App 自有命名空間 = 所有權明確,
-# 清理絕不觸碰使用者輸出目錄裡任何長得像的檔案
+# Dedicated subdirectory for the CLI's atomic writes: a namespace the app owns, so
+# cleanup never touches look-alike files in the user's output directory
 _CLI_TMP_DIRNAME = ".asr_bot_tmp"
 
 
 def _cleanup_stale_cli_tmp(out_dir: str, max_age_hours: float = 24.0) -> None:
     """
-    清輸出目錄下 App 專屬子目錄裡的超齡殘檔（SIGKILL/斷電時 finally 沒機會跑）。
+    Remove stale leftovers from the app's subdirectory in the output directory
+    (after a SIGKILL or power loss the finally block never ran).
 
-    cleanup_stale_temp_files 只掃系統暫存目錄,涵蓋不到使用者指定的輸出目錄。
+    cleanup_stale_temp_files only sweeps the system temp directory, not the
+    output directory the user chose.
     """
     import glob
     import time
@@ -42,22 +44,24 @@ def _cleanup_stale_cli_tmp(out_dir: str, max_age_hours: float = 24.0) -> None:
         except OSError:
             pass
     try:
-        os.rmdir(tmp_dir)  # 空了就收;還有活檔會 OSError,保留
+        os.rmdir(tmp_dir)  # remove it once empty; live files raise OSError and it stays
     except OSError:
         pass
 
 
 def run_cli(args):
-    """CLI 模式：直接轉錄音檔。"""
+    """CLI mode: transcribe the audio file directly."""
     config = load_config()
     logger = get_logger("cli", config.log_level)
 
-    # 回收先前 crash 殘留的暫存檔（24 小時門檻，避免誤刪並行 bot 的處理中檔案）
+    # Reclaim temp files left by an earlier crash (24-hour threshold, so files that a
+    # bot running at the same time is still processing are not deleted)
     cleanup_stale_temp_files()
 
     logger.info(f"輸入音檔：{args.input}")
 
-    # 轉錄前先驗證輸入輸出路徑，避免長錄音轉完才發現寫不進去
+    # Check the input and output paths before transcribing, so a long recording does
+    # not finish only to find the output cannot be written
     if not os.path.isfile(args.input):
         logger.error(f"找不到輸入音檔：{args.input}")
         sys.exit(1)
@@ -70,26 +74,27 @@ def run_cli(args):
         if not os.path.isdir(output_dir):
             logger.error(f"輸出目錄不存在：{output_dir}")
             sys.exit(1)
-        # 上次 CLI 被硬殺時留在輸出目錄的原子寫入暫存檔
+        # Atomic-write temp files left in the output directory when the CLI was killed
         _cleanup_stale_cli_tmp(output_dir)
 
-    # 載入模型
+    # Load the model
     logger.info(f"ASR 引擎：{config.asr_engine}")
     logger.info("Setting up the remote engine and checking the GPU container deployment...")
     model = load_model(config)
 
-    # 轉錄
+    # Transcribe
     result = transcribe_file(model, args.input, config)
 
     if not result.text.strip() and not (result.formatted_text or "").strip():
         logger.warning("未偵測到語音內容")
         sys.exit(1)
 
-    # 準備輸出文字
+    # Prepare the output text
     output_text = result.formatted_text or result.text
 
-    # 輸出：先寫同目錄暫存檔、成功才換名——寫到一半失敗或被殺
-    # 不會留下看似完整的半份逐字稿，既有舊檔也不會被清空
+    # Output: write a temp file in the same directory and rename it only on success,
+    # so a failure or kill mid-write leaves no half transcript that looks complete,
+    # and an existing file is not emptied
     if args.output:
         import tempfile
 
@@ -108,7 +113,7 @@ def run_cli(args):
             tmp_out = None
             logger.info(f"逐字稿已儲存至：{args.output}（{len(output_text)} 字）")
         except OSError as e:
-            # 寫檔失敗時改輸出到終端，保住轉錄結果
+            # If writing fails, print to the terminal instead so the transcript is kept
             logger.error(f"寫入 {args.output} 失敗（{e}），改輸出到終端：")
             write_console_text(output_text)
             sys.exit(1)
@@ -117,7 +122,7 @@ def run_cli(args):
                 os.remove(tmp_out)
             if tmp_dir:
                 try:
-                    os.rmdir(tmp_dir)  # 空了就收
+                    os.rmdir(tmp_dir)  # remove it once empty
                 except OSError:
                     pass
     else:
@@ -125,7 +130,7 @@ def run_cli(args):
 
 
 def run_bot():
-    """Telegram Bot 模式。"""
+    """Telegram Bot mode."""
     from src.telegram_bot import create_bot
 
     config = load_config()
@@ -135,12 +140,12 @@ def run_bot():
     logger.info("ASR Bot 啟動中...")
     logger.info("=" * 50)
 
-    # 檢查 Telegram Token
+    # Check the Telegram token
     if not config.telegram_bot_token or config.telegram_bot_token == "your-telegram-bot-token-here":
         logger.error("錯誤：請在 .env 檔案中設定有效的 TELEGRAM_BOT_TOKEN")
         sys.exit(1)
 
-    # 顯示設定
+    # Show the settings
     engine_desc = {
         "modal": "MOSS-Transcribe-Diarize on a Modal GPU (modal_app.py)",
     }.get(config.asr_engine.lower(), "")
@@ -150,11 +155,11 @@ def run_bot():
     )
     logger.info(f"啟用時間戳記：{config.enable_timestamps}")
 
-    # 載入模型
+    # Load the model
     logger.info("Setting up the remote engine and checking the GPU container deployment...")
     model = load_model(config)
 
-    # 啟動 Bot
+    # Start the bot
     logger.info("正在啟動 Telegram Bot...")
     app = create_bot(model, config)
     del model
