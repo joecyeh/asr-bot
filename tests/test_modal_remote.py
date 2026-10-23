@@ -1353,11 +1353,11 @@ def test_gpu_status_counts_upload_and_cleanup_as_in_progress(modal_credentials, 
     upload, remove = backend.upload, backend.remove_upload
 
     def upload_and_query(*args):
-        seen.append(engine.remote_gpu_status())
+        seen.append(engine.remote_gpu_status(engine.active_job_id))
         upload(*args)
 
     def remove_and_query(path):
-        seen.append(engine.remote_gpu_status())
+        seen.append(engine.remote_gpu_status(engine.active_job_id))
         remove(path)
 
     backend.upload, backend.remove_upload = upload_and_query, remove_and_query
@@ -1377,14 +1377,14 @@ def test_gpu_status_after_job_reports_containers_without_reading_snapshot(
     engine.transcribe_remote(audio)
     backend.snapshot_reads.clear()
 
-    status = engine.remote_gpu_status()
+    status = engine.remote_gpu_status(engine.active_job_id)
 
     assert (status.kind, status.containers) == ("idle", 1)
     assert backend.snapshot_reads == []
 
 
 def test_gpu_status_without_any_job_reports_no_containers(modal_credentials):
-    status = _engine(_FakeBackend()).remote_gpu_status()
+    status = _engine(_FakeBackend()).remote_gpu_status(None)
 
     assert (status.kind, status.containers) == ("idle", 0)
 
@@ -1401,7 +1401,7 @@ def test_gpu_status_snapshot_age_uses_wall_clock_not_monotonic(modal_credentials
             "csv": "NVIDIA L40S, 2048, 46068, 37, 41",
             "at": 1_700_000_000,
         }
-        seen.append(engine.remote_gpu_status())
+        seen.append(engine.remote_gpu_status(engine.active_job_id))
         return _FakeHandle(backend)
 
     backend.spawn = spawn_then_query
@@ -1420,7 +1420,7 @@ def test_gpu_status_snapshot_from_the_future_counts_as_zero_seconds(modal_creden
 
     def spawn_then_query(**kwargs):
         backend.gpu_snapshots[kwargs["job_id"]] = {"csv": "x, 1, 2, 3, 4", "at": 1_700_000_002}
-        seen.append(engine.remote_gpu_status())
+        seen.append(engine.remote_gpu_status(engine.active_job_id))
         return _FakeHandle(backend)
 
     backend.spawn = spawn_then_query
@@ -1435,7 +1435,7 @@ def test_stuck_gpu_status_query_times_out(modal_credentials, stuck):
     backend.container_count = lambda: stuck.wait()
     engine = _bounded_engine(backend)
 
-    _, error = _watchdog(engine.remote_gpu_status)
+    _, error = _watchdog(lambda: engine.remote_gpu_status(None))
 
     assert isinstance(error, RemoteCallTimeout)
 
@@ -1445,7 +1445,7 @@ def test_gpu_status_query_failure_is_raised(modal_credentials):
     backend.container_error = ConnectionError("modal down")
 
     with pytest.raises(ConnectionError):
-        _engine(backend).remote_gpu_status()
+        _engine(backend).remote_gpu_status(None)
 
 
 def test_upload_size_switches_to_mb_when_kb_would_reach_1024():
@@ -1470,9 +1470,9 @@ def test_gpu_status_snapshot_carries_container_ram(modal_credentials, audio):
 
     def spawn_then_query(**kwargs):
         backend.gpu_snapshots[kwargs["job_id"]] = {"csv": "x, 1, 2, 3, 4", "at": 1_700_000_000, "ram_used_mb": 6144}
-        seen.append(engine.remote_gpu_status())
+        seen.append(engine.remote_gpu_status(engine.active_job_id))
         backend.gpu_snapshots[kwargs["job_id"]] = {"csv": "x, 1, 2, 3, 4", "at": 1_700_000_000}
-        seen.append(engine.remote_gpu_status())
+        seen.append(engine.remote_gpu_status(engine.active_job_id))
         return _FakeHandle(backend)
 
     backend.spawn = spawn_then_query

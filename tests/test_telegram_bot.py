@@ -1535,10 +1535,12 @@ def test_audio_arriving_after_shutdown_began_is_cancelled(monkeypatch):
 class _GpuStatusModel:
     """有 remote_gpu_status 的假遠端模型；回傳固定狀態或拋出指定例外。"""
 
+    active_job_id = None
+
     def __init__(self, status=None, error=None):
         self._status, self._error = status, error
 
-    def remote_gpu_status(self):
+    def remote_gpu_status(self, job_id):
         if self._error is not None:
             raise self._error
         return self._status
@@ -1883,6 +1885,51 @@ def test_cmd_status_keeps_the_last_step_between_steps(monkeypatch):
     lines = _status_in_slot(monkeypatch, ["轉檔"])
     assert lines[4] == "⏳ 步驟：轉檔"
     assert not any("完成" in line or "等待中" in line for line in lines)
+
+
+def test_cmd_status_switch_during_gpu_query_keeps_the_queried_file(monkeypatch):
+    """a.ogg finishes and b.ogg takes the slot while the GPU query for a.ogg's job is pending."""
+    import threading
+
+    from src.modal_remote import RemoteTranscriber
+
+    entered, release = threading.Event(), threading.Event()
+
+    class _SnapshotBackend(_UploadsBackend):
+        def read_gpu_snapshot(self, job_id):
+            assert job_id == "job-a"
+            entered.set()
+            release.wait(5)
+            return {"csv": "NVIDIA L40S, 2048, 46068, 37, 41", "at": 100, "ram_used_mb": 6144}
+
+    monkeypatch.setenv("MODAL_TOKEN_ID", "ak-test")
+    monkeypatch.setenv("MODAL_TOKEN_SECRET", "as-test")
+    engine = RemoteTranscriber(
+        AppConfig(asr_engine="modal"), backend=_SnapshotBackend(), wall_clock=lambda: 112
+    )
+    engine._active_job_id = "job-a"
+    monkeypatch.setattr(tb, "_config", AppConfig())
+    monkeypatch.setattr(tb, "_model", engine)
+    monkeypatch.setattr(tb, "_active_transcription_name", "a.ogg")
+    monkeypatch.setattr(tb, "_active_status", None)
+    monkeypatch.setattr(tb, "_transcription_queue", tb.deque([tb._QueuedTranscription("a.ogg")]))
+    update = _fake_update()
+
+    async def scenario():
+        task = asyncio.create_task(tb.cmd_status(update, None))
+        assert await asyncio.to_thread(entered.wait, 5)
+        engine._active_job_id = "job-b"
+        tb._active_transcription_name = "b.ogg"
+        tb._transcription_queue = tb.deque([tb._QueuedTranscription("b.ogg")])
+        release.set()
+        await task
+
+    asyncio.run(scenario())
+
+    text = update.message.replies[-1]
+    assert "🔴 轉錄中：a.ogg" in text.splitlines()
+    assert "b.ogg" not in text
+    assert "🖥️ GPU：NVIDIA L40S（12 秒前更新）" in text
 
 
 def test_stop_menu_title(monkeypatch):
