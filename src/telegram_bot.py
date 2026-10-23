@@ -421,7 +421,7 @@ def _remote_gpu_status_text(query) -> str:
     if status.kind == "starting":
         return "🖥️ GPU：啟動中"
     if status.containers:
-        return f"🖥️ GPU：待命中（閒置 {SCALEDOWN_WINDOW_SEC // 60} 分鐘後自動關機）"
+        return f"🖥️ GPU：閒置中（滿 {SCALEDOWN_WINDOW_SEC // 60} 分鐘自動關機）"
     return "🖥️ GPU：未開機（不計費）"
 
 

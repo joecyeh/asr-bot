@@ -265,8 +265,8 @@ and polls for the result; the steps above run there.
   The GPU block below shows the GPU model, VRAM, utilisation and temperature
   plus the container's RAM (used vs. the 16 GB it is allocated; refreshed every
   15 seconds, with an "updated N seconds ago" note); right after submission it
-  shows "starting"; when idle it shows "standing by (shuts down after 2 idle
-  minutes)" or "off (not billed)" depending on whether a container is still
+  shows "starting"; when idle it shows "idle (shuts down after 2 minutes)" or
+  "off (not billed)" depending on whether a container is still
   up; none of these states shows a RAM line.
 - **Cleanup**: uploads are deleted when a job ends; leftovers from a killed bot
   are swept at startup and by the daily cleanup once older than 24 hours.
