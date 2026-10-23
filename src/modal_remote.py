@@ -433,14 +433,20 @@ class RemoteTranscriber(ASRModelBase):
             self._cleanup_job(job_id)
             self._active_job_id = None
 
-    def remote_gpu_status(self) -> RemoteGpuStatus:
+    @property
+    def active_job_id(self) -> Optional[str]:
+        """The job in flight, or None; /status reads it together with its state lines."""
+        return self._active_job_id
+
+    def remote_gpu_status(self, job_id: Optional[str]) -> RemoteGpuStatus:
         """
         給 bot /status 的 GPU 狀態；後端失敗或逾時原樣拋出。
 
         快照的 at 是容器的 Unix 時間，距今秒數要用 wall clock 算（單調時鐘只給時限用）。
+
+        job_id is the active_job_id the caller read with the file it shows; the job
+        in flight may have changed since, so it is not read again here.
         """
-        # 只讀一次：轉錄執行緒隨時可能清掉或換件
-        job_id = self._active_job_id
         if job_id is not None:
             snapshot = self._sdk(
                 lambda: self._backend.read_gpu_snapshot(job_id), self._progress_timeout_sec
