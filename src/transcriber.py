@@ -9,10 +9,9 @@ from dataclasses import dataclass
 import time
 from typing import Optional
 
-from .asr_base import ASRModelBase, ASRResult, ASRSegment
+from .asr_base import ASRModelBase, ASRSegment
 from .audio_utils import convert_to_wav, cleanup_temp_files
 from .config import AppConfig
-from .diarization import SpeakerSegment, run_diarization
 from .logger import get_logger
 
 
@@ -141,13 +140,6 @@ def _join_texts(parts: list) -> str:
     return merged
 
 
-# 兩次嘗試皆無結果時，逐字稿保留的標記（不靜默吞掉小聲段）。
-# 短於 _MARK_MIN_DURATION_SEC 的空白段不標記——語者換手縫隙的微段
-# 本來就常無語音，逐一標記只會洗版
-_UNRECOGNIZED_MARK = "[低音量，無法辨識]"
-_MARK_MIN_DURATION_SEC = 1.0
-
-
 def _detect_speech(wav_path: str, config: AppConfig) -> list:
     """以正式 VAD 參數偵測語音段落（品質檢查與下游轉錄共用同一份結果）。"""
     from .vad import detect_speech_segments
@@ -183,158 +175,6 @@ def _separation_catastrophic(mix_cov: float, orig_cov: float, logger) -> bool:
     return catastrophic
 
 
-def _attempt_segment(
-    model,
-    wav_path: str,
-    config: AppConfig,
-    start_sec: float,
-    end_sec: float,
-    pre_pad_sec: float,
-    post_pad_sec: float,
-    normalize: bool = False,
-):
-    """擷取段落並轉錄一次（暫存檔用完即刪）。回傳 ASRResult 或 None。"""
-    from .vad import extract_segment
-
-    seg_wav = extract_segment(
-        wav_path,
-        start_sec,
-        end_sec,
-        pre_pad_sec=pre_pad_sec,
-        post_pad_sec=post_pad_sec,
-        normalize=normalize,
-    )
-    offset_sec = max(0.0, start_sec - pre_pad_sec)
-    try:
-        return _transcribe_single(model, seg_wav, config, offset_sec=offset_sec)
-    finally:
-        cleanup_temp_files(seg_wav)
-
-
-def _drop_hallucination(result, logger, label: str):
-    """幻覺迴圈段落捨棄並記 log；正常結果原樣返回。"""
-    if result and result.text.strip() and _is_hallucination_loop(result.text):
-        logger.warning(f"{label} 疑似幻覺迴圈，已捨棄：{result.text[:30]}…")
-        return None
-    return result
-
-
-def _transcribe_segment_with_retry(
-    model,
-    wav_path: str,
-    config: AppConfig,
-    segments: list,
-    index: int,
-    base_pad_sec: float,
-    logger,
-    label: str,
-    fallback_wav: str | None = None,
-):
-    """
-    轉錄單一段落；空白或幻覺時重試一次。
-
-    重試策略：
-    - 人聲分離開啟（fallback_wav = 原音）：改用原音同時間區段——
-      分離造成的資訊遺失，放大已劣化的 stem 救不回來
-    - 未分離：同音訊「峰值增益 + 加寬 padding」，補救絕對音量過低
-
-    回傳 ASRResult 或 None（兩次皆無結果，呼叫端應以 _UNRECOGNIZED_MARK 標記）。
-    """
-    seg = segments[index]
-
-    pre_pad, post_pad = _compute_segment_padding(index, segments, base_pad_sec)
-    result = _attempt_segment(
-        model, wav_path, config, seg.start_sec, seg.end_sec, pre_pad, post_pad
-    )
-    result = _drop_hallucination(result, logger, label)
-    if result and result.text.strip():
-        return result
-
-    retry_source = fallback_wav or wav_path
-    retry_label = "原音重試" if fallback_wav else "增益重試"
-    wide_pre, wide_post = _compute_segment_padding(index, segments, base_pad_sec * 2)
-    result = _attempt_segment(
-        model, retry_source, config,
-        seg.start_sec, seg.end_sec, wide_pre, wide_post, normalize=True,
-    )
-    result = _drop_hallucination(result, logger, f"{label}（{retry_label}）")
-    if result and result.text.strip():
-        logger.info(f"{label} {retry_label}成功")
-        return result
-    return None
-
-
-def _compute_segment_padding(
-    index: int,
-    segments: list,
-    pad_sec: float,
-) -> tuple[float, float]:
-    """
-    依相鄰段落間距收斂前後 padding。
-
-    每側 padding 取「與相鄰段落間距的一半」與 pad_sec 的較小值，
-    避免 padding 伸進相鄰段落造成交界處重複辨識（語者路徑還會造成語者錯標）。
-    首段起點與末段終點不受相鄰段落限制，直接使用 pad_sec。
-    """
-    seg = segments[index]
-    prev_gap_sec = (
-        seg.start_sec
-        if index == 0
-        else max(0.0, seg.start_sec - segments[index - 1].end_sec)
-    )
-    next_gap_sec = (
-        max(0.0, segments[index + 1].start_sec - seg.end_sec)
-        if index < len(segments) - 1
-        else pad_sec * 2
-    )
-    pre_pad_sec = min(pad_sec, prev_gap_sec / 2 if index > 0 else pad_sec)
-    post_pad_sec = min(pad_sec, next_gap_sec / 2 if index < len(segments) - 1 else pad_sec)
-    return pre_pad_sec, post_pad_sec
-
-
-def _transcribe_single(
-    model: ASRModelBase,
-    wav_path: str,
-    config: AppConfig,
-    offset_sec: float = 0.0,
-) -> Optional[ASRResult]:
-    """
-    轉錄單一音訊段落，並對時間戳加上偏移量。
-
-    Args:
-        model: ASR 模型。
-        wav_path: WAV 檔案路徑。
-        config: 設定。
-        offset_sec: 時間偏移量（秒），用於段落對齊回原始音檔時間。
-
-    Returns:
-        ASRResult 或 None。
-    """
-    results = model.transcribe(
-        audio=wav_path,
-        language=None,
-        return_time_stamps=config.enable_timestamps,
-    )
-
-    if not results:
-        return None
-
-    result = results[0]
-
-    # 若有偏移量，調整時間戳
-    if offset_sec > 0 and result.time_stamps:
-        result.time_stamps = [
-            ASRSegment(
-                text=ts.text,
-                start_time=ts.start_time + offset_sec,
-                end_time=ts.end_time + offset_sec,
-            )
-            for ts in result.time_stamps
-        ]
-
-    return result
-
-
 def transcribe_file(
     model: ASRModelBase,
     file_path: str,
@@ -345,9 +185,10 @@ def transcribe_file(
     """
     轉錄音訊檔案。
 
-    若啟用語者標籤：以 pyannote 語者段落為單位，逐段送 ASR。
-    若未啟用語者標籤但啟用 VAD：以 VAD 段落為單位逐段送 ASR。
-    否則：直接整段送 ASR。
+    The remote engine gets the original file as is. Otherwise (inside the GPU
+    container) the file is converted, vocal-separated when enabled, and handed
+    whole to the engine's transcribe_long, which segments it and labels speakers
+    itself, together with the speech segments already found.
 
     Args:
         model: 已載入的 ASR 模型（ASRModelBase 介面）。
@@ -401,14 +242,9 @@ def transcribe_file(
     logger.info(f"音訊轉檔耗時：{time.perf_counter() - started:.2f}s")
     is_temp = source_wav != file_path
 
-    # 三路音訊（人聲分離關閉時三者相同）：
-    #   asr_wav   → VAD 切段與 ASR（分離開啟時 = 0.8 vocals + 0.2 original 混音）
-    #   diar_wav  → 語者分離（一律原音——分離會改變 speaker embedding 依賴的音色）
-    #   retry_wav → 逐段回退（分離段空白/幻覺時改用原音同時間區段重試；
-    #               只放大已劣化的 stem 救不回分離造成的資訊遺失）
+    # Audio for the engine: the 0.8 vocals + 0.2 original mix when vocal separation
+    # passes, otherwise the converted original
     asr_wav = source_wav
-    diar_wav = source_wav
-    retry_wav = None
     # asr_wav 已算好的語音段落（人聲分離品質檢查的副產品），下游不必再跑 VAD
     speech = None
 
@@ -425,12 +261,11 @@ def transcribe_file(
             separation_started = time.perf_counter()
             orig_vad_future = None
             try:
-                # 讓出 VRAM 給 Demucs：MOSS 有 release_gpu（權重留 GPU，只丟 cache／編譯結果，
-                # 不殺行程）；FireRed 等只能 close()，分離完成後在背景重啟，與品質檢查的 VAD 重疊。
+                # Make room for Demucs: MOSS drops its caches and compiled graphs but keeps
+                # its weights and process. A sidecar not running yet (cold container) is
+                # started in the background after Demucs, overlapping the quality-check VAD.
                 if hasattr(model, "release_gpu"):
                     model.release_gpu()
-                elif hasattr(model, "close"):
-                    model.close()
 
                 # Demucs 需要高品質輸入（44.1kHz stereo），不可吃 16k mono
                 hq_wav = hq_future.result()
@@ -477,8 +312,6 @@ def transcribe_file(
                     speech = orig_speech if orig_vad_future is not None else None
                 else:
                     asr_wav = mix_path
-                    diar_wav = orig16_path
-                    retry_wav = orig16_path
                     speech = mix_speech
             except Exception as e:
                 logger.warning(f"人聲分離失敗，改用原始音訊：{e}")
@@ -494,53 +327,12 @@ def transcribe_file(
 
         _check_cancelled(cancel_event)
 
-        # 2. 選擇轉錄策略
+        # 2. Transcribe: the engine segments the whole file itself and labels speakers
         _report_progress(on_progress, "語音辨識", logger)
-        if hasattr(model, "transcribe_long"):
-            # 自帶切段與語者分離的引擎（MOSS）：整檔交給引擎，
-            # 不走 VAD／pyannote 路徑；語者標籤一律輸出
-            return _transcribe_self_diarizing(
-                model, asr_wav, config, cancel_event, speech=speech,
-                on_progress=on_progress,
-            )
-
-        if config.enable_speaker_labels:
-            # 只把「語者分離」本身包進 try——ASR 階段的錯誤（OOM、磁碟滿等）
-            # 不應被吞掉誤判成 diarization 失敗，然後整檔用 VAD 重跑一遍
-            speaker_segments = None
-            try:
-                speaker_segments = run_diarization(
-                    diar_wav,
-                    device=config.device,
-                    hf_token=config.hf_token,
-                    diar_python=config.diar_python,
-                    merge_gap_sec=config.vad_merge_gap_sec,
-                    max_duration_sec=config.vad_max_segment_duration_sec,
-                )
-            except ValueError as e:
-                logger.warning(f"語者標籤功能停用：{e}")
-            except Exception as e:
-                logger.error(f"語者分離失敗，回退至一般轉錄：{e}")
-
-            _check_cancelled(cancel_event)
-            if speaker_segments:
-                # 時間戳套用於 asr_wav：分離管線保證 mix 與 original 長度精確對齊
-                return _transcribe_with_diarization(
-                    model, asr_wav, config, speaker_segments,
-                    retry_wav=retry_wav, cancel_event=cancel_event,
-                )
-            if speaker_segments is not None:
-                logger.warning("語者分離未偵測到任何段落，回退至一般轉錄")
-
-        # 回退路徑：語者分離停用或失敗
-        if config.enable_vad:
-            return _transcribe_with_vad(
-                model, asr_wav, config,
-                retry_wav=retry_wav, cancel_event=cancel_event, speech=speech,
-            )
-        else:
-            _check_cancelled(cancel_event)
-            return _transcribe_direct(model, asr_wav, config)
+        return _transcribe_self_diarizing(
+            model, asr_wav, config, cancel_event, speech=speech,
+            on_progress=on_progress,
+        )
 
     finally:
         discard_unused_hq()
@@ -598,256 +390,3 @@ def result_from_segments(segments: list[ASRSegment], config: AppConfig) -> Trans
         time_stamps=segments,
     )
 
-
-def _transcribe_with_diarization(
-    model: ASRModelBase,
-    wav_path: str,
-    config: AppConfig,
-    speaker_segments: list[SpeakerSegment],
-    retry_wav: str | None = None,
-    cancel_event=None,
-) -> TranscriptResult:
-    """以 pyannote 語者段落為單位，逐段擷取音訊並送 ASR。"""
-    logger = get_logger(__name__, config.log_level)
-
-    # 逐段轉錄
-    all_text_parts = []
-    all_time_stamps = []
-    detected_language = ""
-
-    for i, seg in enumerate(speaker_segments):
-        _check_cancelled(cancel_event)
-        logger.info(
-            f"正在轉錄語者段落 {i + 1}/{len(speaker_segments)} "
-            f"[{seg.speaker}] ({seg.start_sec:.1f}s - {seg.end_sec:.1f}s, "
-            f"長度 {seg.duration_sec:.1f}s)"
-        )
-
-        # 轉錄（padding 依相鄰段落收斂避免跨語者重複；空白/幻覺自動增益重試）
-        result = _transcribe_segment_with_retry(
-            model, wav_path, config, speaker_segments, i,
-            base_pad_sec=0.2, logger=logger, label=f"語者段落 {i + 1}",
-            fallback_wav=retry_wav,
-        )
-
-        if result is None:
-            # 不靜默吞掉：保留時間戳、語者與標記（微段除外）
-            if seg.duration_sec >= _MARK_MIN_DURATION_SEC:
-                all_time_stamps.append(
-                    ASRSegment(
-                        text=_UNRECOGNIZED_MARK,
-                        start_time=seg.start_sec,
-                        end_time=seg.end_sec,
-                        speaker=seg.speaker,
-                    )
-                )
-            continue
-
-        if result and result.text.strip():
-            all_text_parts.append(result.text)
-
-            if result.time_stamps:
-                # 每個時間戳都帶上語者標籤
-                for ts in result.time_stamps:
-                    all_time_stamps.append(
-                        ASRSegment(
-                            text=ts.text,
-                            start_time=ts.start_time,
-                            end_time=ts.end_time,
-                            speaker=seg.speaker,
-                        )
-                    )
-            else:
-                # 模型沒回傳細粒度時間戳，用語者段落整段的時間
-                all_time_stamps.append(
-                    ASRSegment(
-                        text=result.text,
-                        start_time=seg.start_sec,
-                        end_time=seg.end_sec,
-                        speaker=seg.speaker,
-                    )
-                )
-
-            if not detected_language:
-                detected_language = result.language
-
-    if not all_text_parts and not all_time_stamps:
-        logger.warning("所有語者段落均無辨識結果")
-        return TranscriptResult()
-
-    # 3. 合併結果
-    merged_text = _join_texts(all_text_parts)
-
-    logger.info(
-        f"語音辨識完成，共 {len(speaker_segments)} 個語者段落，"
-        f"偵測語言：{detected_language}"
-    )
-
-    # 格式化（含語者標籤；時間區間依 ENABLE_TIMESTAMPS）
-    formatted_text = _format_transcript_with_timestamps(
-        merged_text, all_time_stamps, include_speakers=True,
-        include_timestamps=config.enable_timestamps,
-    )
-    logger.info(f"已產生帶語者標籤的逐字稿，共 {len(all_time_stamps)} 個標記")
-
-    return TranscriptResult(
-        text=merged_text,
-        language=detected_language,
-        formatted_text=formatted_text,
-        time_stamps=all_time_stamps,
-    )
-
-
-def _transcribe_direct(
-    model: ASRModelBase,
-    wav_path: str,
-    config: AppConfig,
-) -> TranscriptResult:
-    """直接轉錄（不使用 VAD）。"""
-    logger = get_logger(__name__, config.log_level)
-
-    try:
-        import torchaudio
-
-        _info = torchaudio.info(wav_path)
-        if _info.num_frames / _info.sample_rate > 120:
-            logger.warning(
-                "ENABLE_VAD=false 的整檔直送不適合長音檔"
-                "（attention 模型 VRAM 隨長度平方成長，可能 OOM 或逾時）"
-            )
-    except Exception:
-        pass
-    logger.info("正在執行語音辨識（無 VAD）...")
-    result = _transcribe_single(model, wav_path, config)
-
-    if not result or not result.text.strip():
-        logger.warning("模型未回傳任何結果")
-        return TranscriptResult()
-
-    logger.info(f"語音辨識完成，偵測語言：{result.language}")
-    return _build_transcript_result(result, config, logger)
-
-
-def _transcribe_with_vad(
-    model: ASRModelBase,
-    wav_path: str,
-    config: AppConfig,
-    retry_wav: str | None = None,
-    cancel_event=None,
-    speech=None,
-) -> TranscriptResult:
-    """使用 VAD 前處理後逐段轉錄；speech 給了（品質檢查已算過）就不再跑 VAD。"""
-    logger = get_logger(__name__, config.log_level)
-
-    # 1. VAD 偵測語音段落
-    segments = speech if speech is not None else _detect_speech(wav_path, config)
-    # VAD 期間被取消：空段落路徑會直接 return，不經逐段迴圈的檢查點，
-    # 在此先攔——否則會誤報「未偵測到語音」而非「已取消」
-    _check_cancelled(cancel_event)
-
-    if not segments and retry_wav:
-        # 保險絲:混音 VAD 全空但原音在手 → 整檔改用原音重來。
-        # 無論災難門檻怎麼失誤,「手上有原音卻回報無語音」都不該發生
-        logger.warning("混音 VAD 未偵測到語音，整檔改用原音重跑")
-        return _transcribe_with_vad(
-            model, retry_wav, config, retry_wav=None, cancel_event=cancel_event
-        )
-
-    if not segments:
-        logger.warning("VAD 未偵測到語音，跳過轉錄")
-        return TranscriptResult()
-
-    # 2. 逐段轉錄
-    all_text_parts = []
-    all_time_stamps = []
-    detected_language = ""
-
-    for i, seg in enumerate(segments):
-        _check_cancelled(cancel_event)
-        logger.info(
-            f"正在轉錄語音段落 {i + 1}/{len(segments)} "
-            f"({seg.start_sec:.1f}s - {seg.end_sec:.1f}s, "
-            f"長度 {seg.duration_sec:.1f}s)"
-        )
-
-        # 轉錄（padding 依相鄰段落收斂避免重疊；空白/幻覺自動增益重試）
-        result = _transcribe_segment_with_retry(
-            model, wav_path, config, segments, i,
-            base_pad_sec=0.4, logger=logger, label=f"段落 {i + 1}",
-            fallback_wav=retry_wav,
-        )
-
-        if result is None:
-            # 不靜默吞掉：保留時間戳與標記（微段除外）。
-            # 標記也要進純文字——關閉時間戳時輸出走 result.text,
-            # 只進 time_stamps 的標記會無聲蒸發
-            if seg.duration_sec >= _MARK_MIN_DURATION_SEC:
-                all_text_parts.append(_UNRECOGNIZED_MARK)
-                all_time_stamps.append(
-                    ASRSegment(
-                        text=_UNRECOGNIZED_MARK,
-                        start_time=seg.start_sec,
-                        end_time=seg.end_sec,
-                    )
-                )
-            continue
-
-        if result and result.text.strip():
-            all_text_parts.append(result.text)
-            if result.time_stamps:
-                all_time_stamps.extend(result.time_stamps)
-            elif config.enable_timestamps:
-                # 模型只回文字沒回時間戳時，以整段 VAD 時間補一筆，
-                # 避免這段文字從 formatted_text 中靜默消失
-                all_time_stamps.append(
-                    ASRSegment(
-                        text=result.text,
-                        start_time=seg.start_sec,
-                        end_time=seg.end_sec,
-                    )
-                )
-            if not detected_language:
-                detected_language = result.language
-
-    if not all_text_parts and not all_time_stamps:
-        logger.warning("所有段落均無辨識結果")
-        return TranscriptResult()
-
-    # 3. 合併結果
-    merged_text = _join_texts(all_text_parts)
-    merged_result = ASRResult(
-        text=merged_text,
-        language=detected_language,
-        time_stamps=all_time_stamps if all_time_stamps else None,
-    )
-
-    logger.info(
-        f"語音辨識完成，共 {len(segments)} 個段落，"
-        f"偵測語言：{detected_language}"
-    )
-
-    return _build_transcript_result(merged_result, config, logger)
-
-
-def _build_transcript_result(
-    result: ASRResult,
-    config: AppConfig,
-    logger,
-) -> TranscriptResult:
-    """從 ASRResult 建立 TranscriptResult（含格式化時間戳）。"""
-    formatted_text = result.text
-
-    if config.enable_timestamps and result.time_stamps:
-        formatted_text = _format_transcript_with_timestamps(
-            result.text, result.time_stamps
-        )
-        logger.info(f"已產生帶時間戳記的逐字稿，共 {len(result.time_stamps)} 個標記")
-    else:
-        logger.info("未產生時間戳記，使用純文字逐字稿")
-
-    return TranscriptResult(
-        text=result.text,
-        language=result.language,
-        formatted_text=formatted_text,
-        time_stamps=result.time_stamps,
-    )

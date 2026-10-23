@@ -7,7 +7,8 @@
 - 輸出兩檔（由呼叫端指定路徑，皆 16kHz mono PCM16）：
   - mix：0.8 * vocals + 0.2 * original（observation adding，
     enhancement artifact 對 ASR 比殘留噪音更有害，混回原音可補救）
-  - original：同一管線降頻的原音（餵 diarization 與逐段回退，長度與 mix 完全對齊）
+  - original: the original audio resampled by the same pipeline, for the separation
+    quality check (exactly as long as mix)
 - 長檔串流：外層 300 秒分塊（左右各帶 7.8 秒 context 後裁掉），
   完整 waveform 留在 CPU，僅內部 chunk 上 GPU——7GB RAM / 8GB VRAM 可跑 1 小時檔。
   分塊 body 在來源時間上不重疊、直接拼接：context 已使邊界不連續性極小，

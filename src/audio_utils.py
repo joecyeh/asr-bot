@@ -158,7 +158,8 @@ def separate_vocals(
 
     Returns:
         (mix_path, original_path): 皆 16kHz mono，長度精確對齊，呼叫端負責清理。
-        mix 餵 VAD 與 ASR；original 餵 diarization 與逐段回退。
+        mix goes to VAD and ASR; the original goes to the separation quality
+        check's VAD when the input was not converted.
     """
     import json
     import subprocess
