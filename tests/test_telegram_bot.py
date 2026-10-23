@@ -1337,9 +1337,9 @@ def _run_audio(
     return asyncio.run(scenario())
 
 
-def _send_stage(on_progress, text):
+def _send_stage(on_progress, text, **kwargs):
     """從 worker thread 送出階段，並等 bot 排好的編輯完成（不靠計時）。"""
-    future = on_progress(text)
+    future = on_progress(text, **kwargs)
     if future is not None:
         future.result(timeout=5)
 
@@ -1378,6 +1378,22 @@ def test_remote_engine_shows_each_new_stage_once(monkeypatch):
     assert separation[0].startswith("🎙️ <b>轉錄中</b>　a.m4a")
     assert window[0].startswith("🎙️ <b>轉錄中</b>　a.m4a")
     assert "✅ 人聲分離" in window[0] and "1／2" in window[0]
+
+
+def test_progress_callback_accepts_the_clients_run_keyword(monkeypatch):
+    from src.transcriber import TranscriptResult
+
+    def fake_transcribe(model, path, config, cancel_event=None, on_progress=None):
+        # The remote client reports container stages as on_progress(text, run=...)
+        _send_stage(on_progress, "人聲分離", run="r1")
+        _send_stage(on_progress, "語音辨識 第 1／2 段", run="r1")
+        return TranscriptResult(text="你好", formatted_text="你好", language="zh")
+
+    message = _run_audio(monkeypatch, _RemoteModel(), fake_transcribe)
+
+    edits = message.sent[0].edits
+    assert any("⏳ 人聲分離" in e for e in edits)
+    assert any("✅ 人聲分離" in e and "⏳ 語音辨識" in e for e in edits)
 
 
 class _GatedMessage:

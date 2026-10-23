@@ -196,8 +196,12 @@ def transcribe_file(
         config: 應用程式設定。
         cancel_event: 選配的 threading.Event；設起後在下一個檢查點
             （前處理階段邊界／逐段轉錄之間）拋 TranscriptionCancelled。
-        on_progress: 選配的進度回呼 on_progress(text)，進入轉檔、人聲分離、
-            語音辨識階段時各呼叫一次（遠端容器用它回報階段）；例外會被吞掉。
+        on_progress: Optional progress callback, called once on entering each
+            stage (conversion, vocal separation, recognition; the remote container
+            reports its stages through it) as on_progress(text). The remote
+            engine instead calls on_progress(text, run=run) with the container
+            run's id, or run=None for the client's own stages. Exceptions are
+            swallowed.
 
     Returns:
         TranscriptResult: 轉錄結果。

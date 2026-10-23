@@ -6,6 +6,8 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# Imported here, with the real modal SDK: the fake_modal fixture has no Image or App
+import modal_app
 from src import modal_remote
 from src.asr_model import load_model
 from src.config import AppConfig
@@ -58,7 +60,7 @@ class _FakeBackend:
     """實作 ModalBackend 介面的假後端；各行為可在測試中改寫。
 
     poll_script 依序是 PENDING／結果 dict／例外；用完後一律回報尚未完成。
-    progress_script 依序是 read_progress 的回傳值；用完後回 None。
+    progress_script 依序是 read_progress 的回傳值（容器的進度項 dict）；用完後回 None。
     """
 
     def __init__(self):
@@ -505,17 +507,148 @@ def test_ctrl_c_cancels_remote_cleans_up_and_reraises(modal_credentials, audio):
 # --- 4.7 進度回報 ---
 
 
+def _entry(stage, run="r1"):
+    return {"run": run, "stage": stage}
+
+
 def test_progress_reports_upload_wait_then_only_changed_stages(modal_credentials, audio):
     backend = _FakeBackend()
     backend.poll_script = [PENDING, PENDING, PENDING, _two_segments()]
-    backend.progress_script = ["人聲分離", "人聲分離", "語音辨識 第 1／8 段"]
+    backend.progress_script = [_entry("人聲分離"), _entry("人聲分離"), _entry("語音辨識 第 1／8 段")]
     stages = []
 
-    _engine(backend).transcribe_remote(audio, on_progress=stages.append)
+    _engine(backend).transcribe_remote(
+        audio, on_progress=lambda text, run=None: stages.append((text, run))
+    )
 
-    assert stages[0] == "上傳中（1 KB）"  # 300 bytes：不到 1 MB 用 KB，無條件進位
-    assert stages[1] == "等待 GPU 啟動"
-    assert stages[2:] == ["人聲分離", "語音辨識 第 1／8 段"]
+    assert stages[0] == ("上傳中（1 KB）", None)  # 300 bytes：不到 1 MB 用 KB，無條件進位
+    assert stages[1] == ("等待 GPU 啟動", None)
+    # Container stages carry their run, so the bot can tell a rerun
+    assert stages[2:] == [("人聲分離", "r1"), ("語音辨識 第 1／8 段", "r1")]
+
+
+class _StoreBackend(_FakeBackend):
+    """Progress read from a dict that real run_job entries are written into."""
+
+    def __init__(self):
+        super().__init__()
+        self.store = {}
+
+    def write(self, job_id, item):
+        self.store[job_id] = item
+
+    def read_progress(self, job_id):
+        return self.store.get("job")
+
+
+class _NullVolume:
+    def reload(self):
+        pass
+
+    def commit(self):
+        pass
+
+
+def _container_run(monkeypatch, sink):
+    """
+    Run the real run_job once and return the on_progress it gave the pipeline.
+
+    Calling it later writes entries exactly as that run would, so a test can
+    interleave one run's stages with the client's polls.
+    """
+    from src import remote_pipeline
+    from src.remote_pipeline import PipelineState, run_job
+    from src.transcriber import TranscriptResult
+
+    captured = []
+
+    def fake_transcribe(model, path, config, cancel_event=None, on_progress=None):
+        captured.append(on_progress)
+        return TranscriptResult()
+
+    monkeypatch.setattr(remote_pipeline, "transcribe_file", fake_transcribe)
+    run_job(
+        "job", "job/audio.m4a", {},
+        state=PipelineState(AppConfig(), lambda config: object()),
+        uploads_volume=_NullVolume(),
+        cache_volume=_NullVolume(),
+        progress_sink=sink,
+    )
+    return captured[0]
+
+
+def test_rerun_repeating_a_stage_is_still_reported(modal_credentials, audio, monkeypatch):
+    backend = _StoreBackend()
+    first = _container_run(monkeypatch, backend.write)
+    rerun = _container_run(monkeypatch, backend.write)  # the container crashed; a new run starts over
+    backend.poll_script = [
+        lambda: first("轉檔") or PENDING,
+        lambda: first("語音辨識 第 3／8 段") or PENDING,
+        lambda: rerun("轉檔") or PENDING,
+        _two_segments(),
+    ]
+    stages = []
+
+    _engine(backend).transcribe_remote(
+        audio, on_progress=lambda text, run=None: stages.append((text, run))
+    )
+
+    first_run, second_run = stages[2][1], stages[4][1]
+    assert first_run and second_run and first_run != second_run
+    assert stages[2:] == [
+        ("轉檔", first_run),
+        ("語音辨識 第 3／8 段", first_run),
+        ("轉檔", second_run),
+    ]
+
+
+def test_progress_entry_that_is_not_a_dict_is_ignored(modal_credentials, audio):
+    backend = _FakeBackend()
+    backend.poll_script = [PENDING, _two_segments()]
+    backend.progress_script = ["轉檔"]  # an older container wrote bare strings
+    stages = []
+
+    result = _engine(backend).transcribe_remote(
+        audio, on_progress=lambda text, run=None: stages.append(text)
+    )
+
+    assert "轉檔" not in stages
+    assert result.text == "你好Hi"
+
+
+def test_real_sink_format_reaches_reporter_through_real_backend(
+    fake_modal, modal_credentials, monkeypatch
+):
+    from src import remote_pipeline
+    from src.remote_pipeline import PipelineState, run_job
+    from src.transcriber import TranscriptResult
+
+    monkeypatch.setattr(modal_app, "progress_dict", fake_modal.dict_store)
+    engine = _engine(_real_backend())
+    stages = []
+    reporter = modal_remote._StageReporter(
+        lambda text, run=None: stages.append((text, run)), engine._logger
+    )
+
+    def fake_transcribe(model, path, config, cancel_event=None, on_progress=None):
+        for text in ("轉檔", "人聲分離"):
+            on_progress(text)
+            engine._report_remote_stage("job", reporter)  # the client polls in between
+        return TranscriptResult()
+
+    monkeypatch.setattr(remote_pipeline, "transcribe_file", fake_transcribe)
+    run_job(
+        "job", "job/audio.m4a", {},
+        state=PipelineState(AppConfig(), lambda config: object()),
+        uploads_volume=_NullVolume(),
+        cache_volume=_NullVolume(),
+        progress_sink=modal_app.store_progress,
+    )
+
+    assert [text for text, _ in stages] == ["轉檔", "人聲分離"]
+    run = stages[0][1]
+    assert isinstance(run, str) and run
+    assert stages[1][1] == run
 
 
 def test_progress_read_failures_do_not_affect_transcription(modal_credentials, audio):
@@ -523,7 +656,7 @@ def test_progress_read_failures_do_not_affect_transcription(modal_credentials, a
     backend.poll_script = [PENDING, _two_segments()]
     backend.progress_error = ConnectionError("dict unreachable")
 
-    result = _engine(backend).transcribe_remote(audio, on_progress=lambda text: None)
+    result = _engine(backend).transcribe_remote(audio, on_progress=lambda text, run=None: None)
 
     assert result.text == "你好Hi"
 
@@ -531,9 +664,9 @@ def test_progress_read_failures_do_not_affect_transcription(modal_credentials, a
 def test_failing_progress_callback_does_not_affect_transcription(modal_credentials, audio):
     backend = _FakeBackend()
     backend.poll_script = [PENDING, _two_segments()]
-    backend.progress_script = ["人聲分離"]
+    backend.progress_script = [_entry("人聲分離")]
 
-    def broken(text):
+    def broken(text, run=None):
         raise RuntimeError("telegram down")
 
     result = _engine(backend).transcribe_remote(audio, on_progress=broken)
@@ -875,13 +1008,13 @@ def test_backend_verify_succeeds_when_hydrate_works(fake_modal):
     assert ("hydrate",) in fake_modal.events
 
 
-def test_backend_progress_uses_named_dict_and_reads_stage(fake_modal):
+def test_backend_progress_uses_named_dict_and_reads_the_whole_entry(fake_modal):
     from src.remote_contract import PROGRESS_DICT_NAME
 
     backend = _real_backend()
-    fake_modal.dict_store["job"] = {"stage": "人聲分離", "at": 1.0}
+    fake_modal.dict_store["job"] = {"run": "r1", "stage": "人聲分離"}
 
-    assert backend.read_progress("job") == "人聲分離"
+    assert backend.read_progress("job") == {"run": "r1", "stage": "人聲分離"}
     assert backend.read_progress("other") is None
     assert ("dict.from_name", PROGRESS_DICT_NAME, True) in fake_modal.events
 
