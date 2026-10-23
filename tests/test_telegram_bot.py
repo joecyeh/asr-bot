@@ -737,7 +737,7 @@ def test_process_audio_splits_processing_time_from_queue_wait(monkeypatch):
         assert update.message.documents == ["meeting_逐字稿.txt"]
         assert update.message.sent.edits[0].startswith("🎙️ <b>轉錄中</b>　meeting.m4a")
         # 處理時間從輪到它開始算（200 → 225.4）；排隊只算下載完到輪到（150 → 200），下載 100 → 150 不算
-        assert "⏱️ 處理時間：25 秒（0.5 倍速）" in update.message.sent.edits[-1]
+        assert "⏱️ 處理時間：25 秒" in update.message.sent.edits[-1].splitlines()
         assert "⏳ 排隊：50 秒" in update.message.sent.edits[-1]
         # 字數只算辨識文字，不含時間戳／語者標籤
         assert "📝 字數：3 字" in update.message.sent.edits[-1]
@@ -1710,7 +1710,7 @@ def test_completion_summary_and_caption(monkeypatch):
     assert message.sent[0].edits[-1] == (
         "✅ <b>轉錄完成</b>　a.m4a\n\n"
         "🎧 音檔長度：1 小時 9 分\n"
-        "⏱️ 處理時間：7 分 43 秒（9.0 倍速）\n"
+        "⏱️ 處理時間：7 分 43 秒\n"
         "📝 字數：15,826 字\n"
         "👥 語者：2 位\n"
         "🌐 語言：繁體中文\n"

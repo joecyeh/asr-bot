@@ -61,18 +61,6 @@ reference transcript, so CER/WER was not calculated and the result is not
 independently reproducible; non-empty output rate is not an accuracy metric.
 The measuring tool, `scripts/benchmark_engines.py`, is in the same tag.
 
-To get FireRed's text with MOSS's speakers, in October 2026 the GPU container
-ran the two side by side and merged them character by character by time. On
-2026-10-23 the same 69-minute recording was compared with MOSS alone, and the
-combination was not better: where the two differed in the spots checked, MOSS
-had the right words; at a change of speaker the first one or two characters of
-a sentence became `[未知]` or went to the previous speaker (2.74% of all
-characters were `[未知]`); FireRed adds no punctuation; and the job took twice
-as long end to end (874 s vs. 436 s). MOSS does miss some speech on its own,
-but after listening to both, MOSS alone read better, so the GPU container went
-back to MOSS only. The side-by-side version is at git tag
-`firered-moss-experiment`.
-
 ---
 
 ## 🔄 Processing Pipeline
@@ -249,8 +237,8 @@ and polls for the result; the steps above run there.
   conversion, vocal separation, speech recognition); finished steps are ticked
   with their duration and recognition shows a part progress bar. If the
   container crashes and reruns the job, the list times the rerun's steps
-  afresh. On completion it becomes a summary (audio length, processing time
-  and speed-up, characters, speakers). User-facing messages never mention
+  afresh. On completion it becomes a summary (audio length, processing time,
+  characters, speakers). User-facing messages never mention
   Modal or the cloud; the model is shown as MOSS.
 - **/status**: shows only the machine running the transcription — the Modal
   container, never the bot host's hardware. While transcribing, the line under
