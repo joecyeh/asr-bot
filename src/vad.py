@@ -1,7 +1,7 @@
 """
-VAD（Voice Activity Detection）模組。
+VAD (Voice Activity Detection) module.
 
-使用 Silero VAD 偵測音訊中的語音段落，過濾靜音與噪音。
+Uses Silero VAD to find the speech segments in audio, filtering out silence and noise.
 """
 
 import os
@@ -16,10 +16,10 @@ from .logger import get_logger
 
 logger = get_logger(__name__)
 
-# Silero VAD 要求的取樣率
+# Sample rate Silero VAD requires
 _VAD_SAMPLE_RATE = 16_000
 
-# 模組層級快取：Bot 模式下每則音訊不必重新載入 VAD 模型
+# Module-level cache: in bot mode the VAD model is not reloaded for every audio file
 _vad_model = None
 
 
@@ -32,7 +32,7 @@ def _get_vad_model():
 
 @dataclass
 class SpeechSegment:
-    """語音段落。"""
+    """A speech segment."""
 
     start_sec: float
     end_sec: float
@@ -51,29 +51,30 @@ def detect_speech_segments(
     max_segment_duration_sec: float = 20.0,
 ) -> list[SpeechSegment]:
     """
-    偵測音訊中的語音段落。
+    Detect the speech segments in audio.
 
     Args:
-        wav_path: WAV 檔案路徑（需為 16kHz mono）。
-        threshold: 語音判定門檻（0~1），人聲偏小的錄音建議調低（如 0.3）。
-        min_speech_duration_ms: 最短語音長度（毫秒），短於此的視為噪音。
-        min_silence_duration_ms: 最短靜音長度（毫秒），短於此不斷句。
-        merge_gap_sec: 合併間距（秒），兩段語音間隔小於此值則合併。
-        max_segment_duration_sec: 單一段落允許的最長秒數，超過則強制拆段。
+        wav_path: Path of the WAV file (must be 16kHz mono).
+        threshold: Speech threshold (0~1); lower it for quiet voices (e.g. 0.3).
+        min_speech_duration_ms: Shortest speech (ms); anything shorter counts as noise.
+        min_silence_duration_ms: Shortest silence (ms); shorter ones do not split speech.
+        merge_gap_sec: Merge gap (seconds); speech segments closer than this are merged.
+        max_segment_duration_sec: Longest allowed segment in seconds; longer ones are
+            split.
 
     Returns:
-        list[SpeechSegment]: 語音段落列表。
+        list[SpeechSegment]: The speech segments.
     """
     logger.info(f"正在執行 VAD 語音偵測：{wav_path}")
 
-    # 載入音訊
+    # Load the audio
     waveform, sample_rate = torchaudio.load(wav_path)
 
-    # 確保 mono
+    # Make sure it is mono
     if waveform.shape[0] > 1:
         waveform = waveform.mean(dim=0, keepdim=True)
 
-    # 確保 16kHz
+    # Make sure it is 16kHz
     if sample_rate != _VAD_SAMPLE_RATE:
         resampler = torchaudio.transforms.Resample(sample_rate, _VAD_SAMPLE_RATE)
         waveform = resampler(waveform)
@@ -81,13 +82,14 @@ def detect_speech_segments(
 
     waveform = waveform.squeeze()
 
-    # 載入 Silero VAD 模型（模組層級快取）
+    # Load the Silero VAD model (module-level cache)
     vad_model = _get_vad_model()
 
-    # 偵測語音時間戳。
-    # max_speech_duration_s：超過上限的連續語音由 Silero 在上限前「最後一個
-    # >100ms 的靜音」處切開，找不到靜音才在上限前硬切——避免固定秒數盲切
-    # 把字剁在中間（_split_long_segments 僅作為硬切情況的保險絲）。
+    # Detect the speech timestamps.
+    # max_speech_duration_s: Silero splits continuous speech longer than the limit at the
+    # last silence over 100ms before the limit, and cuts hard before the limit only when
+    # there is none, so a blind fixed-length cut does not chop a word in half
+    # (_split_long_segments is only a fuse for the hard-cut case).
     max_speech_duration_s = (
         max_segment_duration_sec if max_segment_duration_sec > 0 else float("inf")
     )
@@ -105,7 +107,7 @@ def detect_speech_segments(
         logger.warning("VAD 未偵測到任何語音段落")
         return []
 
-    # 轉換為秒
+    # Convert to seconds
     segments = [
         SpeechSegment(
             start_sec=ts["start"] / sample_rate,
@@ -138,17 +140,17 @@ def _merge_speech_segments(
     max_segment_duration_sec: float,
 ) -> list[SpeechSegment]:
     """
-    合併相鄰過近的段落，並限制單一段落的最長時間。
+    Merge segments that are too close together and cap the length of a single segment.
 
-    這樣可以保留自然停頓的合併效果，同時避免生成過長片段，
-    導致逐字稿只出現少數巨大時間區塊。
+    This keeps the merging across natural pauses while avoiding overly long pieces,
+    which would leave the transcript with only a few huge time blocks.
     """
     if not segments:
         return []
 
     merged = [segments[0]]
 
-    # <=0 一律視為「無長度上限」，與 _split_long_segments 的語意一致
+    # <=0 always means no length limit, the same as in _split_long_segments
     no_duration_limit = max_segment_duration_sec <= 0
 
     for seg in segments[1:]:
@@ -174,7 +176,7 @@ def _split_long_segments(
     segments: list[SpeechSegment],
     max_segment_duration_sec: float,
 ) -> list[SpeechSegment]:
-    """將過長段落按固定上限切開，避免單段過大。"""
+    """Cut overly long segments at the fixed limit so no single segment is too large."""
     if max_segment_duration_sec <= 0:
         return segments
 
@@ -203,19 +205,22 @@ def extract_segment(
     normalize: bool = False,
 ) -> str:
     """
-    從 WAV 檔案擷取指定時間範圍的音訊段落，並加上前後緩衝。
+    Extract the given time range of a WAV file as an audio segment, with padding
+    before and after.
 
     Args:
-        wav_path: 原始 WAV 檔案路徑。
-        start_sec: 開始秒數。
-        end_sec: 結束秒數。
-        pad_sec: 前後額外保留的緩衝時間（秒），未指定細部 padding 時使用。
-        pre_pad_sec: 開始前的緩衝時間（秒）。
-        post_pad_sec: 結束後的緩衝時間（秒）。
-        normalize: 是否做峰值增益正規化（小聲段重試用，放大至 0.9 峰值）。
+        wav_path: Path of the source WAV file.
+        start_sec: Start in seconds.
+        end_sec: End in seconds.
+        pad_sec: Extra padding kept before and after (seconds), used when the
+            separate paddings are not given.
+        pre_pad_sec: Padding before the start (seconds).
+        post_pad_sec: Padding after the end (seconds).
+        normalize: Whether to apply peak gain normalization (for retrying quiet
+            segments; scales to a 0.9 peak).
 
     Returns:
-        str: 暫存 WAV 檔案路徑。
+        str: Path of the temporary WAV file.
     """
     info = torchaudio.info(wav_path)
     sample_rate = info.sample_rate
@@ -226,11 +231,11 @@ def extract_segment(
     if post_pad_sec is None:
         post_pad_sec = pad_sec
 
-    # 計算加入 padding 後的 frames，並確保不超出邊界
+    # Frames with the padding added, kept within bounds
     start_frame = int(max(0, start_sec - pre_pad_sec) * sample_rate)
     end_frame = int(min(total_frames, (end_sec + post_pad_sec) * sample_rate))
 
-    # 只讀取需要的區段，避免長音檔逐段重複全檔解碼
+    # Read only the needed range so a long file is not decoded in full for every segment
     segment, _ = torchaudio.load(
         wav_path,
         frame_offset=start_frame,
@@ -238,13 +243,14 @@ def extract_segment(
     )
 
     if normalize:
-        # 峰值增益：極小聲段落重試時放大訊號（線性增益不改變訊噪比，
-        # 但可避免模型對過低絕對音量直接放棄）
+        # Peak gain: amplify very quiet segments on retry (a linear gain does not change
+        # the signal-to-noise ratio, but keeps the model from giving up on a very low
+        # absolute volume)
         peak = segment.abs().max()
         if peak > 1e-6:
             segment = segment * min(0.9 / peak.item(), 50.0)
 
-    # 存為暫存檔（失敗時不殘留空檔）
+    # Save to a temp file (no empty file is left behind on failure)
     temp_fd, temp_path = tempfile.mkstemp(suffix=".wav", prefix="vad_seg_")
     os.close(temp_fd)
     try:
