@@ -239,21 +239,14 @@ def render_summary(
     """
     完成訊息；缺的明細整列省略。
 
-    處理時間從輪到這一件開始算，倍速 = 音檔長度 ÷ 處理時間（兩者缺一就不寫）；
-    之前的接收與排隊另列一行，滿 10 秒才寫——混在一起的話，排隊越久倍速越難看。
+    Processing time starts when this file takes the slot; the wait before that is
+    listed on its own line, and only from 10 seconds up.
     """
     lines = [title_line("✅", "轉錄完成", name), ""]
     if duration_sec is not None:
         lines.append(f"🎧 音檔長度：{format_duration_zh(duration_sec)}")
     if elapsed_sec is not None:
-        line = f"⏱️ 處理時間：{format_duration_zh(elapsed_sec)}"
-        # 先四捨五入到一位小數再決定寫法（9.96 → 10 倍速）；不到 0.1 倍不寫
-        speed = round(duration_sec / elapsed_sec, 1) if duration_sec and elapsed_sec > 0 else 0
-        if speed >= 10:
-            line += f"（{round(speed)} 倍速）"
-        elif speed >= 0.1:
-            line += f"（{speed:.1f} 倍速）"
-        lines.append(line)
+        lines.append(f"⏱️ 處理時間：{format_duration_zh(elapsed_sec)}")
     if queue_sec is not None and queue_sec >= 10:
         lines.append(f"⏳ 排隊：{format_duration_zh(queue_sec)}")
     lines.append(f"📝 字數：{char_count:,} 字")
