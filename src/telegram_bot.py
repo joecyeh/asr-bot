@@ -189,9 +189,11 @@ class _TranscriptionStatus:
             self._plan = tt.progress_plan(enable_vocal_separation)
             await _edit_transcription_status(self._message, self._render())
 
-    async def stage(self, text: str, run=None) -> None:
+    async def stage(self, text: str, run=None, at: float | None = None) -> None:
         # 進鎖前取時間：鎖裡可能還在等前一筆 Telegram 編輯，等待不該算進前一步的耗時
-        at = monotonic()
+        # The progress callback passes its own time, so scheduling delay is not counted either
+        if at is None:
+            at = monotonic()
         async with self._lock:
             if self._finished:
                 return
@@ -220,7 +222,7 @@ def _remote_progress_callback(status: _TranscriptionStatus):
         if (run, text) == last["key"]:
             return None
         last["key"] = (run, text)
-        return asyncio.run_coroutine_threadsafe(status.stage(text, run), loop)
+        return asyncio.run_coroutine_threadsafe(status.stage(text, run, monotonic()), loop)
 
     return on_progress
 
