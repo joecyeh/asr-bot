@@ -2007,6 +2007,26 @@ def test_stage_time_is_taken_before_waiting_for_the_previous_edit(monkeypatch):
     assert "✅ 上傳 1 MB　0:00" in asyncio.run(scenario()).splitlines()
 
 
+def test_stage_time_is_taken_when_the_progress_callback_is_called(monkeypatch):
+    """A stage scheduled from the callback keeps the callback's time, not the time the loop runs it."""
+    clock = [10.0]
+    monkeypatch.setattr(tb, "monotonic", lambda: clock[0])
+
+    async def scenario():
+        message = _FakeSentMessage()
+        status = tb._TranscriptionStatus(message, "voice.ogg")
+        await status.begin(enable_vocal_separation=True)
+        callback = tb._remote_progress_callback(status)
+        await asyncio.wrap_future(callback("轉檔", run="r1"))
+        clock[0] = 14.0
+        pending = callback("人聲分離", run="r1")
+        clock[0] = 30.0  # the event loop gets to the scheduled stage much later
+        await asyncio.wrap_future(pending)
+        return message.edits[-1]
+
+    assert "✅ 轉檔　0:04" in asyncio.run(scenario()).splitlines()
+
+
 def test_html_validator_rejects_stray_brackets():
     # 測試輔助本身：確保它真的會擋，否則所有走過假訊息的測試都等於沒驗
     _assert_telegram_html("✅ <b>完成</b>　a&lt;b&gt;&amp;c")
