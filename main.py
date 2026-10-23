@@ -156,7 +156,7 @@ def run_bot():
 
     # 顯示設定
     engine_desc = {
-        "modal": "FireRed text and MOSS speakers in parallel on Modal GPUs (modal_app.py)",
+        "modal": "MOSS-Transcribe-Diarize on a Modal GPU (modal_app.py)",
     }.get(config.asr_engine.lower(), "")
     logger.info(
         f"ASR 引擎：{config.asr_engine}"
@@ -183,10 +183,7 @@ def run_bot():
 
 def main():
     parser = argparse.ArgumentParser(
-        description=(
-            "ASR 語音轉文字工具（FireRedASR2-AED 轉文字、MOSS-Transcribe-Diarize 分說話者，"
-            "在 GPU 容器上平行執行）"
-        ),
+        description="ASR 語音轉文字工具（MOSS-Transcribe-Diarize，在 GPU 容器上執行）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 使用範例：

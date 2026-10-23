@@ -100,7 +100,7 @@ def test_engine_defaults_to_modal(monkeypatch):
 def test_container_engine_constant():
     from src.config import CONTAINER_ENGINE
 
-    assert CONTAINER_ENGINE == "firered+moss"
+    assert CONTAINER_ENGINE == "moss"
 
 
 def test_load_config_rejects_bad_moss_settings(monkeypatch):
@@ -177,25 +177,25 @@ def test_load_config_rejects_invalid_firered_idle_timeout(monkeypatch):
             load_config()
 
 
-def test_load_model_builds_parallel_engine_for_container_engine(monkeypatch):
+def test_load_model_builds_moss_engine_for_container_engine(monkeypatch):
     from src.asr_model import load_model
     from src.config import CONTAINER_ENGINE
 
-    class _FakeParallelEngine:
-        def __init__(self, config):
-            self.config = config
-
-    monkeypatch.setattr("src.parallel_engine.ParallelEngine", _FakeParallelEngine)
+    fake_engine = object()
+    received = []
+    monkeypatch.setattr(
+        "src.moss_model.load_moss_model",
+        lambda config: received.append(config) or fake_engine,
+    )
     config = AppConfig(asr_engine=CONTAINER_ENGINE)
 
-    engine = load_model(config)
-
-    assert isinstance(engine, _FakeParallelEngine)
-    assert engine.config is config
+    assert load_model(config) is fake_engine
+    assert received == [config]
 
 
-def test_load_model_rejects_removed_engine():
+@pytest.mark.parametrize("engine", ["breeze", "firered"])
+def test_load_model_rejects_removed_engine(engine):
     from src.asr_model import load_model
 
     with pytest.raises(ValueError):
-        load_model(AppConfig(asr_engine="breeze"))
+        load_model(AppConfig(asr_engine=engine))
