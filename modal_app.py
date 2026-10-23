@@ -1,8 +1,8 @@
 """
 Modal app: asr_bot's MOSS pipeline on cloud GPUs (the remote side of ASR_ENGINE=modal).
 
-    modal deploy modal_app.py      # 建映像並部署（首次約數十分鐘）
-    modal run modal_weights.py     # 一次性：下載權重到 models Volume（另一個 app，不部署）
+    modal deploy modal_app.py      # build the image and deploy (tens of minutes the first time)
+    modal run modal_weights.py     # one-off: download weights to the models Volume (a separate app, not deployed)
 
 The environments are built under /root/asr_bot/envs/ so the envs/ default paths that
 src/config.py derives from its own location hold as they are; the code is added at
@@ -30,7 +30,8 @@ MOSS_PY = f"{REPO}/envs/venv_moss/bin/python"
 DIAR_PY = f"{REPO}/envs/venv_diar/bin/python"
 MOSS_WEIGHTS = f"{MODELS_MOUNT}/MOSS-Transcribe-Diarize"
 TORCH_CU126 = "https://download.pytorch.org/whl/cu126"
-# fast 解碼的 kvcache 核心需要 flash-attn；沒裝 sidecar 會靜默退回 hf（慢一倍）
+# The kvcache kernel of fast decoding needs flash-attn; without it the sidecar silently
+# falls back to hf (twice as slow)
 FLASH_ATTN_WHEEL = (
     "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3.post1/"
     "flash_attn-2.8.3.post1%2Bcu12torch2.8cxx11abiTRUE-cp312-cp312-linux_x86_64.whl"
@@ -38,9 +39,10 @@ FLASH_ATTN_WHEEL = (
 
 image = (
     modal.Image.debian_slim(python_version="3.10")
-    # gcc／libc6-dev：Triton 編譯 torch.compile 的核心啟動程式要 C 編譯器
+    # gcc / libc6-dev: Triton needs a C compiler to build the kernel launchers for
+    # torch.compile
     .apt_install("ffmpeg", "gcc", "libc6-dev", "libgomp1")
-    # 主環境：bot 端同版本的 VAD、切窗與後處理
+    # Main environment: VAD, windowing and post-processing at the bot side's versions
     # Pin the uv that Modal copies into the image to run these installs (/.uv/uv,
     # latest when unset); the uv installed below is a separate binary
     .uv_pip_install(
@@ -66,7 +68,8 @@ image = (
         # MOSS sidecar environment, with a prebuilt flash-attn
         f"uv venv --python 3.12 {REPO}/envs/venv_moss",
         f"uv pip install --python {MOSS_PY} torch==2.8.0 torchaudio==2.8.0 --index-url {TORCH_CU126}",
-        # 版本以本機實際能跑的 venv_moss 為準（transformers 5.16.1 需要 safetensors>=0.8）
+        # Versions follow the local venv_moss that is known to run (transformers 5.16.1
+        # needs safetensors>=0.8)
         f"uv pip install --python {MOSS_PY} transformers==5.16.1 safetensors==0.8.0 "
         "tokenizers==0.23.1 huggingface-hub==1.29.0 numpy==2.5.2 soundfile==0.14.0 "
         "'certifi>=2026.10.19'",
@@ -95,7 +98,8 @@ progress_dict = modal.Dict.from_name(PROGRESS_DICT_NAME, create_if_missing=True)
 
 app = modal.App(APP_NAME, image=image)
 
-# 容器內跨工作共用的設定與模型（溫容器重用 sidecar，不每件重啟）
+# Settings and models shared across jobs in a container (a warm container reuses the
+# sidecar instead of restarting it for each job)
 _state = None
 
 
@@ -106,8 +110,8 @@ def _container_state():
         from src.config import CONTAINER_ENGINE, AppConfig
         from src.remote_pipeline import PipelineState
 
-        # sidecar 層設定固定在這裡（sdpa／fast／600 秒視窗）；
-        # 前處理與 VAD 參數每件工作由 bot 送來覆寫
+        # Sidecar-level settings are fixed here (sdpa / fast / 600-second windows);
+        # the bot sends the pre-processing and VAD settings with each job to override
         config = AppConfig(asr_engine=CONTAINER_ENGINE, moss_model_dir=MOSS_WEIGHTS)
         _state = PipelineState(config, load_model)
     return _state
@@ -120,16 +124,20 @@ def store_progress(key: str, value: dict) -> None:
 
 @app.function(
     name=FUNCTION_NAME,
-    # 依序備援：L40S 排不到就用 A100-40GB、再不行 A10（皆 ≥24 GB、Ampere 以上、
-    # flash-attn 可用）。寫 "A100-40GB" 而非 "A100"，避免被升級成 80 GB
+    # Fallbacks in order: A100-40GB when no L40S is available, then A10 (all ≥24 GB,
+    # Ampere or newer, flash-attn works). "A100-40GB", not "A100", so it is not
+    # upgraded to the 80 GB card
     gpu=["L40S", "A100-40GB", "A10"],
     memory=CONTAINER_MEMORY_MB,
     cpu=4,
-    # 單次執行上限；真正的總時限（含排隊、崩潰重試）在 bot 端
+    # Limit for one run; the real overall deadline (queueing and crash retries
+    # included) is on the bot side
     timeout=7200,
-    # 閒置等待也按 GPU 計費：2 分鐘讓連續傳的檔接得上溫容器，閒置費比 5 分鐘少六成
+    # Idle time is billed as GPU time too: 2 minutes lets files sent one after another
+    # catch the warm container, at 60% less idle cost than 5 minutes
     scaledown_window=SCALEDOWN_WINDOW_SEC,
-    # bot 一次一件；上限 5 只讓終止中或崩潰重試中的舊容器不擋新工作
+    # The bot sends one job at a time; the cap of 5 only keeps old containers that are
+    # stopping or retrying after a crash from blocking a new job
     max_containers=5,
     volumes={
         UPLOADS_MOUNT: uploads_volume,
@@ -160,6 +168,7 @@ def transcribe_job(job_id: str, audio_path: str, settings: dict) -> dict:
     except RuntimeError:
         raise
     except Exception as exc:
-        # run_job 之外的失敗（匯入、取 GPU 名稱）也轉成內建 RuntimeError，
-        # 客戶端才會當成遠端失敗，而不是連線抖動一直重試
+        # Failures outside run_job (imports, reading the GPU name) become a built-in
+        # RuntimeError too, so the client treats them as a remote failure instead of
+        # retrying them as a connection glitch
         raise RuntimeError(f"{type(exc).__name__}: {exc}") from exc
