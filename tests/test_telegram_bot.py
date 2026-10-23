@@ -214,52 +214,6 @@ def _fake_context(args=None):
     return SimpleNamespace(args=args or [])
 
 
-def test_process_audio_queues_during_switch_and_reports_missing_model(monkeypatch, tmp_path):
-    """切換期間（_model=None）上傳不得被「系統尚未就緒」退件；
-    進入席位後模型仍為 None（雙重失敗）才明確告知。"""
-    from src.transcriber import TranscriptResult
-
-    class _File:
-        file_path = None
-
-        async def download_to_drive(self, path):
-            with open(path, "wb") as f:
-                f.write(b"audio")
-
-    class _Bot:
-        async def get_file(self, file_id, **kwargs):
-            return _File()
-
-    async def immediate_to_thread(func, *args, **kwargs):
-        return func(*args, **kwargs)
-
-    async def scenario():
-        monkeypatch.setattr(tb, "_model", None)  # 切換失敗後的狀態
-        monkeypatch.setattr(tb, "_config", AppConfig())
-        monkeypatch.setattr(tb, "_transcribe_lock", asyncio.Lock())
-        monkeypatch.setattr(tb, "_queue_notice_lock", asyncio.Lock())
-        monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
-        monkeypatch.setattr(tb, "_processing_audio_count", 0)
-        monkeypatch.setattr(tb.asyncio, "to_thread", immediate_to_thread)
-        monkeypatch.setattr(tb, "_probe_duration_sec", lambda path: 5.0)
-
-        update = SimpleNamespace(
-            message=_FakeMessage(),
-            effective_user=SimpleNamespace(id=42),
-        )
-        context = SimpleNamespace(bot=_Bot())
-        await tb._process_audio(
-            update, context, file_id="f", file_name="a.m4a", file_size=5
-        )
-
-        # 不是「系統尚未就緒」退件，而是入列後在席位內明確回報
-        assert all("還在啟動" not in r for r in update.message.replies)
-        assert update.message.sent[0].edits[-1] == tt.MODEL_UNAVAILABLE
-        assert not tb._transcription_queue  # 佇列有清乾淨
-
-    asyncio.run(scenario())
-
-
 # =====================================================
 # /stop 指令
 # =====================================================
@@ -407,7 +361,6 @@ def test_process_audio_cancel_during_last_segment_discards_result(
         monkeypatch.setattr(tb, "_transcribe_lock", asyncio.Lock())
         monkeypatch.setattr(tb, "_queue_notice_lock", asyncio.Lock())
         monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
-        monkeypatch.setattr(tb, "_processing_audio_count", 0)
         monkeypatch.setattr(tb.asyncio, "to_thread", immediate_to_thread)
         monkeypatch.setattr(tb, "_probe_duration_sec", lambda path: 5.0)
         monkeypatch.setattr(tb, "transcribe_file", fake_transcribe)
@@ -454,7 +407,6 @@ def test_process_audio_cancelled_during_download_skips_transcription(
         monkeypatch.setattr(tb, "_transcribe_lock", asyncio.Lock())
         monkeypatch.setattr(tb, "_queue_notice_lock", asyncio.Lock())
         monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
-        monkeypatch.setattr(tb, "_processing_audio_count", 0)
         monkeypatch.setattr(tb, "_probe_duration_sec", lambda path: 5.0)
         monkeypatch.setattr(
             tb, "transcribe_file",
@@ -947,29 +899,9 @@ def test_probe_duration_returns_none_on_garbage_output(monkeypatch):
     assert tb._probe_duration_sec("dummy.wav") is None
 
 
-def test_gpu_status_text_parses_nvidia_smi(monkeypatch):
-    class FakeProc:
-        returncode = 0
-        stdout = "NVIDIA GeForce RTX 4060, 3700, 8188, 42, 55\n"
-
-    monkeypatch.setattr(tb.subprocess, "run", lambda *a, **k: FakeProc())
-    text = tb._gpu_status_text()
-    assert "RTX 4060" in text
-    assert "3.6 / 8.0 GB" in text
-    assert "42%" in text
-    assert "55°C" in text
-
-
-def test_gpu_status_text_handles_missing_nvidia_smi(monkeypatch):
-    def raise_fnf(*a, **k):
-        raise FileNotFoundError
-
-    monkeypatch.setattr(tb.subprocess, "run", raise_fnf)
-    assert "找不到 nvidia-smi" in tb._gpu_status_text()
-
-
 def test_cmd_status_shows_active_file_and_waiting_count(monkeypatch):
     """轉錄中要顯示目前檔名，並只把其餘 entry 算成等待件數。"""
+    from src.modal_remote import RemoteGpuStatus
 
     async def immediate_to_thread(func, *args, **kwargs):
         return func(*args, **kwargs)
@@ -979,12 +911,11 @@ def test_cmd_status_shows_active_file_and_waiting_count(monkeypatch):
         for name in ("active.m4a", "next.mp3", "last.wav"):
             queue.append(tb._QueuedTranscription(name))
 
-        monkeypatch.setattr(tb, "_config", AppConfig(asr_engine="firered"))
+        monkeypatch.setattr(tb, "_config", AppConfig())
+        monkeypatch.setattr(tb, "_model", _GpuStatusModel(RemoteGpuStatus("starting")))
         monkeypatch.setattr(tb, "_transcription_queue", queue)
         monkeypatch.setattr(tb, "_active_transcription_name", "active.m4a")
         monkeypatch.setattr(tb.asyncio, "to_thread", immediate_to_thread)
-        monkeypatch.setattr(tb, "_gpu_status_text", lambda: "GPU OK")
-        monkeypatch.setattr(tb, "_ram_status_text", lambda: "RAM OK")
 
         update = _fake_update()
         await tb.cmd_status(update, None)
@@ -992,14 +923,14 @@ def test_cmd_status_shows_active_file_and_waiting_count(monkeypatch):
         assert "🔴 轉錄中" in text
         assert "🔴 轉錄中：active.m4a" in text
         assert "📚 排隊：2 件" in text
-        assert "GPU OK" in text
-        assert "RAM OK" in text
+        assert "🖥️ GPU：啟動中" in text
 
     asyncio.run(scenario())
 
 
 def test_cmd_status_shows_head_file_during_download(monkeypatch):
     """隊首尚在下載/檢查時要顯示準備中的檔名，而不是誤報閒置。"""
+    from src.modal_remote import RemoteGpuStatus
 
     async def immediate_to_thread(func, *args, **kwargs):
         return func(*args, **kwargs)
@@ -1012,11 +943,10 @@ def test_cmd_status_shows_head_file_during_download(monkeypatch):
             ]
         )
         monkeypatch.setattr(tb, "_config", AppConfig())
+        monkeypatch.setattr(tb, "_model", _GpuStatusModel(RemoteGpuStatus("starting")))
         monkeypatch.setattr(tb, "_transcription_queue", queue)
         monkeypatch.setattr(tb, "_active_transcription_name", None)
         monkeypatch.setattr(tb.asyncio, "to_thread", immediate_to_thread)
-        monkeypatch.setattr(tb, "_gpu_status_text", lambda: "GPU OK")
-        monkeypatch.setattr(tb, "_ram_status_text", lambda: "")
 
         update = _fake_update()
         await tb.cmd_status(update, None)
@@ -1024,118 +954,6 @@ def test_cmd_status_shows_head_file_during_download(monkeypatch):
         assert "🟡 準備中" in text
         assert "🟡 準備中：downloading.m4a" in text
         assert "📚 排隊：1 件" in text
-
-    asyncio.run(scenario())
-
-
-def test_idle_release_closes_model_only_while_holding_transcription_lock(monkeypatch):
-    """逾時且完全無工作時才關 sidecar，close 全程必須受 GPU lock 保護。"""
-
-    class _Model:
-        def __init__(self):
-            self.close_calls = 0
-
-        def close(self):
-            assert tb._transcribe_lock.locked()
-            self.close_calls += 1
-
-    async def immediate_to_thread(func, *args, **kwargs):
-        return func(*args, **kwargs)
-
-    async def scenario():
-        model = _Model()
-        monkeypatch.setattr(
-            tb, "_config", AppConfig(firered_idle_timeout_sec=1200.0)
-        )
-        monkeypatch.setattr(tb, "_model", model)
-        monkeypatch.setattr(tb, "_transcribe_lock", asyncio.Lock())
-        monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
-        monkeypatch.setattr(tb, "_processing_audio_count", 0)
-        monkeypatch.setattr(tb, "_last_audio_activity_at", 100.0)
-        monkeypatch.setattr(tb, "_model_released_for_idle", False)
-        monkeypatch.setattr(tb, "monotonic", lambda: 1301.0)
-        monkeypatch.setattr(tb.asyncio, "to_thread", immediate_to_thread)
-
-        assert await tb._release_model_if_idle()
-        assert model.close_calls == 1
-        assert tb._model_released_for_idle
-        assert not tb._transcribe_lock.locked()
-
-        # 已釋放後不可每次巡檢都重複 close。
-        assert not await tb._release_model_if_idle()
-        assert model.close_calls == 1
-
-    asyncio.run(scenario())
-
-
-def test_idle_release_skips_any_processing_or_queued_audio(monkeypatch):
-    """下載、前處理、排隊、轉錄或回傳中的任何音檔都必須阻止 idle 釋放。"""
-
-    class _Model:
-        def __init__(self):
-            self.close_calls = 0
-
-        def close(self):
-            self.close_calls += 1
-
-    async def scenario():
-        model = _Model()
-        monkeypatch.setattr(
-            tb, "_config", AppConfig(firered_idle_timeout_sec=1200.0)
-        )
-        monkeypatch.setattr(tb, "_model", model)
-        monkeypatch.setattr(tb, "_transcribe_lock", asyncio.Lock())
-        monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
-        monkeypatch.setattr(tb, "_processing_audio_count", 1)
-        monkeypatch.setattr(tb, "_last_audio_activity_at", 0.0)
-        monkeypatch.setattr(tb, "_model_released_for_idle", False)
-        monkeypatch.setattr(tb, "monotonic", lambda: 9999.0)
-
-        assert not await tb._release_model_if_idle()
-
-        monkeypatch.setattr(tb, "_processing_audio_count", 0)
-        tb._transcription_queue.append(tb._QueuedTranscription("queued.m4a"))
-        assert not await tb._release_model_if_idle()
-        assert model.close_calls == 0
-
-    asyncio.run(scenario())
-
-
-def test_idle_release_rechecks_for_new_audio_after_waiting_for_lock(monkeypatch):
-    """巡檢等 lock 時若有新音檔進來，拿到 lock 後不得依舊關閉模型。"""
-
-    class _Model:
-        def __init__(self):
-            self.close_calls = 0
-
-        def close(self):
-            self.close_calls += 1
-
-    async def scenario():
-        model = _Model()
-        lock = asyncio.Lock()
-        await lock.acquire()
-        monkeypatch.setattr(
-            tb, "_config", AppConfig(firered_idle_timeout_sec=1200.0)
-        )
-        monkeypatch.setattr(tb, "_model", model)
-        monkeypatch.setattr(tb, "_transcribe_lock", lock)
-        monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
-        monkeypatch.setattr(tb, "_processing_audio_count", 0)
-        monkeypatch.setattr(tb, "_last_audio_activity_at", 0.0)
-        monkeypatch.setattr(tb, "_model_released_for_idle", False)
-        monkeypatch.setattr(tb, "monotonic", lambda: 9999.0)
-
-        release_task = asyncio.create_task(tb._release_model_if_idle())
-        await asyncio.sleep(0)
-        assert not release_task.done()
-
-        # 模擬巡檢等待期間，新 handler 已收到並開始處理音檔。
-        monkeypatch.setattr(tb, "_processing_audio_count", 1)
-        lock.release()
-        assert not await release_task
-        assert model.close_calls == 0
-        assert not lock.locked()
 
     asyncio.run(scenario())
 
@@ -1235,39 +1053,6 @@ def test_create_bot_registers_global_error_handler(monkeypatch):
     assert tb._active_transcription_name is None
 
 
-def test_cmd_status_reports_idle_released_model(monkeypatch):
-    """閒置釋放後 /status 的 VRAM 會接近 0，要說明模型已釋放而不是讓人以為壞了。"""
-
-    async def immediate_to_thread(func, *args, **kwargs):
-        return func(*args, **kwargs)
-
-    async def scenario():
-        monkeypatch.setattr(tb, "_config", AppConfig())
-        monkeypatch.setattr(tb, "_model", object())
-        monkeypatch.setattr(tb, "_model_released_for_idle", True)
-        monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
-        monkeypatch.setattr(tb, "_active_transcription_name", None)
-        monkeypatch.setattr(tb.asyncio, "to_thread", immediate_to_thread)
-        monkeypatch.setattr(tb, "_gpu_status_text", lambda: "GPU OK")
-        monkeypatch.setattr(tb, "_ram_status_text", lambda: "")
-
-        update = _fake_update()
-        await tb.cmd_status(update, None)
-        text = update.message.replies[-1]
-        assert "🟢 閒置" in text
-        assert "💤 模型已閒置釋放" in text
-
-        # 切換雙重失敗（_model=None）：要明講目前傳檔會被退回
-        monkeypatch.setattr(tb, "_model", None)
-        monkeypatch.setattr(tb, "_model_released_for_idle", False)
-        await tb.cmd_status(update, None)
-        text = update.message.replies[-1]
-        assert "⚠️ 模型不可用" in text
-        assert "💤" not in text
-
-    asyncio.run(scenario())
-
-
 # =====================================================
 # 遠端引擎（Modal）：進度顯示、結束訊息互斥、關機取消、每日掃除
 # =====================================================
@@ -1315,7 +1100,6 @@ def _run_audio(
         monkeypatch.setattr(tb, "_transcribe_lock", asyncio.Lock())
         monkeypatch.setattr(tb, "_queue_notice_lock", asyncio.Lock())
         monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
-        monkeypatch.setattr(tb, "_processing_audio_count", 0)
         if probe:
             monkeypatch.setattr(tb, "_probe_duration_sec", lambda path: 5.0)
         monkeypatch.setattr(tb, "transcribe_file", fake_transcribe)
@@ -1492,24 +1276,6 @@ def test_failed_stage_edit_still_delivers_transcript(monkeypatch):
     assert message.documents == ["a_逐字稿.txt"]
 
 
-def test_idle_release_ignores_remote_engine_without_close(monkeypatch):
-    config = AppConfig()
-    config.firered_idle_timeout_sec = 60.0
-    monkeypatch.setattr(tb, "_config", config)
-    monkeypatch.setattr(tb, "_model", _RemoteModel())
-    monkeypatch.setattr(tb, "_model_released_for_idle", False)
-    monkeypatch.setattr(tb, "_processing_audio_count", 0)
-    monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
-    monkeypatch.setattr(tb, "_last_audio_activity_at", tb.monotonic() - 3600)
-
-    async def scenario():
-        monkeypatch.setattr(tb, "_transcribe_lock", asyncio.Lock())
-        return await tb._release_model_if_idle()
-
-    assert asyncio.run(scenario()) is False
-    assert tb._model_released_for_idle is False
-
-
 def test_modal_engine_display_name_and_completion_tag(monkeypatch):
     from src.transcriber import TranscriptResult
 
@@ -1671,11 +1437,34 @@ def _status_reply(monkeypatch, model, engine="modal"):
     monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
     monkeypatch.setattr(tb, "_active_transcription_name", None)
     monkeypatch.setattr(tb.asyncio, "to_thread", immediate_to_thread)
-    # 遠端引擎時不該讀本機 RAM：讀了就會在回覆裡看到這個記號
-    monkeypatch.setattr(tb, "_ram_status_text", lambda: "💾 RAM：本機")
     update = _fake_update()
     asyncio.run(tb.cmd_status(update, None))
     return update.message.replies[-1]
+
+
+def _spy_local_hardware(monkeypatch):
+    """Record any read of the bot host's own GPU or RAM."""
+    import src.gpu_status as gpu_status
+
+    reads = []
+    fakes = {
+        "query_nvidia_smi": lambda *a, **k: reads.append("nvidia-smi") or "LOCAL, 1, 2, 3, 4",
+        "read_meminfo_mb": lambda *a, **k: reads.append("meminfo") or (1, 2),
+    }
+    for name, fake in fakes.items():
+        monkeypatch.setattr(gpu_status, name, fake)
+        monkeypatch.setattr(tb, name, fake, raising=False)
+    return reads
+
+
+def test_cmd_status_never_reads_local_hardware(monkeypatch):
+    from src.modal_remote import RemoteGpuStatus
+
+    reads = _spy_local_hardware(monkeypatch)
+
+    _status_reply(monkeypatch, _GpuStatusModel(RemoteGpuStatus("idle", containers=0)))
+
+    assert reads == []
 
 
 def test_cmd_status_shows_remote_gpu_snapshot_with_age(monkeypatch):
@@ -1726,19 +1515,6 @@ def test_cmd_status_remote_gpu_query_failure_still_replies(monkeypatch):
     text = _status_reply(monkeypatch, _GpuStatusModel(error=ConnectionError("down")))
 
     assert "🖥️ GPU：狀態查詢失敗（ConnectionError）" in text
-    assert "💾" not in text
-
-
-@pytest.mark.parametrize("engine", ["modal", "Modal"])
-def test_cmd_status_remote_engine_without_ready_model_skips_local_gpu(monkeypatch, engine):
-    """切換載入中或切換失敗後：引擎是遠端但模型還不能查，不能拿本機顯卡充數。"""
-    local_queries = []
-    monkeypatch.setattr(tb, "query_nvidia_smi", lambda timeout_sec: local_queries.append(1))
-
-    text = _status_reply(monkeypatch, None, engine=engine)
-
-    assert "🖥️ GPU：未就緒" in text.splitlines()
-    assert local_queries == []
     assert "💾" not in text
 
 
@@ -1902,7 +1678,6 @@ def test_cmd_status_full_layout_with_current_step(monkeypatch):
     monkeypatch.setattr(tb, "_active_transcription_name", "voice.ogg")
     monkeypatch.setattr(tb, "_active_status", status_obj)
     monkeypatch.setattr(tb.asyncio, "to_thread", immediate_to_thread)
-    monkeypatch.setattr(tb, "_ram_status_text", lambda: "💾 RAM：本機")  # 遠端引擎不該用到
     update = _fake_update()
     asyncio.run(tb.cmd_status(update, None))
 
@@ -2001,7 +1776,3 @@ def test_html_validator_rejects_stray_brackets():
             _assert_telegram_html(bad)
 
 
-def test_local_ram_line_uses_meminfo_used_and_total(monkeypatch):
-    monkeypatch.setattr(tb, "read_meminfo_mb", lambda: (5222, 15974))
-
-    assert tb._ram_status_text() == "💾 RAM：5.1 / 15.6 GB（33%）"

@@ -54,10 +54,6 @@ class AppConfig:
     # bot 在進轉錄佇列前即拒絕；CLI 模式不受此限（本機刻意操作）
     max_audio_duration_sec: float = 14400.0
 
-    # Bot 閒置多久後關閉 sidecar 釋放 VRAM；0 = 永不自動釋放
-    # （所有引擎皆生效：firered / moss 關 sidecar，breeze 釋放 CT2 模型）
-    firered_idle_timeout_sec: float = 1200.0
-
     # MOSS-Transcribe-Diarize sidecar (Python 3.12 + transformers 5); it labels
     # speakers and times by itself
     moss_python: str = f"{_ENVS_BASE}/venv_moss/bin/python"
@@ -173,14 +169,6 @@ def _validate_config(config: "AppConfig") -> None:
             f"環境變數 MAX_AUDIO_DURATION_SEC 必須是正數，"
             f"目前為 {config.max_audio_duration_sec}"
         )
-    if (
-        not math.isfinite(config.firered_idle_timeout_sec)
-        or config.firered_idle_timeout_sec < 0
-    ):
-        raise ValueError(
-            "環境變數 FIRERED_IDLE_TIMEOUT_SEC 必須是非負的有限數值，"
-            f"目前為 {config.firered_idle_timeout_sec}"
-        )
     # 視窗下限 60 秒：更短的視窗語者對齊用的重疊區會佔掉大半內容
     if not math.isfinite(config.moss_window_sec) or config.moss_window_sec < 60:
         raise ValueError(
@@ -220,7 +208,6 @@ def load_config() -> AppConfig:
         asr_engine=os.getenv("ASR_ENGINE", "modal"),
         enable_timestamps=os.getenv("ENABLE_TIMESTAMPS", "true").lower() == "true",
         max_audio_duration_sec=_env_float("MAX_AUDIO_DURATION_SEC", "14400"),
-        firered_idle_timeout_sec=_env_float("FIRERED_IDLE_TIMEOUT_SEC", "1200"),
         moss_python=os.getenv("MOSS_PYTHON", f"{_ENVS_BASE}/venv_moss/bin/python"),
         moss_model_dir=os.getenv(
             "MOSS_MODEL_DIR",
