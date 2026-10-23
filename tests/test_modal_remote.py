@@ -1428,7 +1428,15 @@ def test_upload_size_switches_to_mb_when_kb_would_reach_1024():
     from src.modal_remote import _format_size
 
     assert _format_size(38_000) == "38 KB"
-    assert _format_size(1_048_575) == "1 MB"
+    assert _format_size(500) == "1 KB"
+    assert _format_size(1_048_575) == "1.00 MB"
+
+
+def test_upload_size_uses_two_decimals_and_keeps_trailing_zero():
+    from src.modal_remote import _format_size
+
+    assert _format_size(1_572_864) == "1.50 MB"
+    assert _format_size(12_939_428) == "12.34 MB"
 
 
 def test_gpu_status_snapshot_carries_container_ram(modal_credentials, audio):
