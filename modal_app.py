@@ -152,7 +152,7 @@ def transcribe_job(job_id: str, audio_path: str, settings: dict) -> dict:
         from src.remote_pipeline import GpuSnapshotSampler, run_job
 
         gpu_name = torch.cuda.get_device_name() if torch.cuda.is_available() else None
-        print(f"[asr-bot] 工作 {job_id} 使用 GPU：{gpu_name}", flush=True)
+        print(f"[asr-bot] job {job_id} uses GPU: {gpu_name}", flush=True)
 
         return run_job(
             job_id,

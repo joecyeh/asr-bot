@@ -51,11 +51,11 @@ DECODE_CHOICES = ("hf", "fast")
 def parse_args():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8083)
-    parser.add_argument("--model-dir", required=True, help="MOSS-Transcribe-Diarize 權重目錄")
+    parser.add_argument("--model-dir", required=True, help="MOSS-Transcribe-Diarize weights directory")
     parser.add_argument("--attn", default="auto", choices=ATTN_CHOICES)
     parser.add_argument("--decode", default="fast", choices=DECODE_CHOICES)
     parser.add_argument("--vram-margin-mib", type=int, default=512,
-                        help="啟動時整卡剩餘顯存扣掉這個額度當作本行程上限；0 = 不設上限")
+                        help="Cap this process at the card's free VRAM at startup minus this margin; 0 = no cap")
     return parser.parse_args()
 
 
@@ -107,10 +107,10 @@ def resolve_decode(choice: str, use_gpu: bool) -> str:
     if choice != "fast":
         return choice
     if not use_gpu:
-        print("[sidecar] --decode fast 只支援 CUDA，改用 hf", flush=True)
+        print("[sidecar] --decode fast needs CUDA; using hf", flush=True)
         return "hf"
     if importlib.util.find_spec("flash_attn") is None:
-        print("[sidecar] --decode fast 需要 flash-attn 套件（未安裝），改用 hf；安裝方式見 README", flush=True)
+        print("[sidecar] --decode fast needs the flash-attn package (not installed); using hf. See the README for installing it", flush=True)
         return "hf"
     return "fast"
 
@@ -144,12 +144,12 @@ def apply_vram_budget(margin_mib: int) -> int:
     free, total = torch.cuda.mem_get_info()
     budget = free - margin_mib * 2**20
     if budget <= 0:
-        print(f"[sidecar] 剩餘顯存 {free / 2**20:.0f} MiB 不足保留額度 {margin_mib} MiB，不設上限", flush=True)
+        print(f"[sidecar] Free VRAM {free / 2**20:.0f} MiB is below the {margin_mib} MiB margin; no cap set", flush=True)
         return 0
     torch.cuda.set_per_process_memory_fraction(budget / total)
     print(
-        f"[sidecar] VRAM 上限 {budget / 2**30:.2f} GiB（整卡 {total / 2**30:.2f}，啟動時已用 "
-        f"{(total - free) / 2**30:.2f}，保留 {margin_mib} MiB）",
+        f"[sidecar] VRAM cap {budget / 2**30:.2f} GiB (card {total / 2**30:.2f}, in use at startup "
+        f"{(total - free) / 2**30:.2f}, margin {margin_mib} MiB)",
         flush=True,
     )
     return budget
@@ -163,7 +163,7 @@ def _cudagraph_pool_bytes() -> int:
 
 def _load_model() -> None:
     global MODEL, PROCESSOR, DEVICE, ATTN, DECODE
-    print("[sidecar] 載入 MOSS-Transcribe-Diarize...", flush=True)
+    print("[sidecar] Loading MOSS-Transcribe-Diarize...", flush=True)
     t0 = time.perf_counter()
     use_gpu = torch.cuda.is_available()
     if use_gpu:
@@ -187,7 +187,7 @@ def _load_model() -> None:
     if DECODE == "fast":
         _setup_fast_decode()
     print(
-        f"[sidecar] 模型就緒（{DEVICE}，attn={ATTN}，decode={DECODE}，{time.perf_counter() - t0:.1f}s）",
+        f"[sidecar] Model ready ({DEVICE}, attn={ATTN}, decode={DECODE}, {time.perf_counter() - t0:.1f}s)",
         flush=True,
     )
 
@@ -453,7 +453,7 @@ def transcribe_path(wav_path: str, req_id: str, max_new_tokens: int) -> tuple[st
             # client's retry with a smaller window has room
             _release_gpu_unlocked()
             raise WindowTooLarge(
-                f"視窗 {len(audio) / SR:.0f}s 推論 CUDA OOM，請縮小 MOSS_WINDOW_SEC"
+                f"CUDA OOM while inferring a {len(audio) / SR:.0f}s window; lower MOSS_WINDOW_SEC"
             )
 
     if use_gpu and DECODE == "fast":
@@ -467,13 +467,13 @@ def transcribe_path(wav_path: str, req_id: str, max_new_tokens: int) -> tuple[st
     finished = time.perf_counter()
     generation_sec = finished - prepared
     print(
-        f"[sidecar] MOSS 完成：音訊 {len(audio) / SR:.1f}s，"
-        f"前處理 {prepared - started:.2f}s，生成 {generation_sec:.2f}s，"
-        f"{len(generated)} tokens，{len(generated) / max(generation_sec, 1e-9):.1f} token/s，"
+        f"[sidecar] MOSS done: audio {len(audio) / SR:.1f}s, "
+        f"preprocessing {prepared - started:.2f}s, generation {generation_sec:.2f}s, "
+        f"{len(generated)} tokens, {len(generated) / max(generation_sec, 1e-9):.1f} token/s, "
         f"cancelled={criteria.triggered}"
-        + (f"，峰值 VRAM 已配置 {torch.cuda.max_memory_allocated() / 1024**3:.2f} GiB／"
-           f"保留 {torch.cuda.max_memory_reserved() / 1024**3:.2f} GiB"
-           f"（graph 池 {_cudagraph_pool_bytes() / 1024**3:.2f} GiB）" if use_gpu else ""),
+        + (f", peak VRAM allocated {torch.cuda.max_memory_allocated() / 1024**3:.2f} GiB / "
+           f"reserved {torch.cuda.max_memory_reserved() / 1024**3:.2f} GiB"
+           f" (graph pools {_cudagraph_pool_bytes() / 1024**3:.2f} GiB)" if use_gpu else ""),
         flush=True,
     )
     return raw, criteria.triggered
@@ -526,7 +526,7 @@ class Handler(BaseHTTPRequestHandler):
                 if DEVICE.startswith("cuda"):
                     _gpu_worker.submit(_release_gpu).result()
             except Exception as e:  # the client must learn of a failed release (it then closes the sidecar)
-                print(f"[sidecar] /release 失敗：{type(e).__name__}: {e}", flush=True)
+                print(f"[sidecar] /release failed: {type(e).__name__}: {e}", flush=True)
                 self._reply(500, {"error": f"{type(e).__name__}: {e}"})
                 return
             self._reply(200, {"ok": True})
@@ -554,7 +554,7 @@ class Handler(BaseHTTPRequestHandler):
             print(f"[sidecar] {e}", flush=True)
             self._reply(503, {"error": str(e), "oom": True})
         except Exception as e:  # one failed request must not bring down the server
-            print(f"[sidecar] transcribe 錯誤：{type(e).__name__}: {e}", flush=True)
+            print(f"[sidecar] transcribe error: {type(e).__name__}: {e}", flush=True)
             self._reply(500, {"error": f"{type(e).__name__}: {e}"})
 
     def log_message(self, fmt, *args):  # silence the per-request log

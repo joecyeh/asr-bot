@@ -140,7 +140,7 @@ def worker(args):
         sidecar_log = Path(model._log_path)
         if sidecar_log.exists():
             shutil.copy2(sidecar_log, args.output / "sidecar.log")
-            report["generated_tokens"] = [int(n) for n in re.findall(r"，(\d+) tokens，", sidecar_log.read_text())]
+            report["generated_tokens"] = [int(n) for n in re.findall(r", (\d+) tokens, ", sidecar_log.read_text())]
         tokens = report.get("generated_tokens", [])
         if len(tokens) != len(report["windows"]):
             raise RuntimeError("Missing generation counts; cannot verify truncation")

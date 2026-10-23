@@ -32,11 +32,11 @@ def main():
     parser.add_argument("--max-new-tokens", type=int)
     args = parser.parse_args()
     if args.repeats < 1 or (args.max_new_tokens is not None and args.max_new_tokens < 1):
-        parser.error("repeats / max-new-tokens 必須大於 0")
+        parser.error("repeats / max-new-tokens must be greater than 0")
     if not args.input.is_file():
-        parser.error("輸入音檔不存在")
+        parser.error("The input audio does not exist")
     if args.output and args.output.resolve() == args.input.resolve():
-        parser.error("報告不可覆寫輸入音訊")
+        parser.error("The report must not overwrite the input audio")
 
     # 只使用本機權重，不因效能測試下載檔案。
     os.environ["HF_HUB_OFFLINE"] = "1"
@@ -51,11 +51,11 @@ def main():
         sys.argv = saved_argv
     torch = server.torch
     if not torch.cuda.is_available():
-        parser.error("此比較需要可用的 CUDA GPU")
+        parser.error("This comparison needs a working CUDA GPU")
     info = server.sf.info(str(args.input))
     duration = info.frames / info.samplerate
     if duration <= 0:
-        parser.error("音訊不得為空")
+        parser.error("The audio must not be empty")
     limit = args.max_new_tokens or int(duration * 10) + 512
     server._load_model()
 

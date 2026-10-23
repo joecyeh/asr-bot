@@ -26,7 +26,7 @@ def query_nvidia_smi(timeout_sec: float) -> str:
         timeout=timeout_sec,
     )
     if proc.returncode != 0 or not proc.stdout.strip():
-        raise NvidiaSmiNoOutput("nvidia-smi 無輸出")
+        raise NvidiaSmiNoOutput("nvidia-smi printed nothing")
     return proc.stdout.strip()
 
 

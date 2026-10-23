@@ -58,7 +58,7 @@ class SidecarModel(ASRModelBase):
             # GPU; before later runs MOSS gives VRAM back through /release
             self._check_prerequisites()
             self._logger.info(
-                f"{self._display_name} 將在人聲增強完成、首次轉錄時載入"
+                f"{self._display_name} will load at the first transcription, after vocal enhancement"
             )
         else:
             self._start_sidecar()
@@ -97,13 +97,13 @@ class SidecarModel(ASRModelBase):
         existing = self._probe_health()
         if existing is not None:
             raise RuntimeError(
-                f"port {self._port} 已有 sidecar 在運作"
-                f"（pid={existing.get('pid', '?')}）。"
-                f"請先終止殘留行程，或以 {self._port_env_name} 指定其他 port。"
+                f"Port {self._port} already has a sidecar running"
+                f" (pid={existing.get('pid', '?')}). "
+                f"Stop the leftover process first, or set another port with {self._port_env_name}."
             )
 
         self._logger.info(
-            f"正在啟動 {self._display_name} sidecar（port {self._port}）..."
+            f"Starting the {self._display_name} sidecar (port {self._port})..."
         )
         # Sidecar output goes to a log file so a failed start can be traced. It is
         # truncated on every start: debugging needs the latest start, and appending
@@ -132,8 +132,8 @@ class SidecarModel(ASRModelBase):
         while time.monotonic() < deadline:
             if self._proc and self._proc.poll() is not None:
                 raise RuntimeError(
-                    f"{self._display_name} sidecar 啟動失敗"
-                    f"（exit code {self._proc.returncode}），詳見 {self._log_path}"
+                    f"{self._display_name} sidecar failed to start"
+                    f" (exit code {self._proc.returncode}); see {self._log_path}"
                 )
             info = self._probe_health(timeout=5)
             if info is not None:
@@ -141,23 +141,23 @@ class SidecarModel(ASRModelBase):
                 # health from an orphan)
                 if info.get("pid") != (self._proc.pid if self._proc else None):
                     raise RuntimeError(
-                        f"port {self._port} 被其他 sidecar 佔用"
-                        f"（回應者 pid={info.get('pid')}，"
-                        f"本行程 pid={self._proc.pid if self._proc else '?'}）"
+                        f"Port {self._port} is taken by another sidecar"
+                        f" (responder pid={info.get('pid')}, "
+                        f"our pid={self._proc.pid if self._proc else '?'})"
                     )
                 if info.get("status") == "ok":
                     self._on_ready(info)
                     return
             time.sleep(2)
         raise TimeoutError(
-            f"{self._display_name} sidecar {self._startup_timeout_sec}s 內未就緒，"
-            f"詳見 {self._log_path}"
+            f"{self._display_name} sidecar not ready within {self._startup_timeout_sec}s; "
+            f"see {self._log_path}"
         )
 
     def _on_ready(self, info: dict) -> None:
         """Log line when the sidecar is ready; subclasses may override it to log more."""
         self._logger.info(
-            f"{self._display_name} sidecar 就緒（device={info.get('device')}）✓"
+            f"{self._display_name} sidecar ready (device={info.get('device')}) ✓"
         )
 
     def _terminate_proc(self) -> None:
@@ -176,14 +176,14 @@ class SidecarModel(ASRModelBase):
                     # VRAM. Do not stay silent: log the PID for manual action; the port
                     # check on the next start prevents sharing
                     self._logger.error(
-                        f"{self._display_name} sidecar(PID {self._proc.pid})SIGKILL 後 "
-                        f"5 秒內未回收,可能仍佔用 port/VRAM;"
-                        f"若後續啟動失敗請手動 kill -9 {self._proc.pid}"
+                        f"{self._display_name} sidecar (PID {self._proc.pid}) was not reaped "
+                        f"within 5 seconds of SIGKILL and may still hold the port/VRAM; "
+                        f"if a later start fails, kill it by hand: kill -9 {self._proc.pid}"
                     )
         self._proc = None
 
     def _restart(self) -> None:
-        self._logger.warning(f"重啟 {self._display_name} sidecar...")
+        self._logger.warning(f"Restarting the {self._display_name} sidecar...")
         self._terminate_proc()
         self._start_sidecar()
 
@@ -221,7 +221,7 @@ class SidecarModel(ASRModelBase):
         self._start_thread = None
         if self._start_error is not None:
             self._logger.warning(
-                f"{self._display_name} sidecar 背景啟動失敗：{self._start_error}"
+                f"{self._display_name} sidecar failed to start in the background: {self._start_error}"
             )
             self._start_error = None
 
@@ -231,7 +231,7 @@ class SidecarModel(ASRModelBase):
         if self._proc and self._proc.poll() is None:
             return False
         self._logger.warning(
-            f"{self._display_name} sidecar 已終止，嘗試重新啟動..."
+            f"{self._display_name} sidecar has exited; trying to restart it..."
         )
         self._start_sidecar()
         return True
@@ -276,7 +276,7 @@ class SidecarModel(ASRModelBase):
             raise self._http_error(e) from e
         except (urllib.error.URLError, OSError, socket.timeout) as e:
             reason = getattr(e, "reason", e)
-            self._logger.warning(f"sidecar 連線異常（{reason}），重啟後重試一次")
+            self._logger.warning(f"sidecar connection error ({reason}); restarting and retrying once")
             self._restart()
             try:
                 return send()
@@ -295,6 +295,6 @@ class SidecarModel(ASRModelBase):
     def _make_http_error(self, code: int, body: dict, reason) -> RuntimeError:
         """Build the exception from the sidecar's error response; subclasses may classify by the body."""
         return RuntimeError(
-            f"{self._display_name} sidecar 轉錄失敗（HTTP {code}）："
+            f"{self._display_name} sidecar transcription failed (HTTP {code}): "
             f"{body.get('error') or reason}"
         )

@@ -1,7 +1,7 @@
 """
-Traditional Chinese logging module.
+Logging module.
 
-Provides a uniform log format and Traditional Chinese messages.
+Provides a uniform log format.
 """
 
 import logging
@@ -47,7 +47,7 @@ class SafeStreamHandler(logging.StreamHandler):
 
 def get_logger(name: str, level: str = "INFO") -> logging.Logger:
     """
-    Get a Traditional Chinese Logger instance.
+    Get a Logger instance.
 
     Args:
         name: Logger name.

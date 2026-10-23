@@ -58,27 +58,27 @@ def run_cli(args):
     # bot running at the same time is still processing are not deleted)
     cleanup_stale_temp_files()
 
-    logger.info(f"輸入音檔：{args.input}")
+    logger.info(f"Input audio: {args.input}")
 
     # Check the input and output paths before transcribing, so a long recording does
     # not finish only to find the output cannot be written
     if not os.path.isfile(args.input):
-        logger.error(f"找不到輸入音檔：{args.input}")
+        logger.error(f"Input audio not found: {args.input}")
         sys.exit(1)
 
     if args.output:
         if os.path.abspath(args.output) == os.path.abspath(args.input):
-            logger.error("輸出路徑不可與輸入音檔相同（會覆寫原始錄音）")
+            logger.error("The output path must differ from the input audio (it would overwrite the original recording)")
             sys.exit(1)
         output_dir = os.path.dirname(os.path.abspath(args.output))
         if not os.path.isdir(output_dir):
-            logger.error(f"輸出目錄不存在：{output_dir}")
+            logger.error(f"Output directory does not exist: {output_dir}")
             sys.exit(1)
         # Atomic-write temp files left in the output directory when the CLI was killed
         _cleanup_stale_cli_tmp(output_dir)
 
     # Load the model
-    logger.info(f"ASR 引擎：{config.asr_engine}")
+    logger.info(f"ASR engine: {config.asr_engine}")
     logger.info("Setting up the remote engine and checking the GPU container deployment...")
     model = load_model(config)
 
@@ -86,7 +86,7 @@ def run_cli(args):
     result = transcribe_file(model, args.input, config)
 
     if not result.text.strip() and not (result.formatted_text or "").strip():
-        logger.warning("未偵測到語音內容")
+        logger.warning("No speech detected")
         sys.exit(1)
 
     # Prepare the output text
@@ -111,10 +111,10 @@ def run_cli(args):
                     f.write("\n")
             os.replace(tmp_out, args.output)
             tmp_out = None
-            logger.info(f"逐字稿已儲存至：{args.output}（{len(output_text)} 字）")
+            logger.info(f"Transcript saved to {args.output} ({len(output_text)} characters)")
         except OSError as e:
             # If writing fails, print to the terminal instead so the transcript is kept
-            logger.error(f"寫入 {args.output} 失敗（{e}），改輸出到終端：")
+            logger.error(f"Writing {args.output} failed ({e}); printing to the terminal instead:")
             write_console_text(output_text)
             sys.exit(1)
         finally:
@@ -137,12 +137,12 @@ def run_bot():
     logger = get_logger("bot", config.log_level)
 
     logger.info("=" * 50)
-    logger.info("ASR Bot 啟動中...")
+    logger.info("Starting ASR Bot...")
     logger.info("=" * 50)
 
     # Check the Telegram token
     if not config.telegram_bot_token or config.telegram_bot_token == "your-telegram-bot-token-here":
-        logger.error("錯誤：請在 .env 檔案中設定有效的 TELEGRAM_BOT_TOKEN")
+        logger.error("Error: set a valid TELEGRAM_BOT_TOKEN in the .env file")
         sys.exit(1)
 
     # Show the settings
@@ -150,37 +150,37 @@ def run_bot():
         "modal": "MOSS-Transcribe-Diarize on a Modal GPU (modal_app.py)",
     }.get(config.asr_engine.lower(), "")
     logger.info(
-        f"ASR 引擎：{config.asr_engine}"
-        + (f"（{engine_desc}）" if engine_desc else "")
+        f"ASR engine: {config.asr_engine}"
+        + (f" ({engine_desc})" if engine_desc else "")
     )
-    logger.info(f"啟用時間戳記：{config.enable_timestamps}")
+    logger.info(f"Timestamps enabled: {config.enable_timestamps}")
 
     # Load the model
     logger.info("Setting up the remote engine and checking the GPU container deployment...")
     model = load_model(config)
 
     # Start the bot
-    logger.info("正在啟動 Telegram Bot...")
+    logger.info("Starting the Telegram Bot...")
     app = create_bot(model, config)
     del model
 
-    logger.info("✅ ASR Bot 已就緒，等待使用者訊息...")
+    logger.info("✅ ASR Bot is ready, waiting for user messages...")
     app.run_polling(drop_pending_updates=True)
 
 
 def main():
     parser = argparse.ArgumentParser(
-        description="ASR 語音轉文字工具（MOSS-Transcribe-Diarize，在 GPU 容器上執行）",
+        description="ASR speech-to-text tool (MOSS-Transcribe-Diarize, run in the GPU container)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
-使用範例：
-  # CLI 模式 — 轉錄音檔並輸出到終端
-  python3 main.py --input 會議錄音.m4a
+Examples:
+  # CLI mode: transcribe an audio file and print it to the terminal
+  python3 main.py --input meeting.m4a
 
-  # CLI 模式 — 轉錄音檔並儲存到檔案
-  python3 main.py --input 會議錄音.m4a --output 逐字稿.txt
+  # CLI mode: transcribe an audio file and save it to a file
+  python3 main.py --input meeting.m4a --output transcript.txt
 
-  # Telegram Bot 模式（需先設定 .env 中的 TELEGRAM_BOT_TOKEN）
+  # Telegram Bot mode (set TELEGRAM_BOT_TOKEN in .env first)
   python3 main.py -b
         """,
     )
@@ -189,19 +189,19 @@ def main():
     group.add_argument(
         "--input", "-i",
         type=str,
-        help="輸入音訊檔案路徑（m4a/mp3/ogg/wav/flac 等）",
+        help="Input audio file path (m4a/mp3/ogg/wav/flac, etc.)",
     )
     group.add_argument(
         "--bot", "-b",
         action="store_true",
-        help="啟動 Telegram Bot 模式（預設）",
+        help="Start Telegram Bot mode (the default)",
     )
 
     parser.add_argument(
         "--output", "-o",
         type=str,
         default=None,
-        help="輸出逐字稿檔案路徑（僅 CLI 模式，省略則輸出到終端）",
+        help="Output transcript file path (CLI mode only; prints to the terminal when omitted)",
     )
 
     args = parser.parse_args()

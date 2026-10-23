@@ -44,8 +44,8 @@ def main():
     parser.add_argument("--model-dir", type=Path, default=ROOT / "envs/pretrained_models/MOSS-Transcribe-Diarize")
     parser.add_argument("--modes", nargs="+", default=["dynamic", "static", "static_compile"])
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--head", type=int, default=500, help="前 N 個 token 的平均")
-    parser.add_argument("--tail", type=int, default=500, help="後 N 個 token 的平均")
+    parser.add_argument("--head", type=int, default=500, help="Average over the first N tokens")
+    parser.add_argument("--tail", type=int, default=500, help="Average over the last N tokens")
     args = parser.parse_args()
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
@@ -53,7 +53,7 @@ def main():
     server = load_server(args.model_dir)
     torch = server.torch
     if not torch.cuda.is_available():
-        parser.error("需要 CUDA GPU")
+        parser.error("Needs a CUDA GPU")
     server._load_model()
     MODEL, PROCESSOR, DEVICE = server.MODEL, server.PROCESSOR, server.DEVICE
 
