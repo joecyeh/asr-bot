@@ -313,6 +313,18 @@ def test_gpu_sample_writes_its_own_key_with_raw_csv_and_wall_time():
     assert writes == [("abc:gpu", {"csv": "NVIDIA L40S, 2048, 46068, 37, 41", "at": 1_700_000_000})]
 
 
+def test_gpu_sample_is_logged(monkeypatch):
+    spy = _SpyLogger()
+    monkeypatch.setattr(remote_pipeline, "_logger", lambda: spy)
+
+    _sampler(lambda key, payload: None, read_ram=lambda: 6144).sample_once()
+
+    assert any(
+        "NVIDIA L40S, 2048, 46068, 37, 41" in message and "6144" in message
+        for _, message in spy.records
+    )
+
+
 def test_gpu_sample_write_failure_only_warns(monkeypatch):
     spy = _SpyLogger()
     monkeypatch.setattr(remote_pipeline, "_logger", lambda: spy)
