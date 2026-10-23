@@ -168,7 +168,7 @@ class _TranscriptionStatus:
         self.duration_sec: float | None = None
         self.started_at: float | None = None  # 輪到這一件（進轉錄席位）的時間
         self._plan: list[str] = []
-        self._events: list[tuple[str, float]] = []
+        self._events: list[tuple[str, float, str | None]] = []
 
     def _render(self) -> str:
         return tt.render_progress(
@@ -188,13 +188,13 @@ class _TranscriptionStatus:
             self._plan = tt.progress_plan(enable_vocal_separation)
             await _edit_transcription_status(self._message, self._render())
 
-    async def stage(self, text: str) -> None:
+    async def stage(self, text: str, run=None) -> None:
         # 進鎖前取時間：鎖裡可能還在等前一筆 Telegram 編輯，等待不該算進前一步的耗時
         at = monotonic()
         async with self._lock:
             if self._finished:
                 return
-            self._events.append((text, at))
+            self._events.append((text, at, run))
             await _edit_transcription_status(self._message, self._render())
 
     async def finish(self, text: str) -> None:
@@ -211,14 +211,15 @@ def _remote_progress_callback(status: _TranscriptionStatus):
     回傳排好的 concurrent future（呼叫端可選擇等待；轉錄本身不等）。
     """
     loop = asyncio.get_running_loop()
-    last = {"text": None}
+    last = {"key": None}
 
     def on_progress(text: str, run=None):
-        # run (the container run's id) is not used yet; texts are deduplicated alone
-        if text == last["text"]:
+        # Only a repeat within one container run is dropped: a rerun's first stage
+        # often repeats the last text and must still reach the step list
+        if (run, text) == last["key"]:
             return None
-        last["text"] = text
-        return asyncio.run_coroutine_threadsafe(status.stage(text), loop)
+        last["key"] = (run, text)
+        return asyncio.run_coroutine_threadsafe(status.stage(text, run), loop)
 
     return on_progress
 
