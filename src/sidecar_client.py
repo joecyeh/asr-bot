@@ -58,8 +58,8 @@ class SidecarModel(ASRModelBase):
             )
         else:
             self._start_sidecar()
-        # atexit 由 _start_sidecar／close 配對管理（unregister+register），
-        # 避免 /model 反覆切換時 bound method 無上限累積、實例無法回收
+        # _start_sidecar and close pair atexit unregister/register, so restarts do not
+        # pile up bound methods that keep the instance alive
 
     # ---- 子類別介面 ----
 
