@@ -1,55 +1,56 @@
-# asr_bot 一鍵啟動:自架 Telegram Bot API server + ASR bot 本體
+# asr_bot in one command: self-hosted Telegram Bot API server + the ASR bot itself
 #
-# 啟動:docker compose up -d
-# 停止:docker compose down
-# 看 log:docker compose logs -f asr-bot
-# 改了 Dockerfile 才需要:docker compose up -d --build
+# Start: docker compose up -d
+# Stop: docker compose down
+# Logs: docker compose logs -f asr-bot
+# Only after changing the Dockerfile: docker compose up -d --build
 #
-# 前置需求:
-# - .env 填好(TELEGRAM_BOT_TOKEN、TELEGRAM_API_ID/HASH、TELEGRAM_LOCAL_DIR 等)
+# Prerequisites:
+# - .env filled in (TELEGRAM_BOT_TOKEN, TELEGRAM_API_ID/HASH, TELEGRAM_LOCAL_DIR, etc.)
 # - The main .venv built on the host (the container mounts it, see the Dockerfile),
 #   and the GPU side deployed with modal deploy modal_app.py; the bot host needs
 #   no GPU, since every file is transcribed on Modal
-# - 必須在專案根目錄執行 docker compose(路徑以 ${PWD} 推導,
-#   「主機與容器同一絕對路徑」的掛載策略見 Dockerfile 說明)
+# - Run docker compose from the project root (paths are derived from ${PWD}; the
+#   Dockerfile explains why host and container use the same absolute paths)
 #
-# 注意:asr-bot 容器與主機端 `python main.py --bot` 不能同時跑
-# (兩個 getUpdates 輪詢會互搶)。
+# Note: the asr-bot container and `python main.py --bot` on the host must not run together
+# (the two getUpdates pollers would take each other's updates).
 
 services:
   telegram-bot-api:
     image: aiogram/telegram-bot-api:latest
     container_name: asr-bot-telegram-api
     restart: unless-stopped
-    # 以主機使用者的 uid 執行(預設 entrypoint 會切到容器內使用者,
-    # 寫出的檔案 600/messagebus,bot 讀不到共享目錄的音檔)。
-    # 主機 uid/gid 非 1000 時以 HOST_UID/HOST_GID 環境變數覆蓋
+    # Run as the host user's uid (the default entrypoint switches to a user inside the
+    # container whose files are 600/messagebus, so the bot cannot read the shared audio).
+    # Override with HOST_UID/HOST_GID when the host uid/gid is not 1000
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     entrypoint: []
     command:
       - telegram-bot-api
       - --dir=/var/lib/telegram-bot-api
-      # 不用 /tmp/telegram-bot-api:image 內該目錄為 101:101/755,uid 1000 不可寫
+      # Not /tmp/telegram-bot-api: in the image it is 101:101/755, not writable by uid 1000
       - --temp-dir=/tmp
       - --http-port=8081
       - --local
     environment:
       TELEGRAM_API_ID: ${TELEGRAM_API_ID}
       TELEGRAM_API_HASH: ${TELEGRAM_API_HASH}
-      # local 模式:getFile 回傳絕對路徑,bot 直接從共享目錄讀檔
-      # (非 local 模式下 PTB 會把絕對路徑拼成 HTTP URL → 404)
+      # Local mode: getFile returns an absolute path and the bot reads the file from
+      # the shared directory (otherwise PTB turns the absolute path into an HTTP URL → 404)
       TELEGRAM_LOCAL: 1
     ports:
-      # 保留 localhost 綁定,主機端 CLI / 除錯仍可直連;不對外網開放
+      # localhost only: the host CLI and debugging can still connect, the outside cannot
       - "127.0.0.1:8081:8081"
     volumes:
-      # 此 image 的工作目錄固定為 /var/lib/telegram-bot-api(不支援改路徑),
-      # 掛上主機的 TELEGRAM_LOCAL_DIR;bot 端會把 getFile 回傳的
-      # /var/lib/telegram-bot-api/... 前綴轉換回主機路徑後直接讀檔。
-      # 主機側必須是 WSL 原生 ext4——NTFS 掛載(/mnt/*)會讓 tdlib
-      # binlog rename 失敗導致無限 crash。
+      # This image's working directory is fixed at /var/lib/telegram-bot-api (it cannot
+      # be changed), so the host's TELEGRAM_LOCAL_DIR is mounted there; the bot maps the
+      # /var/lib/telegram-bot-api/... prefix that getFile returns back to the host path
+      # and reads the file directly.
+      # The host side must be native WSL ext4: on an NTFS mount (/mnt/*) the tdlib
+      # binlog rename fails and the server crashes over and over.
       - ${TELEGRAM_LOCAL_DIR}:/var/lib/telegram-bot-api
-    # 硬體用量上限:server 很輕(常駐約 100-200MB),這裡設保險絲
+    # Resource caps: the server is light (about 100-200MB resident); these are a fuse
     mem_limit: 512m
     cpus: 1.0
 
@@ -65,23 +66,23 @@ services:
     # On shutdown the bot first cancels the running GPU job so it stops billing
     stop_grace_period: 30s
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
-    # CMD 的相對路徑(./.venv/bin/python)以此為基準,見 Dockerfile
+    # The relative path in CMD (./.venv/bin/python) resolves from here, see the Dockerfile
     working_dir: ${PWD}
     environment:
-      # 走 compose 內部網路連 API server,覆蓋 .env 的 localhost:8081
-      # (config.py 的 load_dotenv 不會覆蓋既有環境變數,所以這裡優先)
+      # Reach the API server over the compose network, overriding localhost:8081 in .env
+      # (load_dotenv in config.py does not override existing variables, so this wins)
       TELEGRAM_API_BASE_URL: http://telegram-bot-api:8081
       # No real home inside the container: point HOME at the host's, which the uv
       # mount below and the Modal client (~/.modal.toml lookup) rely on
-      # (:? 守衛:HOME 未設時直接報錯,不渲染出錯誤的根目錄掛載)
+      # (the :? guard errors out when HOME is unset rather than render a wrong root mount)
       HOME: ${HOME:?HOME must be set}
-      # log 時間戳用本地時區(映像內裝了 tzdata)
+      # Log timestamps in the local time zone (the image has tzdata)
       TZ: Asia/Taipei
     volumes:
       # The project: code, .env and the main .venv
       - ${PWD}:${PWD}
-      # venv 的 python 是 uv 管理直譯器的 symlink,必須以相同路徑掛入
+      # The venv's python is a symlink to a uv-managed interpreter; mount it at the same path
       - ${HOME}/.local/share/uv:${HOME}/.local/share/uv:ro
-      # 與 telegram-bot-api 的共享下載目錄:路徑轉換後 bot 以主機路徑讀檔,
-      # 容器內必須看到同一路徑
+      # Download directory shared with telegram-bot-api: after the path mapping the bot
+      # reads files by their host path, so the container must see the same path
       - ${TELEGRAM_LOCAL_DIR}:${TELEGRAM_LOCAL_DIR}

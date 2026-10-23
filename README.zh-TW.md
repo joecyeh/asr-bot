@@ -222,6 +222,8 @@ bot 照常收檔，把原始音檔上傳到 GPU 容器並輪詢結果；上面�
 上每次 push／PR 都會跑。GPU 相關行為（解碼速度、VRAM、多檔常駐）由
 [`scripts/`](scripts/README.md) 的工具量測。
 
+Telegram 介面刻意使用繁體中文；程式的註解、docstring 與日誌則用英文。
+
 ---
 
 ## 📁 專案結構

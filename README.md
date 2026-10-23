@@ -272,6 +272,9 @@ and the same suite runs in GitHub Actions on every push and pull request. GPU
 behaviour (decode speed, VRAM, multi-file residency) is covered by the tools in
 [`scripts/`](scripts/README.md).
 
+The Telegram interface is in Traditional Chinese on purpose; code comments,
+docstrings and logs are in English.
+
 ---
 
 ## 📁 Project Layout
