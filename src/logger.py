@@ -1,7 +1,7 @@
 """
-繁體中文日誌模組。
+Traditional Chinese logging module.
 
-提供統一的日誌格式與繁體中文訊息。
+Provides a uniform log format and Traditional Chinese messages.
 """
 
 import logging
@@ -9,13 +9,13 @@ import sys
 
 
 def _encode_for_stream(text: str, stream) -> str:
-    """將字串轉為目前輸出流可接受的內容。"""
+    """Convert the string into something the current output stream accepts."""
     encoding = getattr(stream, "encoding", None) or "utf-8"
     return text.encode(encoding, errors="replace").decode(encoding, errors="replace")
 
 
 def write_console_text(text: str, stream=None) -> None:
-    """安全寫入終端，遇到不支援字元時自動降級。"""
+    """Write to the terminal safely, degrading characters the stream does not support."""
     target = stream or sys.stdout
     payload = text if text.endswith("\n") else text + "\n"
     try:
@@ -27,7 +27,7 @@ def write_console_text(text: str, stream=None) -> None:
 
 
 class SafeStreamHandler(logging.StreamHandler):
-    """避免 Windows cp950 等輸出流因特殊字元寫入失敗。"""
+    """Keeps writes to streams such as Windows cp950 from failing on special characters."""
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
@@ -47,20 +47,21 @@ class SafeStreamHandler(logging.StreamHandler):
 
 def get_logger(name: str, level: str = "INFO") -> logging.Logger:
     """
-    取得繁體中文 Logger 實例。
+    Get a Traditional Chinese Logger instance.
 
     Args:
-        name: Logger 名稱。
-        level: 日誌等級（DEBUG / INFO / WARNING / ERROR）。
+        name: Logger name.
+        level: Log level (DEBUG / INFO / WARNING / ERROR).
 
     Returns:
-        logging.Logger: 設定好的 Logger。
+        logging.Logger: The configured Logger.
     """
     logger = logging.getLogger(name)
     resolved_level = getattr(logging, level.upper(), logging.INFO)
 
     if logger.handlers:
-        # 已存在的 logger 也要更新等級，LOG_LEVEL 才不會被首次呼叫定終身
+        # Update the level of an existing logger too, so the first call does not fix
+        # LOG_LEVEL for good
         logger.setLevel(resolved_level)
         for existing_handler in logger.handlers:
             existing_handler.setLevel(resolved_level)
@@ -78,7 +79,7 @@ def get_logger(name: str, level: str = "INFO") -> logging.Logger:
     handler.setFormatter(formatter)
     logger.addHandler(handler)
 
-    # 防止日誌重複輸出
+    # Keep log lines from being printed twice
     logger.propagate = False
 
     return logger

@@ -1,8 +1,10 @@
 """
-nvidia-smi 查詢與格式化。
+nvidia-smi query and formatting.
 
-本機 /status 與 Modal 容器內的 GPU 快照共用：容器只回傳原始 CSV，bot 用同一個
-格式化函式顯示，兩邊的欄位與文字不會各寫一份而漸漸不一致。
+Shared by the local /status and the GPU snapshots in the Modal container: the
+container returns only the raw CSV and the bot formats it with the same function, so
+the two sides do not keep separate copies of the fields and text that slowly drift
+apart.
 """
 
 import subprocess
@@ -12,11 +14,11 @@ _QUERY_FIELDS = "name,memory.used,memory.total,utilization.gpu,temperature.gpu"
 
 
 class NvidiaSmiNoOutput(RuntimeError):
-    """nvidia-smi 有執行但沒有輸出（或結束碼非 0）。"""
+    """nvidia-smi ran but printed nothing (or exited non-zero)."""
 
 
 def query_nvidia_smi(timeout_sec: float) -> str:
-    """回傳 nvidia-smi 的原始 CSV（每張卡一列）；找不到指令或逾時照原樣拋出。"""
+    """Return nvidia-smi's raw CSV (one row per card); a missing command or a timeout is raised as is."""
     proc = subprocess.run(
         ["nvidia-smi", f"--query-gpu={_QUERY_FIELDS}", "--format=csv,noheader,nounits"],
         capture_output=True,
@@ -30,9 +32,11 @@ def query_nvidia_smi(timeout_sec: float) -> str:
 
 def format_gpu_rows(csv_text: str, name_suffix: str = "") -> str:
     """
-    把 `query_nvidia_smi` 的輸出排成 /status 的 GPU 文字；name_suffix 接在型號後面。
+    Lay out the output of `query_nvidia_smi` as the /status GPU text; name_suffix goes
+    after the model name.
 
-    Telegram 訊息以 HTML 送出，型號來自外部程式輸出，一律 escape。
+    Telegram messages are sent as HTML and the model name comes from an external
+    program's output, so it is always escaped.
     """
     lines = []
     for row in csv_text.strip().splitlines():
@@ -48,7 +52,7 @@ def format_gpu_rows(csv_text: str, name_suffix: str = "") -> str:
 
 
 def read_meminfo_mb(meminfo_path: str = "/proc/meminfo") -> tuple[int, int]:
-    """(已用, 總量) MiB；已用 ＝ MemTotal − MemAvailable（不是 MemFree：快取可回收）。"""
+    """(used, total) MiB; used = MemTotal − MemAvailable (not MemFree: the cache can be reclaimed)."""
     info = {}
     with open(meminfo_path, encoding="utf-8") as f:
         for line in f:
@@ -60,14 +64,15 @@ def read_meminfo_mb(meminfo_path: str = "/proc/meminfo") -> tuple[int, int]:
 
 def read_used_ram_mb(meminfo_path: str = "/proc/meminfo") -> int:
     """
-    已用記憶體（MiB），給 Modal 容器的 GPU 快照用。
+    Used memory (MiB), for the GPU snapshots in the Modal container.
 
-    容器（gVisor）裡 MemTotal 是整台實體主機的，不能當總量，但已用量會隨容器自己的
-    用量變動（2026-10 實測：配置 2 GB 後從約 54 MB 變成約 2.1 GB）。
+    Inside the container (gVisor) MemTotal is the whole physical host's, so it cannot
+    be the total, but the used amount follows the container's own use (measured
+    2026-10: from about 54 MB to about 2.1 GB after allocating 2 GB).
     """
     return read_meminfo_mb(meminfo_path)[0]
 
 
 def format_ram_line(used_mb: float, total_mb: float) -> str:
-    """/status 的 RAM 列（本機與遠端共用）。"""
+    """The /status RAM line (shared by local and remote)."""
     return f"💾 RAM：{used_mb / 1024:.1f} / {total_mb / 1024:.1f} GB（{used_mb / total_mb * 100:.0f}%）"
