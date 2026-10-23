@@ -9,15 +9,6 @@ ASR Bot — 應用程式入口。
 import argparse
 import os
 import sys
-import warnings
-
-# 關掉 transformers 的重複警告
-os.environ["TRANSFORMERS_VERBOSITY"] = "error"
-warnings.filterwarnings("ignore", message=".*TRANSFORMERS_CACHE.*")
-warnings.filterwarnings("ignore", message=".*pad_token_id.*")
-# 關掉 pyannote 的 TF32 / std() 警告
-warnings.filterwarnings("ignore", message=".*TensorFloat-32.*")
-warnings.filterwarnings("ignore", message=".*std\\(\\): degrees of freedom.*")
 
 from src.audio_utils import cleanup_stale_temp_files
 from src.config import load_config
@@ -59,11 +50,6 @@ def _cleanup_stale_cli_tmp(out_dir: str, max_age_hours: float = 24.0) -> None:
 def run_cli(args):
     """CLI 模式：直接轉錄音檔。"""
     config = load_config()
-
-    # CLI 參數覆蓋 .env 設定
-    if args.speaker_labels:
-        config.enable_speaker_labels = True
-
     logger = get_logger("cli", config.log_level)
 
     # 回收先前 crash 殘留的暫存檔（24 小時門檻，避免誤刪並行 bot 的處理中檔案）
@@ -89,7 +75,7 @@ def run_cli(args):
 
     # 載入模型
     logger.info(f"ASR 引擎：{config.asr_engine}")
-    logger.info("正在載入 ASR 模型，首次執行可能需要下載模型權重...")
+    logger.info("Setting up the remote engine and checking the GPU container deployment...")
     model = load_model(config)
 
     # 轉錄
@@ -163,11 +149,9 @@ def run_bot():
         + (f"（{engine_desc}）" if engine_desc else "")
     )
     logger.info(f"啟用時間戳記：{config.enable_timestamps}")
-    logger.info(f"啟用 VAD：{config.enable_vad}")
-    logger.info(f"啟用語者標籤：{config.enable_speaker_labels}")
 
     # 載入模型
-    logger.info("正在載入 ASR 模型，首次執行可能需要下載模型權重...")
+    logger.info("Setting up the remote engine and checking the GPU container deployment...")
     model = load_model(config)
 
     # 啟動 Bot
@@ -215,13 +199,6 @@ def main():
         type=str,
         default=None,
         help="輸出逐字稿檔案路徑（僅 CLI 模式，省略則輸出到終端）",
-    )
-
-    parser.add_argument(
-        "--speaker-labels", "-s",
-        action="store_true",
-        default=False,
-        help="啟用語者標籤（Speaker Diarization）",
     )
 
     args = parser.parse_args()

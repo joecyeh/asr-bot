@@ -6,9 +6,8 @@
 
 import math
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
-import torch
 from dotenv import load_dotenv
 
 
@@ -24,10 +23,10 @@ CONTAINER_ENGINE = "moss"
 MOSS_ATTN_CHOICES = ("sdpa", "flash_attention_2", "auto")
 MOSS_DECODE_CHOICES = ("hf", "fast")
 
-# 獨立環境的基底目錄（FireRed sidecar 與語者/人聲分離的 venv 及權重，
-# 隨專案放在 envs/，gitignored——這是生產依賴，不可刪除）。
-# 由本檔案位置推導專案根目錄，容器內以相同絕對路徑掛載故同樣成立
-_FIRERED_BASE = os.path.join(
+# Base directory of the separate environments (MOSS and Demucs venvs and weights)
+# under envs/, gitignored. Derived from this file's location, so the same defaults
+# hold inside the GPU container (/root/asr_bot/envs)
+_ENVS_BASE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "envs"
 )
 
@@ -55,20 +54,14 @@ class AppConfig:
     # bot 在進轉錄佇列前即拒絕；CLI 模式不受此限（本機刻意操作）
     max_audio_duration_sec: float = 14400.0
 
-    # FireRed sidecar 設定（本專案測試組合為 Python 3.11 + torch 2.7.1，
-    # 與主環境不同，故跑在獨立環境）
-    firered_python: str = f"{_FIRERED_BASE}/venv_firered/bin/python"
-    firered_code_dir: str = f"{_FIRERED_BASE}/FireRedASR2S/fireredasr2s"
-    firered_model_dir: str = f"{_FIRERED_BASE}/pretrained_models/FireRedASR2-AED"
-    firered_port: int = 8082
     # Bot 閒置多久後關閉 sidecar 釋放 VRAM；0 = 永不自動釋放
     # （所有引擎皆生效：firered / moss 關 sidecar，breeze 釋放 CT2 模型）
     firered_idle_timeout_sec: float = 1200.0
 
-    # MOSS-Transcribe-Diarize sidecar 設定（Python 3.12 + transformers 5，
-    # 自帶語者分離與時間戳，不走 VAD／pyannote 路徑）
-    moss_python: str = f"{_FIRERED_BASE}/venv_moss/bin/python"
-    moss_model_dir: str = f"{_FIRERED_BASE}/pretrained_models/MOSS-Transcribe-Diarize"
+    # MOSS-Transcribe-Diarize sidecar (Python 3.12 + transformers 5); it labels
+    # speakers and times by itself
+    moss_python: str = f"{_ENVS_BASE}/venv_moss/bin/python"
+    moss_model_dir: str = f"{_ENVS_BASE}/pretrained_models/MOSS-Transcribe-Diarize"
     moss_port: int = 8083
     # 單次送進模型的最長音訊（秒）。每秒音訊約 12.5 個 token，KV cache
     # 隨之線性成長、解碼也隨上下文變慢（RTX 4060 實測：5 分鐘窗 50 token/s、
@@ -101,7 +94,6 @@ class AppConfig:
     vocal_mix_ratio: float = 0.8
 
     # VAD（語音活動偵測）
-    enable_vad: bool = True
     # 語音判定門檻（0~1）：人聲偏小的錄音建議調低（如 0.3），避免小聲段落被當靜音
     vad_threshold: float = 0.5
     # 對話中的短應答（「嗯」「對啊」）常短於 500ms，故預設 250
@@ -110,26 +102,11 @@ class AppConfig:
     vad_merge_gap_sec: float = 0.35
     vad_max_segment_duration_sec: float = 20.0
 
-    # 語者標籤（Speaker Diarization，pyannote community-1 於獨立環境執行）
-    enable_speaker_labels: bool = False
-    hf_token: str = ""
-    diar_python: str = f"{_FIRERED_BASE}/venv_diar/bin/python"
+    # Demucs environment (vocal separation runs there as a subprocess)
+    diar_python: str = f"{_ENVS_BASE}/venv_diar/bin/python"
 
     # 日誌
     log_level: str = "INFO"
-
-    # 裝置（自動偵測）
-    device: str = field(init=False)
-    dtype: torch.dtype = field(init=False, default=torch.bfloat16)
-
-    def __post_init__(self):
-        """自動偵測 CUDA 可用性。"""
-        if torch.cuda.is_available():
-            self.device = "cuda:0"
-        else:
-            self.device = "cpu"
-            # 多數 CPU 無原生 bfloat16，強制 float32 避免極慢或不支援
-            self.dtype = torch.float32
 
 
 def _env_float(name: str, default: str) -> float:
@@ -243,21 +220,11 @@ def load_config() -> AppConfig:
         asr_engine=os.getenv("ASR_ENGINE", "modal"),
         enable_timestamps=os.getenv("ENABLE_TIMESTAMPS", "true").lower() == "true",
         max_audio_duration_sec=_env_float("MAX_AUDIO_DURATION_SEC", "14400"),
-        firered_python=os.getenv(
-            "FIRERED_PYTHON", f"{_FIRERED_BASE}/venv_firered/bin/python"
-        ),
-        firered_code_dir=os.getenv(
-            "FIRERED_CODE_DIR", f"{_FIRERED_BASE}/FireRedASR2S/fireredasr2s"
-        ),
-        firered_model_dir=os.getenv(
-            "FIRERED_MODEL_DIR", f"{_FIRERED_BASE}/pretrained_models/FireRedASR2-AED"
-        ),
-        firered_port=_env_int("FIRERED_PORT", "8082"),
         firered_idle_timeout_sec=_env_float("FIRERED_IDLE_TIMEOUT_SEC", "1200"),
-        moss_python=os.getenv("MOSS_PYTHON", f"{_FIRERED_BASE}/venv_moss/bin/python"),
+        moss_python=os.getenv("MOSS_PYTHON", f"{_ENVS_BASE}/venv_moss/bin/python"),
         moss_model_dir=os.getenv(
             "MOSS_MODEL_DIR",
-            f"{_FIRERED_BASE}/pretrained_models/MOSS-Transcribe-Diarize",
+            f"{_ENVS_BASE}/pretrained_models/MOSS-Transcribe-Diarize",
         ),
         moss_port=_env_int("MOSS_PORT", "8083"),
         moss_window_sec=_env_float("MOSS_WINDOW_SEC", "600"),
@@ -267,16 +234,13 @@ def load_config() -> AppConfig:
         enable_vocal_separation=os.getenv("ENABLE_VOCAL_SEPARATION", "false").lower() == "true",
         demucs_model=os.getenv("DEMUCS_MODEL", "04573f0d"),
         vocal_mix_ratio=_env_float("VOCAL_MIX_RATIO", "0.8"),
-        enable_vad=os.getenv("ENABLE_VAD", "true").lower() == "true",
         vad_threshold=_env_float("VAD_THRESHOLD", "0.5"),
         vad_min_speech_duration_ms=_env_int("VAD_MIN_SPEECH_DURATION_MS", "250"),
         vad_min_silence_duration_ms=_env_int("VAD_MIN_SILENCE_DURATION_MS", "250"),
         vad_merge_gap_sec=_env_float("VAD_MERGE_GAP_SEC", "0.35"),
         vad_max_segment_duration_sec=_env_float("VAD_MAX_SEGMENT_DURATION_SEC", "20.0"),
-        enable_speaker_labels=os.getenv("ENABLE_SPEAKER_LABELS", "false").lower() == "true",
-        hf_token=os.getenv("HF_TOKEN", ""),
         diar_python=os.getenv(
-            "DIAR_PYTHON", f"{_FIRERED_BASE}/venv_diar/bin/python"
+            "DIAR_PYTHON", f"{_ENVS_BASE}/venv_diar/bin/python"
         ),
         log_level=os.getenv("LOG_LEVEL", "INFO"),
     )
