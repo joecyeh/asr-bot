@@ -132,12 +132,30 @@ def _progress_bar(k: int, n: int) -> str:
 
 
 def _progress_state(events):
-    """整理事件：各步驟的首次時間、結束時間、明細、語音辨識段數、目前步驟與最後的未知階段。"""
+    """
+    整理事件：各步驟的首次時間、結束時間、明細、語音辨識段數、目前步驟與最後的未知階段。
+
+    events are (stage text, seconds) or (stage text, seconds, run), run naming the
+    container run that reported it (None for the client's own stages). An event
+    from another run than the last one means the container restarted the job:
+    轉檔 and 人聲分離 then take only the new run's times and the k／n is cleared,
+    while upload and GPU start keep theirs.
+    """
     starts, ends, details = {}, {}, {}
     part = None
     current = None
     unknown = None
-    for text, at in events:
+    last_run = None
+    for text, at, *tagged in events:
+        run = tagged[0] if tagged else None
+        if run is not None:
+            if last_run is not None and run != last_run:
+                for rerun_step in (_STEP_CONVERT, _STEP_VOCAL):
+                    starts.pop(rerun_step, None)
+                    ends.pop(rerun_step, None)
+                part = None
+                current = None  # the old run's step must not take an end from this one
+            last_run = run
         step, detail, k_n = _parse_stage(text)
         if step is None:
             unknown = text
@@ -169,8 +187,8 @@ def render_progress(name: str, plan: list[str], events, duration_sec: float | No
     """
     遠端引擎的轉錄中訊息：步驟清單（✅ 完成、⏳ 目前、▫️ 尚未開始）。
 
-    events 是 (階段文字, 單調時鐘秒)。目前步驟之前的步驟都算完成，沒收到過的不顯示耗時；
-    耗時 = 下一個不同步驟的時間 − 該步首次時間。
+    events 是 (階段文字, 單調時鐘秒) 或再帶 run（見 _progress_state）。目前步驟之前的步驟
+    都算完成，沒收到過的不顯示耗時；耗時 = 下一個不同步驟的時間 − 該步首次時間。
     """
     starts, ends, details, part, current, unknown = _progress_state(events)
     # 實際收到的步驟一定顯示（例如設定說不做人聲分離、遠端卻回報了），照固定順序插入
