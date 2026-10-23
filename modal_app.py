@@ -40,9 +40,12 @@ image = (
     # gcc／libc6-dev：Triton 編譯 torch.compile 的核心啟動程式要 C 編譯器
     .apt_install("ffmpeg", "gcc", "libc6-dev", "libgomp1")
     # 主環境：bot 端同版本的 VAD、切窗與後處理
+    # Pin the uv that Modal copies into the image to run these installs (/.uv/uv,
+    # latest when unset); the uv installed below is a separate binary
     .uv_pip_install(
         "torch==2.6.0", "torchaudio==2.6.0",
         index_url="https://download.pytorch.org/whl/cu124",
+        uv_version="0.13.5",
     )
     .uv_pip_install(
         "silero-vad==6.2.1",
@@ -51,21 +54,27 @@ image = (
         "opencc-python-reimplemented==0.1.7",
         "python-dotenv==1.2.2",
         "huggingface_hub==0.36.2",
+        "certifi>=2026.10.19",
+        uv_version="0.13.5",
     )
-    .pip_install("uv==0.11.3")
+    # pip_install runs pip; the pip and uv versions follow the 2026-10-20
+    # eMudhra/emSign CA advisory
+    .run_commands("pip install --upgrade 'pip>=26.2.2'")
+    .pip_install("uv==0.13.5")
     .run_commands(
         # MOSS sidecar 環境（README「MOSS sidecar 環境」，加上預編譯 flash-attn）
         f"uv venv --python 3.12 {REPO}/envs/venv_moss",
         f"uv pip install --python {MOSS_PY} torch==2.8.0 torchaudio==2.8.0 --index-url {TORCH_CU126}",
         # 版本以本機實際能跑的 venv_moss 為準（transformers 5.16.1 需要 safetensors>=0.8）
         f"uv pip install --python {MOSS_PY} transformers==5.16.1 safetensors==0.8.0 "
-        "tokenizers==0.23.1 huggingface-hub==1.29.0 numpy==2.5.2 soundfile==0.14.0",
+        "tokenizers==0.23.1 huggingface-hub==1.29.0 numpy==2.5.2 soundfile==0.14.0 "
+        "'certifi>=2026.10.19'",
         f"uv pip install --python {MOSS_PY} {FLASH_ATTN_WHEEL}",
         # Demucs environment: only what vocal separation needs
         f"uv venv --python 3.11 {REPO}/envs/venv_diar",
         f"uv pip install --python {DIAR_PY} torch==2.8.0 torchaudio==2.8.0 --index-url {TORCH_CU126}",
         # demucs 4.1.0 imports numpy on Linux without declaring it as a dependency
-        f"uv pip install --python {DIAR_PY} demucs==4.1.0 numpy==2.4.6",
+        f"uv pip install --python {DIAR_PY} demucs==4.1.0 numpy==2.4.6 'certifi>=2026.10.19'",
     )
     .env({
         "PYTHONPATH": REPO,
