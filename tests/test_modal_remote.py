@@ -602,6 +602,29 @@ def test_rerun_repeating_a_stage_is_still_reported(modal_credentials, audio, mon
     ]
 
 
+def test_rerun_reports_keep_the_step_list_in_sync(modal_credentials, audio, monkeypatch):
+    from src import telegram_text as tt
+
+    backend = _StoreBackend()
+    first = _container_run(monkeypatch, backend.write)
+    rerun = _container_run(monkeypatch, backend.write)
+    backend.poll_script = [
+        lambda: first("語音辨識 第 3／8 段") or PENDING,
+        lambda: rerun("轉檔") or PENDING,
+        _two_segments(),
+    ]
+    events = []
+
+    _engine(backend).transcribe_remote(
+        audio, on_progress=lambda text, run=None: events.append((text, len(events), run))
+    )
+
+    text = tt.render_progress("a.m4a", tt.progress_plan(True), events, None)
+    assert text.splitlines()[-3:] == ["⏳ 轉檔", "▫️ 人聲分離", "▫️ 語音辨識"]
+    assert "3／8" not in text
+    assert tt.progress_step_label(events) == "轉檔"
+
+
 def test_progress_entry_that_is_not_a_dict_is_ignored(modal_credentials, audio):
     backend = _FakeBackend()
     backend.poll_script = [PENDING, _two_segments()]
