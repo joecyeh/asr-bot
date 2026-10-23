@@ -396,7 +396,7 @@ def test_process_audio_cancel_during_last_segment_discards_result(
     async def immediate_to_thread(func, *args, **kwargs):
         return func(*args, **kwargs)
 
-    def fake_transcribe(model, path, config, cancel_event=None):
+    def fake_transcribe(model, path, config, cancel_event=None, on_progress=None):
         # 模擬最後一段轉錄期間使用者按 /stop：event 設起但轉錄已完成
         cancel_event.set()
         return TranscriptResult(text="不該被回傳的逐字稿", language="zh")
@@ -584,17 +584,17 @@ def test_transcription_queue_uses_receive_order_not_ready_order(monkeypatch):
         tasks.append(asyncio.create_task(run_one(0)))
         await entered[0].wait()
         assert tb._active_transcription_name == "A.m4a"
-        assert messages[0].edits == [tt.render_local_progress("A.m4a", None)]
+        assert [e.split("\n")[0] for e in messages[0].edits] == ["🎙️ <b>轉錄中</b>　A.m4a"]
 
         release[0].set()
         await entered[1].wait()
         assert tb._active_transcription_name == "B.m4a"
-        assert messages[1].edits == [tt.render_local_progress("B.m4a", None)]
+        assert [e.split("\n")[0] for e in messages[1].edits] == ["🎙️ <b>轉錄中</b>　B.m4a"]
 
         release[1].set()
         await entered[2].wait()
         assert tb._active_transcription_name == "C.m4a"
-        assert messages[2].edits == [tt.render_local_progress("C.m4a", None)]
+        assert [e.split("\n")[0] for e in messages[2].edits] == ["🎙️ <b>轉錄中</b>　C.m4a"]
 
         release[2].set()
         await asyncio.gather(*tasks)
@@ -725,8 +725,8 @@ def test_process_audio_splits_processing_time_from_queue_wait(monkeypatch):
     async def scenario():
         clock = [100.0]
         monkeypatch.setattr(tb, "monotonic", lambda: clock[0])
-        monkeypatch.setattr(tb, "_model", object())
-        monkeypatch.setattr(tb, "_config", AppConfig(asr_engine="firered"))
+        monkeypatch.setattr(tb, "_model", _RemoteModel())
+        monkeypatch.setattr(tb, "_config", AppConfig())
         monkeypatch.setattr(tb, "_transcribe_lock", asyncio.Lock())
         monkeypatch.setattr(tb, "_queue_notice_lock", asyncio.Lock())
         monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
@@ -736,10 +736,8 @@ def test_process_audio_splits_processing_time_from_queue_wait(monkeypatch):
         monkeypatch.setattr(
             tb,
             "transcribe_file",
-            # 順帶模擬引擎全域值在轉錄之後被改掉：完成訊息要標「席位內快照」
-            lambda *args: (
+            lambda *args, **kwargs: (
                 clock.__setitem__(0, 225.4)
-                or setattr(tb._config, "asr_engine", "breeze")
                 or TranscriptResult(
                     text="逐字稿",
                     language="zh",
@@ -785,12 +783,10 @@ def test_process_audio_splits_processing_time_from_queue_wait(monkeypatch):
         await process_task
 
         assert update.message.documents == ["meeting_逐字稿.txt"]
-        assert update.message.sent.edits[0] == tt.render_local_progress("meeting.m4a", 12.0)
+        assert update.message.sent.edits[0].startswith("🎙️ <b>轉錄中</b>　meeting.m4a")
         # 處理時間從輪到它開始算（200 → 225.4）；排隊只算下載完到輪到（150 → 200），下載 100 → 150 不算
         assert "⏱️ 處理時間：25 秒（0.5 倍速）" in update.message.sent.edits[-1]
         assert "⏳ 排隊：50 秒" in update.message.sent.edits[-1]
-        # 引擎標註用席位內快照（firered），不受轉錄後的全域值（breeze）影響
-        assert "🤖 模型：firered" in update.message.sent.edits[-1]
         # 字數只算辨識文字，不含時間戳／語者標籤
         assert "📝 字數：3 字" in update.message.sent.edits[-1]
         assert not tb._transcription_queue
@@ -1344,7 +1340,7 @@ def _send_stage(on_progress, text, **kwargs):
         future.result(timeout=5)
 
 
-def test_local_engine_gets_no_progress_callback_and_one_status_line(monkeypatch):
+def test_progress_callback_is_always_passed(monkeypatch):
     from src.transcriber import TranscriptResult
 
     received = {}
@@ -1353,11 +1349,9 @@ def test_local_engine_gets_no_progress_callback_and_one_status_line(monkeypatch)
         received["on_progress"] = on_progress
         return TranscriptResult(text="你好", formatted_text="你好", language="zh")
 
-    message = _run_audio(monkeypatch, object(), fake_transcribe)
+    message = _run_audio(monkeypatch, object(), fake_transcribe)  # no transcribe_remote
 
-    assert received["on_progress"] is None
-    edits = message.sent[0].edits
-    assert sum(e.startswith("🎙️ <b>轉錄中</b>") for e in edits) == 1
+    assert received["on_progress"] is not None
     assert message.documents == ["a_逐字稿.txt"]
 
 
@@ -1415,7 +1409,7 @@ def test_end_message_waits_for_in_flight_stage_edit_and_blocks_later_ones():
         gate = asyncio.Event()
         message = _GatedMessage(gate, "⏳ 人聲分離")
         status = tb._TranscriptionStatus(message, "a.m4a")
-        await status.begin(remote=True, enable_vocal_separation=True)
+        await status.begin(enable_vocal_separation=True)
 
         in_flight = asyncio.create_task(status.stage("人聲分離"))
         await asyncio.sleep(0)  # 階段編輯已拿到鎖、卡在 gate
@@ -1890,7 +1884,7 @@ def test_cmd_status_full_layout_with_current_step(monkeypatch):
     status_obj = tb._TranscriptionStatus(_FakeSentMessage(), "voice.ogg")
 
     async def scenario():
-        await status_obj.begin(remote=True, enable_vocal_separation=True)
+        await status_obj.begin(enable_vocal_separation=True)
         await status_obj.stage("語音辨識 第 3／8 段")
 
     asyncio.run(scenario())
@@ -1985,7 +1979,7 @@ def test_stage_time_is_taken_before_waiting_for_the_previous_edit(monkeypatch):
         gate = asyncio.Event()
         message = _GatedMessage(gate, "⏳ 上傳")
         status = tb._TranscriptionStatus(message, "a.m4a")
-        await status.begin(remote=True, enable_vocal_separation=False)
+        await status.begin(enable_vocal_separation=False)
         first = asyncio.create_task(status.stage("上傳中（1 MB）"))
         await asyncio.sleep(0)  # 第一筆編輯拿到鎖、卡在 gate
         clock[0] = 0.2

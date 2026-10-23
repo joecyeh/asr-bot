@@ -94,19 +94,6 @@ def test_progress_step_label_for_status():
     assert tt.progress_step_label([]) is None
 
 
-def test_local_progress():
-    assert tt.render_local_progress("voice.ogg", 4158) == (
-        "🎙️ <b>轉錄中</b>　voice.ogg\n"
-        "🎧 音檔長度：1 小時 9 分\n"
-        "\n"
-        "⏳ 辨識中，完成後會把逐字稿傳給你。"
-    )
-    assert "音檔長度" not in tt.render_local_progress("voice.ogg", None)
-
-
-# --- 完成摘要 ---
-
-
 def test_summary_full():
     text = tt.render_summary("voice.ogg", 4158, 463, 15826, 2, "繁體中文", "moss")
     assert text == (
