@@ -27,3 +27,6 @@ python-telegram-bot>=21.0
 # --- 工具 ---
 python-dotenv
 modal~=1.6.0
+# CA bundle the Modal client and the Telegram HTTPS calls trust; the 2026-10-20
+# advisory on the eMudhra/emSign certificates asks for at least 2026.10.19
+certifi>=2026.10.19
