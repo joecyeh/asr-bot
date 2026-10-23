@@ -423,13 +423,13 @@ def _remote_gpu_status_text(query) -> str:
     return "🖥️ GPU：未開機（不計費）"
 
 
-def _hardware_status_text() -> str:
+def _hardware_status_text(job_id) -> str:
     """
-    The /status GPU block (with the container's RAM line), always from the GPU container.
+    The /status GPU block (with the container's RAM line) for job_id, always from the GPU container.
 
     The bot host runs no model, so its own GPU and RAM are never shown or read.
     """
-    return _remote_gpu_status_text(lambda: _model.remote_gpu_status())
+    return _remote_gpu_status_text(lambda: _model.remote_gpu_status(job_id))
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -437,11 +437,11 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if await _reject_if_unauthorized(update):
         return
 
-    # Query on a worker thread so the event loop is not blocked
-    gpu_text = await asyncio.to_thread(_hardware_status_text)
-
     engine = _config.asr_engine if _config else "(未知)"
+    # Read the job with the lines below, with no await in between: the GPU query
+    # starts later on a worker thread, when the slot may already hold another file.
     active_name = _active_transcription_name
+    job_id = _model.active_job_id
     queue_size = len(_transcription_queue)
 
     if active_name:
@@ -454,6 +454,10 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     else:
         state = tt.status_state(None)
         waiting = None
+
+    # The query runs on a worker thread so the event loop is not blocked; it reads
+    # the job taken above, so the GPU block belongs to the file shown.
+    gpu_text = await asyncio.to_thread(_hardware_status_text, job_id)
 
     await update.message.reply_text(
         tt.render_status(_engine_display(engine), state, waiting, gpu_text)
