@@ -5,12 +5,12 @@
 .gitignore
 
 # ============================================
-# 環境變數（在 docker run 時掛載）
+# Environment variables (passed in at run time)
 # ============================================
 .env
 
 # ============================================
-# 音訊檔案 / 逐字稿（個人資料不進映像）
+# Audio files / transcripts (personal data stays out of the image)
 # ============================================
 *.m4a
 *.mp3
@@ -24,14 +24,14 @@
 transcript*.txt
 
 # ============================================
-# Python 快取
+# Python caches
 # ============================================
 __pycache__/
 *.py[cod]
 *.egg-info/
 
 # ============================================
-# 模型權重（在 run 時掛載 HF cache）
+# Model weights (never in the image)
 # ============================================
 *.bin
 *.pt
@@ -49,7 +49,7 @@ huggingface/
 Thumbs.db
 
 # ============================================
-# 虛擬環境與模型(由 compose 掛載,絕不進 build context)
+# Virtual environments, local data and tool folders (never in the build context)
 # ============================================
 venv/
 .venv/
@@ -61,7 +61,7 @@ openspec/
 bot.log
 
 # ============================================
-# 其他
+# Other
 # ============================================
 *.md
 tests/
