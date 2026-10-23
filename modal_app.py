@@ -30,7 +30,6 @@ REPO = "/root/asr_bot"
 MOSS_PY = f"{REPO}/envs/venv_moss/bin/python"
 DIAR_PY = f"{REPO}/envs/venv_diar/bin/python"
 MOSS_WEIGHTS = f"{MODELS_MOUNT}/MOSS-Transcribe-Diarize"
-FIRERED_WEIGHTS = f"{MODELS_MOUNT}/FireRedASR2-AED"
 TORCH_CU126 = "https://download.pytorch.org/whl/cu126"
 # fast 解碼的 kvcache 核心需要 flash-attn；沒裝 sidecar 會靜默退回 hf（慢一倍）
 FLASH_ATTN_WHEEL = (
@@ -101,11 +100,7 @@ def _container_state():
 
         # sidecar 層設定固定在這裡（sdpa／fast／600 秒視窗）；
         # 前處理與 VAD 參數每件工作由 bot 送來覆寫
-        config = AppConfig(
-            asr_engine=CONTAINER_ENGINE,
-            moss_model_dir=MOSS_WEIGHTS,
-            firered_model_dir=FIRERED_WEIGHTS,
-        )
+        config = AppConfig(asr_engine=CONTAINER_ENGINE, moss_model_dir=MOSS_WEIGHTS)
         _state = PipelineState(config, load_model)
     return _state
 

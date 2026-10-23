@@ -16,9 +16,9 @@ from dotenv import load_dotenv
 # file to the GPU container (src/modal_remote.py). The old local engines (firered /
 # breeze / moss, and qwen / sensevoice before them) live in git tag multi-engine-final.
 SUPPORTED_ENGINES = ("modal",)
-# Engine value used inside the GPU container: FireRed (text) and MOSS (speakers)
-# run in parallel and are merged by time (src/parallel_engine.py)
-CONTAINER_ENGINE = "firered+moss"
+# Engine value used inside the GPU container: MOSS produces both the text and the
+# speaker labels (src/moss_model.py)
+CONTAINER_ENGINE = "moss"
 
 # MOSS sidecar 的 attention 實作選項（auto = 裝了 flash-attn 就用 FA2，否則 sdpa）
 MOSS_ATTN_CHOICES = ("sdpa", "flash_attention_2", "auto")
