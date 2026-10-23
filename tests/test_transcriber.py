@@ -188,7 +188,7 @@ def test_remote_engine_gets_original_file_without_local_preprocessing(monkeypatc
 
 
 # =====================================================
-# 段落 → 逐字稿（本機 MOSS 與遠端引擎共用）
+# Segments to transcript (shared by the container pipeline and the remote client)
 # =====================================================
 
 def test_result_from_segments_merges_text_and_labels_speakers():

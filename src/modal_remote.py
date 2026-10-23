@@ -1,10 +1,11 @@
 """
 Modal 雲端轉錄引擎（ASR_ENGINE=modal）。
 
-`RemoteTranscriber` 不是真的模型：它把整個音檔交給 Modal 上部署的 function
-跑完整條 MOSS 管線（轉檔、人聲分離、VAD、MOSS），本機只負責上傳、提交、
-輪詢、取消與還原結果。所有 `modal` SDK 呼叫都封在 `ModalBackend`，
-測試以假後端替換。
+`RemoteTranscriber` is not a model: it hands the whole file to the function deployed
+on Modal, which runs the full pipeline (conversion, vocal separation, VAD, MOSS);
+this side only uploads, submits, polls, cancels and rebuilds the result. Every
+`modal` SDK call is wrapped in `ModalBackend`, which the tests replace with a fake
+backend.
 """
 
 import math
@@ -38,7 +39,8 @@ _STALE_UPLOAD_HOURS = 24.0
 
 def _format_size(size_bytes: int) -> str:
     """
-    上傳階段的檔案大小：不到 1 MB 用 KB（無條件進位），語音訊息才不會顯示 0 MB。
+    The upload stage's file size: KB below 1 MB (rounded up), so a voice message
+    never shows 0 MB.
 
     From 1 MB up: two decimals with trailing zeros kept (1.50 MB). /status's step
     line shows this same string.
@@ -383,7 +385,7 @@ class RemoteTranscriber(ASRModelBase):
         raise NotImplementedError("遠端引擎只支援整檔轉錄（transcribe_remote）")
 
     def transcribe_remote(self, file_path, cancel_event=None, on_progress=None):
-        """上傳原始音檔、提交遠端工作並等結果，回傳與本機 MOSS 路徑同形的逐字稿。"""
+        """Upload the original file, submit the job and wait; result shaped like the container's."""
         job_id = uuid.uuid4().hex
         self._active_job_id = job_id
         remote_path = f"{job_id}/audio{os.path.splitext(file_path)[1]}"
