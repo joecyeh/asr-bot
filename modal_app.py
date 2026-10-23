@@ -4,8 +4,9 @@ Modal app: asr_bot's MOSS pipeline on cloud GPUs (the remote side of ASR_ENGINE=
     modal deploy modal_app.py      # 建映像並部署（首次約數十分鐘）
     modal run modal_weights.py     # 一次性：下載權重到 models Volume（另一個 app，不部署）
 
-環境照 README 的 uv 指令建在 /root/asr_bot/envs/ 下，讓 src/config.py 由檔案位置
-推導的 envs/ 預設路徑原樣成立；程式碼以執行期掛載帶入，改程式不必重建映像。
+The environments are built under /root/asr_bot/envs/ so the envs/ default paths that
+src/config.py derives from its own location hold as they are; the code is added at
+run time, so code changes need no image rebuild.
 """
 
 import modal
@@ -62,7 +63,7 @@ image = (
     .run_commands("pip install --upgrade 'pip>=26.2.2'")
     .pip_install("uv==0.13.5")
     .run_commands(
-        # MOSS sidecar 環境（README「MOSS sidecar 環境」，加上預編譯 flash-attn）
+        # MOSS sidecar environment, with a prebuilt flash-attn
         f"uv venv --python 3.12 {REPO}/envs/venv_moss",
         f"uv pip install --python {MOSS_PY} torch==2.8.0 torchaudio==2.8.0 --index-url {TORCH_CU126}",
         # 版本以本機實際能跑的 venv_moss 為準（transformers 5.16.1 需要 safetensors>=0.8）
