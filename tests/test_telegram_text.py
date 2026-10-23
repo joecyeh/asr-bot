@@ -35,7 +35,7 @@ def test_title_line_without_name_has_no_separator():
 
 # --- 進度清單 ---
 
-_FULL_EVENTS = [("上傳中（12 MB）", 0), ("等待 GPU 啟動", 3), ("轉檔", 22), ("人聲分離", 26)]
+_FULL_EVENTS = [("上傳中（12.34 MB）", 0), ("等待 GPU 啟動", 3), ("轉檔", 22), ("人聲分離", 26)]
 
 
 def _render(events, plan=None, duration=4158):
@@ -47,7 +47,7 @@ def test_progress_full_list_up_to_vocal_separation():
         "🎙️ <b>轉錄中</b>　voice.ogg\n"
         "🎧 音檔長度：1 小時 9 分\n"
         "\n"
-        "✅ 上傳 12 MB　0:03\n"
+        "✅ 上傳 12.34 MB　0:03\n"
         "✅ 啟動 GPU　0:19\n"
         "✅ 轉檔　0:04\n"
         "⏳ 人聲分離\n"
@@ -73,10 +73,10 @@ def test_progress_unknown_stage_is_appended():
 
 
 def test_progress_without_vocal_separation_or_duration():
-    assert _render([("上傳中（5 MB）", 0)], plan=tt.progress_plan(False), duration=None) == (
+    assert _render([("上傳中（5.00 MB）", 0)], plan=tt.progress_plan(False), duration=None) == (
         "🎙️ <b>轉錄中</b>　voice.ogg\n"
         "\n"
-        "⏳ 上傳 5 MB\n"
+        "⏳ 上傳 5.00 MB\n"
         "▫️ 啟動 GPU\n"
         "▫️ 轉檔\n"
         "▫️ 語音辨識"
@@ -84,8 +84,8 @@ def test_progress_without_vocal_separation_or_duration():
 
 
 def test_progress_skipped_steps_count_as_done_without_time():
-    lines = _render([("上傳中（5 MB）", 0), ("人聲分離", 9)]).splitlines()
-    assert lines[-5:] == ["✅ 上傳 5 MB　0:09", "✅ 啟動 GPU", "✅ 轉檔", "⏳ 人聲分離", "▫️ 語音辨識"]
+    lines = _render([("上傳中（5.00 MB）", 0), ("人聲分離", 9)]).splitlines()
+    assert lines[-5:] == ["✅ 上傳 5.00 MB　0:09", "✅ 啟動 GPU", "✅ 轉檔", "⏳ 人聲分離", "▫️ 語音辨識"]
 
 
 def test_progress_step_label_for_status():
@@ -210,8 +210,13 @@ def test_static_texts_have_no_html_special_chars():
 
 
 def test_progress_shows_a_received_step_even_if_not_planned():
-    lines = _render([("上傳中（5 MB）", 0), ("人聲分離", 4)], plan=tt.progress_plan(False)).splitlines()
-    assert lines[-5:] == ["✅ 上傳 5 MB　0:04", "✅ 啟動 GPU", "✅ 轉檔", "⏳ 人聲分離", "▫️ 語音辨識"]
+    lines = _render([("上傳中（5.00 MB）", 0), ("人聲分離", 4)], plan=tt.progress_plan(False)).splitlines()
+    assert lines[-5:] == ["✅ 上傳 5.00 MB　0:04", "✅ 啟動 GPU", "✅ 轉檔", "⏳ 人聲分離", "▫️ 語音辨識"]
+
+
+def test_unplanned_step_keeps_fixed_order_and_times_the_step_before_it():
+    lines = _render([("轉檔", 0), ("人聲分離", 5)], plan=tt.progress_plan(False)).splitlines()
+    assert lines[-5:] == ["✅ 上傳", "✅ 啟動 GPU", "✅ 轉檔　0:05", "⏳ 人聲分離", "▫️ 語音辨識"]
 
 
 # --- 第 1 輪審查 ---
@@ -250,3 +255,51 @@ def test_plain_recognition_event_clears_part_count():
     events = [("語音辨識", 0), ("語音辨識 第 3／8 段", 5), ("語音辨識", 9)]  # 重跑時輪詢漏掉前兩步
     assert _render(events).splitlines()[-1] == "⏳ 語音辨識"
     assert tt.progress_step_label(events) == "語音辨識"
+
+
+# --- Container runs ---
+
+
+def test_progress_events_with_run_render_the_same():
+    events = [
+        ("上傳中（12.34 MB）", 0, None), ("等待 GPU 啟動", 3, None),
+        ("轉檔", 22, "r1"), ("人聲分離", 26, "r1"),
+    ]
+    assert _render(events) == _render(_FULL_EVENTS)
+
+
+@pytest.mark.parametrize("runs", [("r1", "r2"), (None, None)])
+def test_new_step_clears_part_count(runs):
+    # With r1 → r2 the container reran; without runs it is a step change in one run
+    events = [("語音辨識 第 3／8 段", 0, runs[0]), ("轉檔", 9, runs[1])]
+    text = _render(events)
+    assert text.splitlines()[-3:] == ["⏳ 轉檔", "▫️ 人聲分離", "▫️ 語音辨識"]
+    assert "3／8" not in text
+    assert tt.progress_step_label(events) == "轉檔"
+
+
+def test_rerun_times_steps_with_the_new_run_only():
+    events = [
+        ("上傳中（5.00 MB）", 0), ("等待 GPU 啟動", 1),
+        ("轉檔", 2, "r1"), ("人聲分離", 12, "r1"), ("語音辨識 第 1／9 段", 40, "r1"),
+        # the container crashed and reran
+        ("轉檔", 100, "r2"), ("人聲分離", 130, "r2"), ("語音辨識", 140, "r2"),
+    ]
+    assert _render(events).splitlines()[3:] == [
+        "✅ 上傳 5.00 MB　0:01", "✅ 啟動 GPU　0:01", "✅ 轉檔　0:30", "✅ 人聲分離　0:10",
+        "⏳ 語音辨識",
+    ]
+
+
+def test_rerun_during_vocal_separation_starts_a_new_run():
+    first_run = [
+        ("上傳中（5.00 MB）", 0), ("等待 GPU 啟動", 1), ("轉檔", 2, "r1"), ("人聲分離", 12, "r1"),
+    ]
+    # The container crashed during vocal separation and reran
+    rerun = first_run + [("轉檔", 100, "r2")]
+    assert tt.progress_step_label(rerun) == "轉檔"
+    events = rerun + [("人聲分離", 130, "r2"), ("語音辨識", 140, "r2")]
+    assert _render(events).splitlines()[3:] == [
+        "✅ 上傳 5.00 MB　0:01", "✅ 啟動 GPU　0:01", "✅ 轉檔　0:30", "✅ 人聲分離　0:10",
+        "⏳ 語音辨識",
+    ]
