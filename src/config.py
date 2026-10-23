@@ -53,9 +53,9 @@ class AppConfig:
     asr_engine: str = "modal"
     enable_timestamps: bool = True
 
-    # Maximum audio length (seconds). The whole file is decoded into RAM and a very long
-    # file would exhaust WSL2's memory, so the bot rejects it before the transcription
-    # queue; CLI mode has no such limit (a deliberate local run)
+    # Maximum audio length (seconds). The whole file is decoded into memory and a very
+    # long file could run out of it, so the bot rejects it before the transcription
+    # queue; CLI mode has no such limit (a deliberate run)
     max_audio_duration_sec: float = 14400.0
 
     # MOSS-Transcribe-Diarize sidecar (Python 3.12 + transformers 5); it labels
