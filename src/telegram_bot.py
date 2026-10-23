@@ -395,9 +395,8 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 BOT_COMMANDS = tt.BOT_COMMANDS
 
 
-# 引擎顯示名稱（設定與 SUPPORTED_ENGINES 仍用 key；此表僅影響訊息呈現）。
-# 使用者看到的文字不提 Modal 或雲端：對使用者來說遠端引擎就是 moss
-_ENGINE_DISPLAY = {"modal": "moss", "moss": "moss（本機）"}
+# Engine names shown to users; what they see never mentions Modal or the cloud
+_ENGINE_DISPLAY = {"modal": "MOSS"}
 
 
 def _engine_display(engine: str) -> str:
