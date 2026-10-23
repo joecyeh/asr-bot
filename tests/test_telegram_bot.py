@@ -1616,7 +1616,7 @@ def test_cmd_status_remote_snapshot_without_ram_has_no_ram_line(monkeypatch):
     "kind, containers, expected",
     [
         ("starting", None, "🖥️ GPU：啟動中"),
-        ("idle", 1, "🖥️ GPU：待命中（閒置 2 分鐘後自動關機）"),
+        ("idle", 1, "🖥️ GPU：閒置中（滿 2 分鐘自動關機）"),
         ("idle", 0, "🖥️ GPU：未開機（不計費）"),
     ],
 )

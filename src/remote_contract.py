@@ -19,7 +19,7 @@ UPLOADS_MOUNT = "/uploads"
 MODELS_MOUNT = "/models"
 CACHE_MOUNT = "/cache"
 
-# 容器閒置多久縮到零（modal_app 的 scaledown_window；bot /status 的待命文字也由它算）
+# 容器閒置多久縮到零（modal_app 的 scaledown_window；bot /status 的閒置文字也由它算）
 SCALEDOWN_WINDOW_SEC = 120
 # 容器內 GPU 快照的取樣間隔（給 bot 的 /status）
 GPU_SNAPSHOT_INTERVAL_SEC = 15
