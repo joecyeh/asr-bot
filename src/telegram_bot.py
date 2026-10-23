@@ -176,7 +176,7 @@ class _TranscriptionStatus:
         )
 
     def step_label(self) -> str | None:
-        """/status 括號裡的目前步驟；還沒有階段時回 None。"""
+        """The current step for the /status step line; None before any stage."""
         return tt.progress_step_label(self._events)
 
     async def begin(self, enable_vocal_separation: bool) -> None:
