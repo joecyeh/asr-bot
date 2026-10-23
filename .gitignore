@@ -1,13 +1,14 @@
 # ============================================
-# 環境變數（含 Telegram Token 等機密資料）
+# Environment variables (secrets such as the Telegram token)
 # ============================================
 .env
 
 # ============================================
-# 音訊檔案（會議錄音等個人資料）
+# Audio files (personal recordings)
 # ============================================
-# 個人錄音與測試音檔整個目錄不進版控（副檔名規則之外的逐字稿、
-# 中繼檔也一併涵蓋）
+# The whole folder of personal recordings and test audio stays out of version
+# control (this also covers transcripts and intermediate files the extension
+# rules miss)
 data/
 *.m4a
 *.mp3
@@ -19,7 +20,7 @@ data/
 *.wma
 
 # ============================================
-# 逐字稿輸出
+# Transcript output
 # ============================================
 逐字稿*.txt
 transcript*.txt
@@ -36,7 +37,7 @@ build/
 *.egg
 
 # ============================================
-# 模型權重 / HuggingFace 快取
+# Model weights / Hugging Face cache
 # ============================================
 *.bin
 *.pt
@@ -47,14 +48,14 @@ build/
 huggingface/
 
 # ============================================
-# 虛擬環境
+# Virtual environments
 # ============================================
 venv/
 .venv/
 env/
 
 # ============================================
-# IDE / 編輯器
+# IDE / editors
 # ============================================
 .vscode/
 .idea/
@@ -70,37 +71,37 @@ env/
 Thumbs.db
 
 # ============================================
-# 暫存檔
+# Temporary files
 # ============================================
 tmp/
 *.tmp
 
 # ============================================
-# 本機文件與實驗資料（docs/ 整個不進版控）
+# Local notes and experiment data (docs/ stays out of version control)
 # ============================================
 docs/
 
 # ============================================
-# FFmpeg 二進位檔（由 build script 自動下載）
+# FFmpeg binaries (downloaded by the build script)
 # ============================================
 ffmpeg/
 
 # ============================================
-# 本機一次性腳本（scripts/*.py 追蹤，shell 包裝不追蹤）
+# One-off local scripts (scripts/*.py are tracked, shell wrappers are not)
 # ============================================
 *.sh
 *.bat
 *.ps1
 
-# 自架 Telegram Bot API server 的資料目錄
+# Data folder of the self-hosted Telegram Bot API server
 tgapi-data/
 
-# 獨立環境與模型權重(生產依賴,不進版控)
+# Separate environments and model weights (not in version control)
 envs/
 
-# 主機直跑 bot 的 log(docker 模式用 docker logs)
+# Log of a bot run directly on the host (under Docker, use docker logs)
 bot.log
 
-# 本機 AI／規格工具的開發流程資料
+# Local AI and spec tool workflow data
 .claude/
 openspec/

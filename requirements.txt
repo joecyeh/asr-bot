@@ -1,12 +1,13 @@
 # ==========================================
-# 主環境依賴（bot 本體）
+# Main environment dependencies (the bot itself)
 #
 # MOSS-Transcribe-Diarize and Demucs run in their own environments inside the GPU
 # container (modal_app.py), not from this list.
 # ==========================================
 
-# --- 音訊處理 ---
-# 格式轉檔直呼系統 ffmpeg/ffprobe(src/audio_utils.py 串流子行程),無 Python 套件
+# --- Audio processing ---
+# Format conversion runs the system ffmpeg/ffprobe directly (streaming subprocesses in
+# src/audio_utils.py), so no Python package is needed
 # torch / torchaudio / silero-vad / numpy: the bot and CLI no longer import them, but the
 # container-side modules (src/vad.py, src/transcriber.py, src/moss_model.py) do, and
 # their unit tests run in this environment (locally and in CI). Moving them to a
@@ -16,7 +17,7 @@ torchaudio
 silero-vad
 numpy
 
-# --- 文字處理 ---
+# --- Text processing ---
 # opencc-python-reimplemented: pure-Python OpenCC (s2twp); MOSS outputs Simplified
 # Chinese, and src/moss_model.py converts it in the GPU container
 opencc-python-reimplemented
@@ -24,7 +25,7 @@ opencc-python-reimplemented
 # --- Telegram Bot ---
 python-telegram-bot>=21.0
 
-# --- 工具 ---
+# --- Tools ---
 python-dotenv
 modal~=1.6.0
 # CA bundle the Modal client and the Telegram HTTPS calls trust; the 2026-10-20
