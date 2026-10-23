@@ -176,10 +176,15 @@ def _progress_state(events):
 
 
 def progress_step_label(events) -> str | None:
-    """/status 括號裡的目前步驟（語音辨識帶 k／n）；還沒有步驟回 None。"""
-    _, _, _, part, current, _ = _progress_state(events)
+    """
+    The current step for the /status step line (語音辨識 with its k／n, 上傳 with
+    the same size text as the list); None before any step.
+    """
+    _, _, details, part, current, _ = _progress_state(events)
     if current == _STEP_ASR and part is not None:
         return f"{_STEP_ASR} {part[0]}／{part[1]}"
+    if current == _STEP_UPLOAD:
+        return f"{_STEP_UPLOAD} {details[_STEP_UPLOAD]}"
     return current
 
 
@@ -296,12 +301,17 @@ BOT_COMMANDS = [
 
 
 def status_state(name: str | None, active: bool = False, step: str | None = None) -> str:
-    """狀態列：轉錄中（可帶目前步驟）、準備中、閒置中。"""
+    """
+    狀態列：轉錄中、準備中、閒置中。
+
+    Transcribing always adds the step line below it, 準備中 until the first stage
+    arrives.
+    """
     if name is None:
         return "🟢 閒置中"
     if not active:
         return f"🟡 準備中：{escape(name)}"
-    return f"🔴 轉錄中：{escape(name)}" + (f"（{step}）" if step else "")
+    return f"🔴 轉錄中：{escape(name)}\n⏳ 步驟：{step or '準備中'}"
 
 
 def render_status(engine: str, state: str, waiting: int | None, gpu_text: str) -> str:

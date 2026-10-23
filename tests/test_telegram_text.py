@@ -92,6 +92,7 @@ def test_progress_step_label_for_status():
     assert tt.progress_step_label(_FULL_EVENTS) == "人聲分離"
     assert tt.progress_step_label(_FULL_EVENTS + [("語音辨識 第 3／8 段", 1)]) == "語音辨識 3／8"
     assert tt.progress_step_label([]) is None
+    assert tt.progress_step_label([("上傳中（12.34 MB）", 0)]) == "上傳 12.34 MB"
 
 
 def test_summary_full():
@@ -178,9 +179,11 @@ def test_status_layout():
         gpu_text="🖥️ GPU：X\n💾 RAM：R",
     )
     assert text == (
-        "📊 <b>目前狀態</b>\n\n🤖 模型：moss\n🔴 轉錄中：voice.ogg（語音辨識 3／8）\n"
+        "📊 <b>目前狀態</b>\n\n🤖 模型：moss\n🔴 轉錄中：voice.ogg\n⏳ 步驟：語音辨識 3／8\n"
         "📚 排隊：2 件\n\n🖥️ GPU：X\n💾 RAM：R"
     )
+    assert tt.status_state("voice.ogg", True, "轉檔") == "🔴 轉錄中：voice.ogg\n⏳ 步驟：轉檔"
+    assert tt.status_state("voice.ogg", True, None) == "🔴 轉錄中：voice.ogg\n⏳ 步驟：準備中"
     assert tt.status_state("v.ogg", active=False) == "🟡 準備中：v.ogg"
     assert tt.status_state(None) == "🟢 閒置中"
     idle = tt.render_status("moss", tt.status_state(None), None, "🖥️ GPU：X")
