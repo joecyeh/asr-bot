@@ -1544,13 +1544,13 @@ class _GpuStatusModel:
         return self._status
 
 
-def _status_reply(monkeypatch, model, engine="modal"):
+def _status_reply(monkeypatch, model, engine="modal", queue=()):
     async def immediate_to_thread(func, *args, **kwargs):
         return func(*args, **kwargs)
 
     monkeypatch.setattr(tb, "_config", AppConfig(asr_engine=engine))
     monkeypatch.setattr(tb, "_model", model)
-    monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
+    monkeypatch.setattr(tb, "_transcription_queue", tb.deque(tb._QueuedTranscription(n) for n in queue))
     monkeypatch.setattr(tb, "_active_transcription_name", None)
     monkeypatch.setattr(tb.asyncio, "to_thread", immediate_to_thread)
     update = _fake_update()
@@ -1632,6 +1632,24 @@ def test_cmd_status_remote_gpu_query_failure_still_replies(monkeypatch):
 
     assert "🖥️ GPU：狀態查詢失敗（ConnectionError）" in text
     assert "💾" not in text
+
+
+def test_cmd_status_preparing_with_no_other_files_has_no_step_line(monkeypatch):
+    from src.modal_remote import RemoteGpuStatus
+
+    text = _status_reply(monkeypatch, _GpuStatusModel(RemoteGpuStatus("starting")), queue=["voice.ogg"])
+
+    assert "🟡 準備中：voice.ogg" in text and "📚 排隊：沒有其他檔案" in text
+    assert "⏳ 步驟：" not in text
+
+
+def test_cmd_status_idle_has_no_queue_or_step_line(monkeypatch):
+    from src.modal_remote import RemoteGpuStatus
+
+    text = _status_reply(monkeypatch, _GpuStatusModel(RemoteGpuStatus("idle", containers=0)))
+
+    assert "🟢 閒置中" in text
+    assert "📚 排隊" not in text and "⏳ 步驟：" not in text
 
 
 # --- telegram-ui-polish：版型與 HTML ---
@@ -1800,13 +1818,71 @@ def test_cmd_status_full_layout_with_current_step(monkeypatch):
     assert update.message.replies[-1] == (
         "📊 <b>目前狀態</b>\n\n"
         "🤖 模型：MOSS\n"
-        "🔴 轉錄中：voice.ogg（語音辨識 3／8）\n"
+        "🔴 轉錄中：voice.ogg\n"
+        "⏳ 步驟：語音辨識 3／8\n"
         "📚 排隊：2 件\n\n"
         "🖥️ GPU：NVIDIA L40S（12 秒前更新）\n"
         "📈 VRAM：18.2 / 45.0 GB（40%）\n"
         "⚙️ 使用率：87%｜🌡️ 溫度：41°C\n"
         "💾 RAM：6.0 / 16.0 GB（38%）"
     )
+
+
+def _status_in_slot(monkeypatch, stages=(), name="voice.ogg", waiting=()):
+    """/status lines while `name` holds the transcription slot after reporting `stages`."""
+    from src.modal_remote import RemoteGpuStatus
+
+    status_obj = tb._TranscriptionStatus(_FakeSentMessage(), name)
+
+    async def scenario():
+        await status_obj.begin(enable_vocal_separation=True)
+        for stage in stages:
+            await status_obj.stage(stage)
+
+    asyncio.run(scenario())
+
+    async def immediate_to_thread(func, *args, **kwargs):
+        return func(*args, **kwargs)
+
+    queue = tb.deque(tb._QueuedTranscription(display_name=n) for n in (name, *waiting))
+    monkeypatch.setattr(tb, "_config", AppConfig())
+    monkeypatch.setattr(tb, "_model", _GpuStatusModel(RemoteGpuStatus("starting")))
+    monkeypatch.setattr(tb, "_transcription_queue", queue)
+    monkeypatch.setattr(tb, "_active_transcription_name", name)
+    monkeypatch.setattr(tb, "_active_status", status_obj)
+    monkeypatch.setattr(tb.asyncio, "to_thread", immediate_to_thread)
+    update = _fake_update()
+    asyncio.run(tb.cmd_status(update, None))
+    return update.message.replies[-1].splitlines()
+
+
+def test_cmd_status_before_any_stage_shows_preparing_step(monkeypatch):
+    lines = _status_in_slot(monkeypatch)
+    assert lines[3:6] == ["🔴 轉錄中：voice.ogg", "⏳ 步驟：準備中", "📚 排隊：沒有其他檔案"]
+
+
+def test_cmd_status_preparing_step_in_the_slot_is_not_a_queued_file(monkeypatch):
+    text = "\n".join(_status_in_slot(monkeypatch, name="a.ogg", waiting=("b.ogg",)))
+    assert "🔴 轉錄中：a.ogg" in text and "⏳ 步驟：準備中" in text and "📚 排隊：1 件" in text
+    assert "🟡 準備中" not in text
+
+
+def test_cmd_status_step_line_for_each_step(monkeypatch):
+    stages = ["上傳中（12.34 MB）", "等待 GPU 啟動", "轉檔", "人聲分離", "語音辨識", "語音辨識 第 3／8 段"]
+    steps = ["上傳 12.34 MB", "啟動 GPU", "轉檔", "人聲分離", "語音辨識", "語音辨識 3／8"]
+    for count, step in enumerate(steps, start=1):
+        lines = _status_in_slot(monkeypatch, stages[:count])
+        assert lines[3:5] == ["🔴 轉錄中：voice.ogg", f"⏳ 步驟：{step}"]
+
+
+def test_cmd_status_voice_message_upload_size(monkeypatch):
+    assert _status_in_slot(monkeypatch, ["上傳中（38 KB）"])[4] == "⏳ 步驟：上傳 38 KB"
+
+
+def test_cmd_status_keeps_the_last_step_between_steps(monkeypatch):
+    lines = _status_in_slot(monkeypatch, ["轉檔"])
+    assert lines[4] == "⏳ 步驟：轉檔"
+    assert not any("完成" in line or "等待中" in line for line in lines)
 
 
 def test_stop_menu_title(monkeypatch):
