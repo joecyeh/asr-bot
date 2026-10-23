@@ -35,7 +35,7 @@ def test_join_texts_separates_ascii_words_but_not_chinese():
 
 
 def test_is_hallucination_loop_detects_repetition():
-    # Breeze 實際輸出過的幻覺型態
+    # Hallucination patterns seen in real transcripts
     assert transcriber._is_hallucination_loop("冰淇淋冰淇淋" + "冰" * 100)
     assert transcriber._is_hallucination_loop("呵呵" + "笑" * 90)
     assert transcriber._is_hallucination_loop("謝謝觀看" * 8)

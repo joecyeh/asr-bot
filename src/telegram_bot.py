@@ -106,8 +106,9 @@ class _QueuedTranscription:
     display_name: str
     turn: asyncio.Event = field(default_factory=asyncio.Event)
     seq: int = field(default_factory=lambda: next(_queue_seq))
-    # /stop 的合作式取消旗標：排隊中→輪到時直接跳過；
-    # 轉錄中→worker 於下一個段落邊界拋 TranscriptionCancelled
+    # Cooperative cancel flag for /stop: a queued entry is skipped when its turn comes;
+    # for the running one the client cancels the remote job at its next poll (about
+    # 2 s), or once the upload finishes, and raises TranscriptionCancelled
     cancel_event: threading.Event = field(default_factory=threading.Event)
 
 
@@ -319,8 +320,8 @@ async def _run_transcription_worker(
     try:
         return await asyncio.shield(worker_task)
     except asyncio.CancelledError as cancelled:
-        # 關機／重啟：先叫 worker 停下（遠端引擎會因此取消雲端工作、不再計費；
-        # 本機引擎在下一個檢查點停止——docker 30 秒後本來就會強制結束）
+        # Shutdown or restart: stop the worker first, which cancels the GPU job so it
+        # stops billing
         if cancel_event is not None:
             cancel_event.set()
         # shutdown 可能重複 cancel handler；無論幾次都不能提早放掉 GPU 鎖。
@@ -493,8 +494,9 @@ def _cancel_entries(target: str, max_seq: int | None = None) -> str:
     max_seq：target 為 "all" 時只取消 seq <= max_seq 的項目
     （按鈕選單的世代邊界）；None = 不設限（打字的 /stop all）。
 
-    只設旗標不直接動佇列：排隊中的項目輪到時自行跳過；轉錄中的
-    worker 於下一個段落邊界停止（前處理階段則於階段結束時停止）。
+    Only sets flags and leaves the queue alone: a queued entry skips itself when its
+    turn comes; for the running one the client cancels the remote job at its next
+    poll (about 2 s), or once the upload finishes if it is still uploading.
     """
     entries = list(_transcription_queue)
     if not entries:
@@ -695,9 +697,9 @@ async def _process_audio(
                 logger.info(f"轉錄已由 /stop 取消：{display_name}")
                 await status.finish(tt.cancelled(display_name))
                 return
-            # 最後一段／單段／direct 路徑的取消在 worker 內沒有下一個
-            # 檢查點，會正常跑完——以結果發布前的最終檢查兜底，
-            # 已按停止就不得回傳逐字稿（與「已送出停止」的承諾一致）
+            # /stop can arrive after the client's last poll, while the finished result
+            # is on its way back, so check once more before publishing: once a stop
+            # was sent, no transcript goes out (as the stop reply promised)
             if queue_entry.cancel_event.is_set():
                 logger.info(f"轉錄完成但已被 /stop 取消，不回傳：{display_name}")
                 await status.finish(tt.cancelled(display_name))
@@ -888,7 +890,7 @@ class _BotApplication(Application):
 
     PTB 的 stop() 會等處理中的 handler 自己結束、不會取消它們；轉錄可能還要
     跑很久，docker 30 秒後就強制結束，遠端引擎的雲端工作會沒人取消、繼續計費。
-    先設取消旗標，本機引擎在下一個檢查點停下，遠端引擎則取消雲端工作。
+    Setting every cancel flag first makes the remote engine cancel its GPU job.
     """
 
     async def stop(self) -> None:
