@@ -1,8 +1,8 @@
 """
-Modal 容器內執行的轉錄本體（純 Python，不 import modal）。
+The transcription body run inside the Modal container (plain Python, no modal import).
 
-`modal_app.py` 的 function 只負責把真的 Volume、進度 Dict 與容器狀態餵進
-`run_job`；這裡的邏輯因此能在本機用假物件測試。
+The function in `modal_app.py` only feeds the real Volumes, progress Dict and container
+state into `run_job`, so the logic here can be tested locally with fakes.
 """
 
 import os
@@ -21,7 +21,7 @@ from .remote_contract import (
 )
 from .transcriber import transcribe_file
 
-# 容器內 nvidia-smi 的等待上限：查詢卡住時頂多少一次快照
+# Wait limit for nvidia-smi in the container: a stuck query costs at most one snapshot
 _GPU_QUERY_TIMEOUT_SEC = 10
 
 
@@ -31,10 +31,11 @@ def _logger():
 
 def _apply_settings(config, settings: dict) -> None:
     """
-    把工作帶來的管線參數寫進容器共用的設定物件。
+    Write the job's pipeline settings into the settings object the container shares.
 
-    MossModel 讀的是自己持有的那份設定（self._config），所以必須就地改，
-    不能換一個新物件；清單外的鍵一律忽略，避免本機設定的其他欄位外流或被改。
+    MossModel reads the settings object it holds (self._config), so it must be changed
+    in place, not replaced; keys not on the list are ignored, so other fields of the
+    local settings neither leak nor get changed.
     """
     for key, value in settings.items():
         if key not in PIPELINE_SETTING_KEYS:
@@ -44,7 +45,7 @@ def _apply_settings(config, settings: dict) -> None:
 
 
 class PipelineState:
-    """一個容器裡跨工作共用的設定與模型（溫容器重用，不重啟 sidecar）。"""
+    """Settings and model shared across jobs in one container (a warm container reuses them without restarting the sidecar)."""
 
     def __init__(self, config, load_model):
         self.config = config
@@ -59,11 +60,13 @@ class PipelineState:
 
 class GpuSnapshotSampler:
     """
-    工作期間定期把 nvidia-smi 的原始輸出寫進進度 Dict，給 bot 的 /status 顯示。
+    During a job, periodically write nvidia-smi's raw output into the progress Dict for
+    the bot's /status.
 
-    stop() 只設停止旗標、不等在途的查詢或寫入：監測卡住不能拖住轉錄結果。
-    停止前已在途的一次寫入可能在 bot 清理之後才落地、留下孤兒鍵；bot 只讀
-    進行中工作的鍵，不會顯示出來。
+    stop() only sets the stop flag and does not wait for a query or write in flight:
+    stuck monitoring must not hold up the transcription result. A write already in
+    flight before the stop may land after the bot's cleanup and leave an orphan key; the
+    bot reads only the keys of the job in progress, so it is never shown.
     """
 
     def __init__(
@@ -94,7 +97,8 @@ class GpuSnapshotSampler:
             _logger().warning(f"GPU 快照查詢失敗（不影響轉錄）：{e}")
             return
         payload = {"csv": csv_text, "at": self._wall_clock()}
-        # /status 的 RAM 也要是這台容器的；讀不到就只送 GPU
+        # The /status RAM must come from this container too; if it cannot be read, send
+        # only the GPU
         try:
             ram_used_mb = self._read_ram()
             if ram_used_mb is not None:
@@ -137,15 +141,16 @@ def run_job(
     gpu_sampler_factory=None,
 ) -> dict:
     """
-    轉錄一件上傳的音檔，回傳只含 JSON 基本型別的結果。
+    Transcribe one uploaded audio file and return a result of plain JSON types only.
 
-    管線的任何例外都轉成內建 RuntimeError（訊息含原型別與文字）：客戶端以
-    `FunctionCall.get(timeout=0)` 的內建 TimeoutError 判斷「還在跑」，sidecar
-    逾時丟的也是內建 TimeoutError，原樣上拋會被誤認成未完成；內建型別也
-    保證客戶端一定能還原例外。
+    Any pipeline exception becomes a built-in RuntimeError (the message keeps the
+    original type and text): the client reads the built-in TimeoutError from
+    `FunctionCall.get(timeout=0)` as "still running", and a sidecar timeout raises the
+    built-in TimeoutError too, so passing it up as is would look unfinished; a built-in
+    type also guarantees the client can restore the exception.
 
-    gpu_sampler_factory(job_id)：選配，回傳有 start／stop 的 GPU 快照取樣器，
-    跨越管線全程（成功或失敗都會停止）。
+    gpu_sampler_factory(job_id): optional, returns a GPU snapshot sampler with start /
+    stop that spans the whole pipeline (stopped on success or failure).
 
     progress_sink(job_id, item) stores the whole progress entry {"run", "stage"}.
     run differs on every run of the job, so the client can tell a rerun (the
@@ -155,7 +160,7 @@ def run_job(
     run = uuid.uuid4().hex
     sampler = gpu_sampler_factory(job_id) if gpu_sampler_factory is not None else None
     try:
-        # 執行中的溫容器要 reload 才看得到 bot 剛上傳的檔
+        # A running warm container must reload to see the file the bot just uploaded
         uploads_volume.reload()
         _apply_settings(state.config, settings)
         if sampler is not None:
@@ -168,7 +173,7 @@ def run_job(
         )
         return {
             "language": result.language,
-            # 無語音時 time_stamps 是 None，契約一律給列表
+            # time_stamps is None when there is no speech; the contract always gives a list
             "segments": segments_to_json(result.time_stamps or []),
             "gpu": gpu_name,
         }
@@ -177,7 +182,8 @@ def run_job(
     finally:
         if sampler is not None:
             sampler.stop()
-        # Triton／Inductor 編譯快取留給之後的容器；只是效能最佳化，失敗不影響結果
+        # Keep the Triton / Inductor compile cache for later containers; it is only a
+        # speed-up, so a failure does not affect the result
         try:
             cache_volume.commit()
         except Exception as e:

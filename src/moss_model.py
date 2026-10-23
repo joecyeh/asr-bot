@@ -1,20 +1,24 @@
 """
-MOSS-Transcribe-Diarize 模型模組（sidecar client）。
+MOSS-Transcribe-Diarize model module (sidecar client).
 
 One MOSS inference gives the transcript, speaker labels and timestamps together
 (format [start][Sxx]text[end]). It takes the whole file and handles segmentation itself:
 
-- 8GB VRAM 塞不下上游宣稱的 90 分鐘單次推論（KV cache 每秒音訊約 12.5 個
-  token 線性成長），長檔依 VAD 靜音切成 ≤ moss_window_sec 的視窗逐一送入
-- 相鄰視窗重疊 _OVERLAP_SEC：各視窗的 [Sxx] 編號互相獨立，用重疊區的
-  時間對位把它們對回全域的「Speaker N」
-- 視窗推論 CUDA OOM 時視窗長度減半、重排後續視窗再試
-- /stop：轉錄中的視窗透過 sidecar /cancel 中止（hf 每個 token 檢查一次、
-  fast 每 16 個 token 一次），不必等整窗跑完
-- 輸出經 OpenCC s2twp 轉台灣正體；沿用 transcriber 的幻覺迴圈過濾
+- 8GB of VRAM cannot hold the 90-minute single inference upstream claims (the KV cache
+  grows linearly, about 12.5 tokens per second of audio), so long files are cut at VAD
+  silences into windows of ≤ moss_window_sec and sent one by one
+- Adjacent windows overlap by _OVERLAP_SEC: each window numbers its [Sxx] on its own,
+  and matching times in the overlap maps them back to the global "Speaker N"
+- On a CUDA OOM during a window, the window length is halved and the remaining windows
+  are planned again and retried
+- /stop: the window being transcribed is stopped through the sidecar's /cancel (hf
+  checks on every token, fast every 16 tokens), without waiting for the whole window
+- The output is converted to Taiwan Traditional Chinese with OpenCC s2twp; the
+  transcriber's hallucination loop filter applies
 
-sidecar 生命週期與請求錯誤分類由 SidecarModel 基底處理（Python 3.12 +
-transformers 5 與主環境不相容，故模型跑在獨立環境 envs/venv_moss）。
+The SidecarModel base handles the sidecar lifecycle and request error classes (Python
+3.12 + transformers 5 do not fit the main environment, so the model runs in its own
+environment, envs/venv_moss).
 """
 
 import math
@@ -46,35 +50,41 @@ _SIDECAR_SCRIPT = os.path.join(
     "moss_server.py",
 )
 
-# 相鄰視窗重疊秒數（語者對位用）；視窗切點兩側各留的靜音緩衝
+# Overlap between adjacent windows in seconds (for speaker matching); silence padding
+# kept on each side of a window cut
 _OVERLAP_SEC = 30.0
 _EDGE_PAD_SEC = 1.0
-# OOM 縮窗的下限：再小重疊區就佔掉大半內容
+# Lower bound when shrinking windows on OOM: any smaller and the overlap takes up most
+# of the content
 _MIN_WINDOW_SEC = 60.0
-# 輸出 token 上限需涵蓋短應答的時間戳與語者標籤：教練課 5 分鐘原音
-# 實際需 3760 tokens，舊的 10/sec + 512 會在約 4:45 截斷。
-# 保留迴圈輸出的有限上限，同時讓密集對話可正常生成 EOS。
+# The output token limit must cover the timestamps and speaker labels of short replies:
+# 5 minutes of a coaching session's original audio needed 3760 tokens, and the old
+# 10/sec + 512 cut off at about 4:45. A finite limit still stops looping output, while
+# dense conversation can reach EOS normally.
 _MAX_NEW_TOKENS_PER_SEC = 16
 _MAX_NEW_TOKENS_BASE = 512
-# 請求逾時：實測 RTX 4060 約 50 token/s（RTF ≈ 0.2），取 3 倍音長且不低於 15 分鐘
+# Request timeout: an RTX 4060 measured about 50 token/s (RTF ≈ 0.2); use 3x the audio
+# length, at least 15 minutes
 _MIN_REQUEST_TIMEOUT_SEC = 900
 _REQUEST_TIMEOUT_RATIO = 3.0
-# /release 會等進行中的推論結束（一般在兩個檔案之間呼叫，實際幾乎立即）
+# /release waits for any inference in progress to end (normally called between two
+# files, so in practice almost at once)
 _RELEASE_TIMEOUT_SEC = 120
 
-# 模型輸出格式：[start][Sxx]文字[end]，段落間直接相連（可能夾空白／換行）
+# Model output format: [start][Sxx]text[end], segments back to back (possibly with
+# spaces / newlines between them)
 _SEGMENT_RE = re.compile(
     r"\[(\d+(?:\.\d+)?)\]\s*\[(S\d+)\](.*?)\[(\d+(?:\.\d+)?)\]", re.DOTALL
 )
 
 
 class MossWindowTooLarge(RuntimeError):
-    """單一視窗推論 CUDA OOM（sidecar 回 503 + oom）。"""
+    """CUDA OOM while inferring one window (the sidecar returns 503 + oom)."""
 
 
 @dataclass
 class _LocalSegment:
-    """單一視窗內的段落：絕對時間、視窗本地語者標籤（S01…）。"""
+    """A segment within one window: absolute times, window-local speaker label (S01…)."""
 
     start: float
     end: float
@@ -83,7 +93,7 @@ class _LocalSegment:
 
 
 def parse_moss_output(raw: str) -> list[tuple[float, float, str, str]]:
-    """解析模型原始輸出為 (start, end, speaker, text)；不合格式的片段略過。"""
+    """Parse the model's raw output into (start, end, speaker, text); malformed pieces are skipped."""
     out = []
     for m in _SEGMENT_RE.finditer(raw or ""):
         start, end = float(m.group(1)), float(m.group(4))
@@ -102,12 +112,16 @@ def plan_windows(
     overlap_sec: float = _OVERLAP_SEC,
 ) -> list[tuple[float, float]]:
     """
-    依 VAD 語音段規劃視窗 [(start, end), …]，只涵蓋 start_sec 之後的語音。
+    Plan windows [(start, end), …] from the VAD speech segments, covering only speech
+    after start_sec.
 
-    - 每窗（含與前窗的重疊區）不超過 window_sec
-    - 切點取相鄰語音段之間的靜音中點；首尾各留 _EDGE_PAD_SEC 緩衝
-    - 後一窗起點 = 前一窗終點 − overlap_sec（語者對位用）
-    - 單一語音段若超過半個視窗先均分拆開，確保任何視窗都放得下
+    - Each window (its overlap with the previous one included) is at most window_sec
+    - Cuts fall at the middle of the silence between adjacent speech segments; each end
+      keeps _EDGE_PAD_SEC of padding
+    - The next window starts at the previous window's end − overlap_sec (for speaker
+      matching)
+    - A speech segment longer than half a window is first split evenly, so any window
+      can hold it
     """
     segs: list[tuple[float, float]] = []
     for s in speech:
@@ -122,16 +136,18 @@ def plan_windows(
 
     windows = []
     i = 0
-    k = 0  # 起點修剪用：第一個結束於 win_start 之後的語音段（單調前進）
+    k = 0  # for trimming the start: the first speech segment ending after win_start (only moves forward)
     win_start = max(start_sec, segs[0][0] - _EDGE_PAD_SEC)
     while i < len(segs):
-        # 起點修剪：跳過起點到第一段語音（含重疊區內的前窗段落）之間的靜音
+        # Trim the start: skip the silence between the start and the first speech (the
+        # previous window's segments in the overlap included)
         while segs[k][1] <= win_start:
             k += 1
         win_start = max(win_start, segs[k][0] - _EDGE_PAD_SEC)
         if segs[i][1] - win_start > window_sec:
-            # 重疊區與本段之間的靜音長到塞不進一窗：放棄重疊，從本段起頭
-            #（沒人在這段靜音說話，重疊區本來就對不到語者）
+            # The silence between the overlap and this segment is too long to fit in one
+            # window: drop the overlap and start at this segment (nobody speaks in that
+            # silence, so the overlap could not match speakers anyway)
             win_start = max(start_sec, segs[i][0] - _EDGE_PAD_SEC)
         j = i
         while j + 1 < len(segs) and segs[j + 1][1] - win_start <= window_sec:
@@ -154,11 +170,12 @@ def map_speakers(
     next_id: int,
 ) -> tuple[dict[str, str], int]:
     """
-    把本視窗的本地語者標籤對回全域「Speaker N」。
+    Map this window's local speaker labels back to the global "Speaker N".
 
-    只看 cut_sec（前窗終點）之前的重疊區：本地標籤與既有全域標籤
-    依時間重疊秒數投票，取最多者；重疊區內沒出現的本地標籤配新編號。
-    回傳 (本地→全域對照, 下一個可用編號)。
+    Only the overlap before cut_sec (the previous window's end) counts: local labels
+    vote for existing global labels by seconds of overlap in time, and the most votes
+    win; a local label that does not appear in the overlap gets a new number.
+    Returns (local → global mapping, next free number).
     """
     votes: dict[tuple[str, str], float] = {}
     for n in new:
@@ -171,7 +188,7 @@ def map_speakers(
                 votes[key] = votes.get(key, 0.0) + overlap
 
     mapping: dict[str, str] = {}
-    for local in dict.fromkeys(n.speaker for n in new):  # 依出現順序去重
+    for local in dict.fromkeys(n.speaker for n in new):  # deduplicate in order of appearance
         cands = {g: v for (l, g), v in votes.items() if l == local}
         if cands:
             mapping[local] = max(cands, key=cands.get)
@@ -182,12 +199,13 @@ def map_speakers(
 
 
 class MossModel(SidecarModel):
-    """MOSS-Transcribe-Diarize sidecar 封裝。"""
+    """MOSS-Transcribe-Diarize sidecar wrapper."""
 
     _display_name = "MOSS"
     _log_filename = "moss_sidecar.log"
     _port_env_name = "MOSS_PORT"
-    # 冷快取載入 transformers + 1.8GB 權重實測 <30s；上限放寬
+    # Loading transformers + 1.8GB of weights from a cold cache measured <30s; the limit
+    # is generous
     _startup_timeout_sec = 300
 
     def __init__(self, config: AppConfig):
@@ -223,15 +241,17 @@ class MossModel(SidecarModel):
 
     def release_gpu(self) -> None:
         """
-        Demucs 前讓出 VRAM 但不殺 sidecar：POST /release 丟掉預配置 cache 與編譯結果，
-        權重留在 GPU（約 2 GB，與 Demucs 約 1 GB 共存）。省下每檔的行程重啟與權重載入；
-        fast 路徑下次請求只需重新編譯約 3 秒。sidecar 沒在跑就不動作；/release 失敗則退回 close()。
+        Give back VRAM before Demucs without killing the sidecar: POST /release drops the
+        preallocated cache and compiled results, while the weights stay on the GPU (about
+        2 GB, alongside Demucs's ~1 GB). This saves a process restart and weight load per
+        file; the fast path's next request only recompiles for about 3 seconds. Does
+        nothing when the sidecar is not running; if /release fails, falls back to close().
         """
         self._join_background_start()
         if not (self._proc and self._proc.poll() is None):
             return
         try:
-            # 會等進行中的推論結束，逾時給寬
+            # Waits for any inference in progress to end, so the timeout is generous
             self._post_json("/release", {}, timeout=_RELEASE_TIMEOUT_SEC)
         except Exception as e:
             self._logger.warning(f"MOSS /release 失敗，改為關閉 sidecar：{e}")
@@ -242,16 +262,17 @@ class MossModel(SidecarModel):
             return MossWindowTooLarge(body.get("error", ""))
         return super()._make_http_error(code, body, reason)
 
-    # ---- 取消 ----
+    # ---- Cancellation ----
 
     @contextmanager
     def _cancel_watch(self, req_id: str, cancel_event):
         """
-        請求進行期間監看 cancel_event；一設起就對 sidecar 送 /cancel。
+        Watch cancel_event while the request runs; once it is set, send /cancel to the
+        sidecar.
 
-        監看執行緒只做「等旗標→送一次 /cancel」，請求結束後由 done
-        收掉。/cancel 若早於 /transcribe 抵達或晚於其結束都無害
-        （sidecar 只比對 req_id）。
+        The watcher thread only waits for the flag and sends /cancel once; done ends it
+        after the request. A /cancel that arrives before /transcribe or after it ends
+        is harmless (the sidecar only matches req_id).
         """
         if cancel_event is None:
             yield
@@ -264,7 +285,8 @@ class MossModel(SidecarModel):
                     try:
                         self._post_json("/cancel", {"req_id": req_id}, timeout=5)
                     except Exception as e:
-                        # 送不到就讓視窗跑完，transcriber 的檢查點仍會停
+                        # If it cannot be sent, let the window finish; the transcriber's
+                        # checkpoint still stops it
                         self._logger.warning(f"送出 /cancel 失敗：{e}")
                     return
 
@@ -276,10 +298,10 @@ class MossModel(SidecarModel):
             done.set()
             t.join(timeout=2)
 
-    # ---- 單一視窗 ----
+    # ---- Single window ----
 
     def _request(self, wav_path: str, duration_sec: float, cancel_event) -> tuple[str, bool]:
-        """送一個視窗給 sidecar；回傳（原始輸出, 是否被取消）。"""
+        """Send one window to the sidecar; returns (raw output, whether it was cancelled)."""
         self._ensure_alive()
         req_id = uuid.uuid4().hex
         payload = {
@@ -297,7 +319,7 @@ class MossModel(SidecarModel):
     def _transcribe_window(
         self, wav_path: str, start_sec: float, end_sec: float, cancel_event
     ) -> list[_LocalSegment]:
-        """擷取 [start, end) 送 sidecar，回傳絕對時間、本地標籤的段落。"""
+        """Extract [start, end) and send it to the sidecar; returns segments with absolute times and local labels."""
         from .vad import extract_segment
 
         seg_wav = extract_segment(
@@ -321,19 +343,22 @@ class MossModel(SidecarModel):
             out.append(_LocalSegment(start + start_sec, end + start_sec, speaker, text))
         return out
 
-    # ---- 整檔 ----
+    # ---- Whole file ----
 
     def transcribe_long(
         self, wav_path: str, cancel_event=None, speech=None, on_progress=None
     ) -> list[ASRSegment]:
         """
-        整檔轉錄：VAD 規劃視窗 → 逐窗送 sidecar → 跨窗對齊語者編號。
+        Whole-file transcription: plan windows from VAD → send each window to the
+        sidecar → align speaker numbers across windows.
 
-        speech：呼叫端已對同一檔案、同一組正式 VAD 參數算好的語音段落
-        （人聲分離品質檢查的結果），給了就不再跑一次 VAD。
+        speech: speech segments the caller already found for the same file with the
+        same production VAD settings (from the separation quality check); when given,
+        VAD does not run again.
         on_progress: optional progress callback, given "語音辨識 第 k／n 段" as each
         window starts; a failing callback only logs a warning.
-        回傳依時間排序、帶全域語者標籤（Speaker N）的段落；無語音回空列表。
+        Returns segments sorted by time with global speaker labels (Speaker N); an
+        empty list when there is no speech.
         """
         import torchaudio
 
@@ -376,7 +401,7 @@ class MossModel(SidecarModel):
             )
             if on_progress is not None:
                 try:
-                    # 給使用者看的文字不用內部術語；日誌維持「MOSS 視窗」
+                    # Text users see avoids internal terms; the log keeps "MOSS 視窗"
                     on_progress(f"語音辨識 第 {k}／{n} 段")
                 except Exception as e:
                     self._logger.warning(f"進度回呼失敗（不影響轉錄）：{e}")
@@ -404,7 +429,8 @@ class MossModel(SidecarModel):
             cut = prev_end if prev_end is not None else -math.inf
             mapping, next_id = map_speakers(result, local, cut, next_id)
             for seg in local:
-                # 重疊區以中點歸屬：中點在前窗終點之前的段落前窗已收錄
+                # Overlap segments go by their midpoint: one whose midpoint is before the
+                # previous window's end was already taken by that window
                 if (seg.start + seg.end) / 2 < cut:
                     continue
                 result.append(
@@ -428,7 +454,7 @@ class MossModel(SidecarModel):
         language=None,
         return_time_stamps: bool = False,
     ) -> list[ASRResult]:
-        """整檔轉錄（同 transcribe_long），以 ASRResult 形式回傳。"""
+        """Whole-file transcription (like transcribe_long), returned as ASRResult."""
         segments = self.transcribe_long(audio)
         return [
             ASRResult(
@@ -440,5 +466,5 @@ class MossModel(SidecarModel):
 
 
 def load_moss_model(config: AppConfig) -> MossModel:
-    """啟動 sidecar 並回傳 MOSS 模型封裝。"""
+    """Start the sidecar and return the MOSS model wrapper."""
     return MossModel(config)
