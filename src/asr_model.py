@@ -1,10 +1,10 @@
 """
 ASR model loading.
 
-firered+moss (CONTAINER_ENGINE) = FireRed text and MOSS speakers in parallel, used
-inside the GPU container (src/parallel_engine.py); modal = the bot/CLI side, which
-sends the whole file to that container (src/modal_remote.py). Older engines live in
-git tag multi-engine-final.
+moss (CONTAINER_ENGINE) = MOSS-Transcribe-Diarize, text and speakers in one pass, used
+inside the GPU container (src/moss_model.py); modal = the bot/CLI side, which sends
+the whole file to that container (src/modal_remote.py). Older engines live in git tag
+multi-engine-final.
 """
 
 from .asr_base import ASRModelBase
@@ -27,8 +27,8 @@ def load_model(config: AppConfig) -> ASRModelBase:
     engine = config.asr_engine.lower()
 
     if engine == CONTAINER_ENGINE:
-        from .parallel_engine import ParallelEngine
-        return ParallelEngine(config)
+        from .moss_model import load_moss_model
+        return load_moss_model(config)
 
     if engine == "modal":
         from .modal_remote import RemoteTranscriber

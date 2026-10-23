@@ -95,6 +95,7 @@ def test_job_returns_json_only_payload_with_gpu_name(monkeypatch):
     json.dumps(payload)
     assert isinstance(payload["language"], str)
     assert payload["gpu"] == "NVIDIA L40S"
+    assert len(payload["segments"]) == 2
     for item in payload["segments"]:
         assert set(item) == {"text", "start", "end", "speaker"}
         assert isinstance(item["start"], float) and isinstance(item["end"], float)
@@ -257,7 +258,7 @@ def test_two_jobs_in_one_container_load_the_model_once(monkeypatch):
     assert harness.loads == 1
 
 
-def test_container_loads_with_parallel_engine_constant():
+def test_container_loads_with_moss_constant():
     from src.config import CONTAINER_ENGINE
 
     engines = []
@@ -268,7 +269,7 @@ def test_container_loads_with_parallel_engine_constant():
 
     state.get_model()
 
-    assert engines == ["firered+moss"]
+    assert engines == ["moss"]
 
 
 # --- 批次 8：容器內 GPU 快照 ---
