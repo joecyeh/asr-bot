@@ -55,7 +55,7 @@ class _Harness:
             state=self.state,
             uploads_volume=self.uploads,
             cache_volume=self.cache,
-            progress_sink=lambda jid, text: self.progress.append((jid, text)),
+            progress_sink=lambda jid, item: self.progress.append((jid, item)),
             gpu_name=gpu_name,
             gpu_sampler_factory=gpu_sampler_factory,
         )
@@ -217,7 +217,7 @@ def test_cache_commit_failure_does_not_hide_the_pipeline_error(monkeypatch):
 def test_pipeline_stages_are_written_to_the_progress_entry(monkeypatch):
     def record(model, path, config, on_progress):
         on_progress("人聲分離")
-        on_progress("語音辨識 第 1／2 段")
+        on_progress("語音辨識 第 1／8 段")
 
     monkeypatch.setattr(
         remote_pipeline, "transcribe_file", _fake_transcribe(_two_segment_result(), record)
@@ -226,7 +226,29 @@ def test_pipeline_stages_are_written_to_the_progress_entry(monkeypatch):
 
     harness.run(job_id="job7")
 
-    assert harness.progress == [("job7", "人聲分離"), ("job7", "語音辨識 第 1／2 段")]
+    assert all(isinstance(item, dict) for _, item in harness.progress)
+    run = harness.progress[0][1]["run"]
+    assert isinstance(run, str) and run
+    assert harness.progress == [
+        ("job7", {"run": run, "stage": "人聲分離"}),
+        ("job7", {"run": run, "stage": "語音辨識 第 1／8 段"}),
+    ]
+
+
+def test_each_run_of_a_job_gets_its_own_run_id(monkeypatch):
+    def record(model, path, config, on_progress):
+        on_progress("轉檔")
+
+    monkeypatch.setattr(
+        remote_pipeline, "transcribe_file", _fake_transcribe(_two_segment_result(), record)
+    )
+    harness = _Harness()
+
+    harness.run(job_id="job7")
+    harness.run(job_id="job7")  # the container crashed and the job ran again
+
+    first, second = (item["run"] for _, item in harness.progress)
+    assert first != second
 
 
 # --- 6.6 無語音正規化 ---

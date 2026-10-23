@@ -8,6 +8,7 @@ Modal 容器內執行的轉錄本體（純 Python，不 import modal）。
 import os
 import threading
 import time
+import uuid
 
 from .gpu_status import query_nvidia_smi, read_used_ram_mb
 from .logger import get_logger
@@ -140,7 +141,13 @@ def run_job(
 
     gpu_sampler_factory(job_id)：選配，回傳有 start／stop 的 GPU 快照取樣器，
     跨越管線全程（成功或失敗都會停止）。
+
+    progress_sink(job_id, item) stores the whole progress entry {"run", "stage"}.
+    run differs on every run of the job, so the client can tell a rerun (the
+    container crashed and Modal ran the call again) even when its first stage
+    repeats the last text it saw.
     """
+    run = uuid.uuid4().hex
     sampler = gpu_sampler_factory(job_id) if gpu_sampler_factory is not None else None
     try:
         # 執行中的溫容器要 reload 才看得到 bot 剛上傳的檔
@@ -152,7 +159,7 @@ def run_job(
             state.get_model(),
             os.path.join(UPLOADS_MOUNT, audio_path),
             state.config,
-            on_progress=lambda text: progress_sink(job_id, text),
+            on_progress=lambda text: progress_sink(job_id, {"run": run, "stage": text}),
         )
         return {
             "language": result.language,
