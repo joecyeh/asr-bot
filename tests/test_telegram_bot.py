@@ -1279,8 +1279,7 @@ def test_failed_stage_edit_still_delivers_transcript(monkeypatch):
 def test_modal_engine_display_name_and_completion_tag(monkeypatch):
     from src.transcriber import TranscriptResult
 
-    assert tb._engine_display("modal") == "moss"
-    assert tb._engine_display("moss") == "moss（本機）"
+    assert tb._engine_display("modal") == "MOSS"
 
     def fake_transcribe(model, path, config, cancel_event=None, on_progress=None):
         return TranscriptResult(text="你好", formatted_text="你好", language="zh")
@@ -1290,8 +1289,31 @@ def test_modal_engine_display_name_and_completion_tag(monkeypatch):
     )
 
     done = message.sent[0].edits[-1]
-    assert "模型：moss" in done
+    assert "🤖 模型：MOSS" in done
     assert "Modal" not in done and "雲端" not in done
+
+
+def test_static_texts_have_no_internal_terms():
+    from src.modal_remote import RemoteGpuStatus
+
+    def failing_query():
+        raise RuntimeError("boom")
+
+    gpu_texts = [
+        tb._remote_gpu_status_text(query)
+        for query in (
+            lambda: RemoteGpuStatus("starting"),
+            lambda: RemoteGpuStatus("idle", containers=1),
+            lambda: RemoteGpuStatus("idle", containers=0),
+            failing_query,
+        )
+    ]
+    texts = [tt.START_TEXT, tt.HELP_TEXT, *(desc for _, desc in tb.BOT_COMMANDS)]
+    texts += tt.progress_plan(True) + gpu_texts
+
+    for text in texts:
+        for term in ("Modal", "雲端", "視窗", "modal"):
+            assert term not in text, (term, text)
 
 
 def test_shutdown_sets_cancel_flag_before_waiting_for_worker(monkeypatch):
@@ -1475,13 +1497,13 @@ def test_cmd_status_shows_remote_gpu_snapshot_with_age(monkeypatch):
     )
     text = _status_reply(monkeypatch, _GpuStatusModel(status))
 
-    assert text.splitlines()[:3] == ["📊 <b>目前狀態</b>", "", "🤖 模型：moss"]
+    assert text.splitlines()[:3] == ["📊 <b>目前狀態</b>", "", "🤖 模型：MOSS"]
     assert "🖥️ GPU：NVIDIA L40S（12 秒前更新）" in text
     assert "2.0 / 45.0 GB" in text and "37%" in text and "41°C" in text
     # RAM 也是跑這個音檔的那台（容器配置 16 GB），不是 bot 主機
     assert text.splitlines()[-1] == "💾 RAM：6.0 / 16.0 GB（38%）"
     assert "本機" not in text
-    assert "雲端" not in text and "Modal" not in text
+    assert "雲端" not in text and "Modal" not in text and "視窗" not in text
 
 
 def test_cmd_status_remote_snapshot_without_ram_has_no_ram_line(monkeypatch):
@@ -1578,7 +1600,7 @@ def test_completion_summary_and_caption(monkeypatch):
         "📝 字數：15,826 字\n"
         "👥 語者：2 位\n"
         "🌐 語言：繁體中文\n"
-        "🤖 模型：moss"
+        "🤖 模型：MOSS"
     )
     assert message.captions == ["📄 逐字稿：a.m4a"]
 
@@ -1683,7 +1705,7 @@ def test_cmd_status_full_layout_with_current_step(monkeypatch):
 
     assert update.message.replies[-1] == (
         "📊 <b>目前狀態</b>\n\n"
-        "🤖 模型：moss\n"
+        "🤖 模型：MOSS\n"
         "🔴 轉錄中：voice.ogg（語音辨識 3／8）\n"
         "📚 排隊：2 件\n\n"
         "🖥️ GPU：NVIDIA L40S（12 秒前更新）\n"
