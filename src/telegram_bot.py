@@ -84,8 +84,8 @@ def _resolve_local_file_path(file_path: str | None) -> str | None:
     host_path = _config.telegram_local_dir + container_path[len(_CONTAINER_API_DIR):]
     if not os.path.isfile(host_path):
         raise FileNotFoundError(
-            f"自架 local mode 檔案映射失敗：{host_path} 不存在。"
-            "請確認 docker-compose 的掛載目錄與 .env 的 TELEGRAM_LOCAL_DIR 一致。"
+            f"Self-hosted local mode file mapping failed: {host_path} does not exist. "
+            "Check that the docker-compose mount directory matches TELEGRAM_LOCAL_DIR in .env."
         )
     return host_path
 
@@ -156,7 +156,7 @@ async def _edit_transcription_status(processing_msg, text: str) -> None:
     try:
         await processing_msg.edit_text(text)
     except Exception as e:
-        _get_logger().warning(f"更新轉錄狀態失敗，仍繼續處理音檔：{e}")
+        _get_logger().warning(f"Updating the transcription status failed; still processing the audio: {e}")
 
 
 class _TranscriptionStatus:
@@ -363,10 +363,10 @@ async def _run_transcription_worker(
                 worker_task.result()
             except TranscriptionCancelled:
                 # the expected result of /stop, not an error
-                _get_logger().info("handler 取消後，背景轉錄已停止（/stop 或關機）")
+                _get_logger().info("Background transcription stopped after the handler was cancelled (/stop or shutdown)")
             except Exception:
                 _get_logger().error(
-                    "handler 取消後，背景轉錄仍以錯誤結束", exc_info=True
+                    "Background transcription ended with an error after the handler was cancelled", exc_info=True
                 )
             except BaseException:
                 pass
@@ -396,7 +396,7 @@ async def _reject_if_unauthorized(update: Update) -> bool:
     if user is not None and user.id in allowed:
         return False
     _get_logger().warning(
-        f"拒絕未授權使用者 {user.id if user else '(unknown)'} 的音訊請求"
+        f"Unauthorized user {user.id if user else '(unknown)'}: audio request rejected"
     )
     await update.message.reply_text(tt.UNAUTHORIZED)
     return True
@@ -406,7 +406,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle the /start command."""
     logger = _get_logger()
     user = update.effective_user
-    logger.info(f"使用者 {user.id} ({user.full_name}) 啟動了 Bot")
+    logger.info(f"User {user.id} ({user.full_name}) started the bot")
 
     await update.message.reply_text(tt.START_TEXT)
 
@@ -559,7 +559,7 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         target = context.args[0].strip().lower()
         user = update.effective_user
         logger.info(
-            f"使用者 {user.id if user else '(unknown)'} 要求停止轉錄：{target}"
+            f"User {user.id if user else '(unknown)'} asked to stop transcription: {target}"
         )
         await update.message.reply_text(_cancel_entries(target))
         return
@@ -582,7 +582,7 @@ async def handle_stop_callback(
     user = update.effective_user
     if allowed and (user is None or user.id not in allowed):
         logger.warning(
-            f"拒絕未授權使用者 {user.id if user else '(unknown)'} 的停止請求"
+            f"Unauthorized user {user.id if user else '(unknown)'}: stop request rejected"
         )
         await query.answer(tt.UNAUTHORIZED, show_alert=True)
         return
@@ -600,8 +600,8 @@ async def handle_stop_callback(
     else:
         target, limit = parts[2], None
     logger.info(
-        f"使用者 {user.id if user else '(unknown)'} 透過按鈕要求停止轉錄：{target}"
-        + (f"（seq<={limit}）" if limit else "")
+        f"User {user.id if user else '(unknown)'} asked to stop transcription with a button: {target}"
+        + (f" (seq<={limit})" if limit else "")
     )
     await query.edit_message_text(_cancel_entries(target, max_seq=limit))
 
@@ -656,7 +656,7 @@ async def _process_audio(
     shared_src = None  # original the server wrote to the shared directory (self-hosted local mode)
     display_name = _display_file_name(file_name)
     queue_entry, ahead = _enqueue_transcription(display_name)
-    logger.info(f"加入轉錄佇列：{display_name}（前面 {ahead} 件）")
+    logger.info(f"Queued for transcription: {display_name} ({ahead} ahead)")
 
     try:
         # Receipt notices go out one by one in FIFO order, so concurrent API latency
@@ -687,7 +687,7 @@ async def _process_audio(
             await asyncio.to_thread(shutil.copyfile, local_path, temp_input)
         else:
             await file.download_to_drive(temp_input)
-        logger.info(f"已下載音訊檔案：{temp_input}（{file_name or 'voice'}）")
+        logger.info(f"Downloaded audio file: {temp_input} ({file_name or 'voice'})")
 
         # Get the audio length (None on failure, which only affects the stats shown and
         # the limit check, without stopping the flow)
@@ -699,7 +699,7 @@ async def _process_audio(
         limit_msg = _duration_limit_message(display_name, duration_sec, _config)
         if limit_msg:
             logger.warning(
-                f"音檔時長 {duration_sec:.0f}s 超過上限，拒絕轉錄：{file_name or 'voice'}"
+                f"Audio length {duration_sec:.0f}s is over the limit; transcription refused: {file_name or 'voice'}"
             )
             await status.finish(limit_msg)
             return
@@ -728,14 +728,14 @@ async def _process_audio(
                     temp_input, queue_entry.cancel_event, status
                 )
             except TranscriptionCancelled:
-                logger.info(f"轉錄已由 /stop 取消：{display_name}")
+                logger.info(f"Transcription cancelled by /stop: {display_name}")
                 await status.finish(tt.cancelled(display_name))
                 return
             # /stop can arrive after the client's last poll, while the finished result
             # is on its way back, so check once more before publishing: once a stop
             # was sent, no transcript goes out (as the stop reply promised)
             if queue_entry.cancel_event.is_set():
-                logger.info(f"轉錄完成但已被 /stop 取消，不回傳：{display_name}")
+                logger.info(f"Transcription finished but was cancelled by /stop; not sending it: {display_name}")
                 await status.finish(tt.cancelled(display_name))
                 return
 
@@ -790,10 +790,10 @@ async def _process_audio(
                 filename=f"{stem}_逐字稿.txt",
                 caption=tt.caption(display_name),
             )
-        logger.info(f"已回傳逐字稿檔案（{char_count} 字）")
+        logger.info(f"Sent the transcript file ({char_count} characters)")
 
     except Exception as e:
-        logger.error(f"處理音訊時發生錯誤：{e}", exc_info=True)
+        logger.error(f"Error while processing audio: {e}", exc_info=True)
         try:
             # Error details stay in the server log, so internal paths and the like do not
             # leak to users
@@ -818,7 +818,7 @@ async def _process_audio(
             except FileNotFoundError:
                 pass
             except OSError as e:
-                logger.warning(f"清理共享目錄音檔失敗：{shared_src}（{e}）")
+                logger.warning(f"Failed to clean up the audio in the shared directory: {shared_src} ({e})")
         # Delete the temp files
         paths_to_clean = [p for p in [temp_input, temp_output] if p]
         if paths_to_clean:
@@ -830,7 +830,7 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if update.message is None or update.effective_user is None:
         return  # channel_post and other non-private updates: no user to authorize, so ignore
     logger = _get_logger()
-    logger.info(f"收到語音訊息，來自使用者 {update.effective_user.id}")
+    logger.info(f"Voice message received from user {update.effective_user.id}")
     voice = update.message.voice
     await _process_audio(
         update, context, voice.file_id,
@@ -850,7 +850,7 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     logger.info(
-        f"收到音訊檔案：{audio.file_name}，來自使用者 {update.effective_user.id}"
+        f"Audio file received: {audio.file_name}, from user {update.effective_user.id}"
     )
     await _process_audio(
         update, context, audio.file_id,
@@ -874,7 +874,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
 
     logger.info(
-        f"收到文件上傳：{doc.file_name}，來自使用者 {update.effective_user.id}"
+        f"Document upload received: {doc.file_name}, from user {update.effective_user.id}"
     )
     await _process_audio(
         update, context, doc.file_id,
@@ -885,7 +885,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 async def handle_error(update, context) -> None:
     """Global error handler: exceptions that escape a handler go to our own log, not only to PTB's internal logger."""
     _get_logger().error(
-        f"未攔截的 handler 例外：{context.error}", exc_info=context.error
+        f"Uncaught handler exception: {context.error}", exc_info=context.error
     )
 
 
@@ -904,7 +904,7 @@ def _daily_cleanup_once() -> None:
     try:
         sweep(24.0)
     except Exception as e:
-        _get_logger().warning(f"每日清理遠端上傳殘檔失敗：{e}")
+        _get_logger().warning(f"Daily cleanup of leftover remote uploads failed: {e}")
 
 
 async def _daily_cleanup_loop() -> None:
@@ -941,7 +941,7 @@ class _BotApplication(Application):
         _shutting_down = True
         count = _cancel_all_transcriptions()
         if count:
-            _get_logger().info(f"關機：已要求停止 {count} 件轉錄")
+            _get_logger().info(f"Shutdown: asked {count} transcription(s) to stop")
         await super().stop()
 
 
@@ -964,7 +964,7 @@ def create_bot(model, config: AppConfig) -> Application:
     _active_transcription_name = None
 
     logger = get_logger(__name__, config.log_level)
-    logger.info("正在建立 Telegram Bot...")
+    logger.info("Building the Telegram Bot...")
     # Clean up the previous run's leftovers unconditionally (0-hour threshold): after a
     # crash and an automatic restart within seconds they are still new, a 24-hour
     # threshold would miss them all, and months of uptime would give no other chance
@@ -977,7 +977,7 @@ def create_bot(model, config: AppConfig) -> Application:
         await application.bot.set_my_commands(
             [BotCommand(cmd, desc) for cmd, desc in BOT_COMMANDS]
         )
-        logger.info(f"已註冊 {len(BOT_COMMANDS)} 個指令選單提示")
+        logger.info(f"Registered {len(BOT_COMMANDS)} command menu entries")
         # A long-running container goes through the startup cleanup above only when it
         # restarts, so a daily cleanup runs as a backstop (24-hour threshold: temp files
         # in use are never that old, so they are not deleted)
@@ -1015,7 +1015,7 @@ def create_bot(model, config: AppConfig) -> Application:
             .base_file_url(f"{base}/file/bot")
             .local_mode(True)
         )
-        logger.info(f"使用自架 Bot API server：{base}（檔案上限 {_LOCAL_API_MAX_FILE_MB}MB）")
+        logger.info(f"Using the self-hosted Bot API server: {base} (file limit {_LOCAL_API_MAX_FILE_MB}MB)")
 
     app = builder.build()
 
@@ -1037,5 +1037,5 @@ def create_bot(model, config: AppConfig) -> Application:
         MessageHandler(filters.Document.ALL, handle_document)
     )
 
-    logger.info("Telegram Bot 建立完成 ✓")
+    logger.info("Telegram Bot built ✓")
     return app

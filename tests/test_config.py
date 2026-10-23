@@ -83,7 +83,7 @@ def test_load_config_rejects_removed_local_engines(monkeypatch, engine):
         load_config()
     message = str(excinfo.value)
     assert "modal" in message
-    assert "本機不跑模型" in message
+    assert "the host runs no model" in message
     assert "multi-engine-final" in message
 
 

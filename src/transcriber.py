@@ -46,7 +46,7 @@ def _report_progress(on_progress, text: str, logger) -> None:
     try:
         on_progress(text)
     except Exception as e:
-        logger.warning(f"進度回呼失敗（不影響轉錄）：{e}")
+        logger.warning(f"Progress callback failed (transcription continues): {e}")
 
 
 def _format_time(seconds: float) -> str:
@@ -173,8 +173,8 @@ def _separation_catastrophic(mix_cov: float, orig_cov: float, logger) -> bool:
         (orig_cov - mix_cov) > min(30.0, 0.5 * orig_cov)
     )
     logger.info(
-        f"分離品質檢查：VAD 覆蓋 原音 {orig_cov:.0f}s → 混音 {mix_cov:.0f}s"
-        f"（{'災難，回退' if catastrophic else '通過'}）"
+        f"Separation quality check: VAD coverage original {orig_cov:.0f}s → mix {mix_cov:.0f}s"
+        f" ({'catastrophic, falling back' if catastrophic else 'passed'})"
     )
     return catastrophic
 
@@ -222,7 +222,7 @@ def transcribe_file(
 
     # 1. Convert the audio format (with vocal separation on, the 44.1k high-quality
     # intermediate file for Demucs is produced in parallel)
-    logger.info(f"開始處理音訊檔案：{file_path}")
+    logger.info(f"Processing audio file: {file_path}")
     _report_progress(on_progress, "轉檔", logger)
     started = time.perf_counter()
     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="asr-prep")
@@ -250,7 +250,7 @@ def transcribe_file(
         discard_unused_hq()
         pool.shutdown(wait=False)
         raise
-    logger.info(f"音訊轉檔耗時：{time.perf_counter() - started:.2f}s")
+    logger.info(f"Audio conversion took {time.perf_counter() - started:.2f}s")
     is_temp = source_wav != file_path
 
     # Audio for the engine: the 0.8 vocals + 0.2 original mix when vocal separation
@@ -270,7 +270,7 @@ def transcribe_file(
         if config.enable_vocal_separation:
             from .audio_utils import separate_vocals
 
-            logger.info("正在執行人聲分離（Demucs）...")
+            logger.info("Running vocal separation (Demucs)...")
             _report_progress(on_progress, "人聲分離", logger)
             separation_started = time.perf_counter()
             orig_vad_future = None
@@ -313,7 +313,7 @@ def transcribe_file(
                     )
                     mix_speech = _detect_speech(mix_path, config)
                 except Exception as e:
-                    logger.warning(f"分離品質檢查失敗，視為通過：{e}")
+                    logger.warning(f"Separation quality check failed; treating it as passed: {e}")
                     orig_speech = mix_speech = None
                     catastrophic = False
                 else:
@@ -324,14 +324,14 @@ def transcribe_file(
                     )
 
                 if catastrophic:
-                    logger.warning("人聲分離品質災難門檻觸發，全檔回退原始音訊")
+                    logger.warning("Vocal separation hit the catastrophic-quality threshold; using the original audio for the whole file")
                     # The background run was on source_wav; reuse it only when that is asr_wav
                     speech = orig_speech if orig_vad_future is not None else None
                 else:
                     asr_wav = mix_path
                     speech = mix_speech
             except Exception as e:
-                logger.warning(f"人聲分離失敗，改用原始音訊：{e}")
+                logger.warning(f"Vocal separation failed; using the original audio: {e}")
                 if orig_vad_future is not None:
                     # cancel() cannot stop work already started, and the Silero model has
                     # internal state: wait for it to finish before VAD runs again
@@ -339,9 +339,9 @@ def transcribe_file(
                     try:
                         speech = orig_vad_future.result()
                     except Exception as vad_err:
-                        logger.warning(f"原音 VAD 失敗，交由下游重算：{vad_err}")
+                        logger.warning(f"VAD on the original failed; leaving it to run again downstream: {vad_err}")
             finally:
-                logger.info(f"人聲增強階段耗時：{time.perf_counter() - separation_started:.2f}s")
+                logger.info(f"Vocal enhancement stage took {time.perf_counter() - separation_started:.2f}s")
 
         _check_cancelled(cancel_event)
 
@@ -359,7 +359,7 @@ def transcribe_file(
             cleanup_temp_files(*temp_audio)
         if is_temp:
             cleanup_temp_files(source_wav)
-        logger.info(f"轉錄流程結束，總耗時：{time.perf_counter() - started:.2f}s")
+        logger.info(f"Transcription flow finished in {time.perf_counter() - started:.2f}s total")
 
 
 def _transcribe_self_diarizing(
@@ -373,7 +373,7 @@ def _transcribe_self_diarizing(
     """The engine (MOSS) segments the whole file and labels speakers itself."""
     logger = get_logger(__name__, config.log_level)
 
-    logger.info("正在執行語音辨識（引擎內建語者分離）...")
+    logger.info("Running speech recognition (the engine labels speakers itself)...")
     segments: list[ASRSegment] = model.transcribe_long(
         wav_path, cancel_event=cancel_event, speech=speech, on_progress=on_progress
     )
@@ -390,13 +390,13 @@ def result_from_segments(segments: list[ASRSegment], config: AppConfig) -> Trans
     """
     logger = get_logger(__name__, config.log_level)
     if not segments:
-        logger.warning("模型未回傳任何段落")
+        logger.warning("The model returned no segments")
         return TranscriptResult()
 
     merged_text = _join_texts([s.text for s in segments])
     speakers = {s.speaker for s in segments if s.speaker}
     logger.info(
-        f"語音辨識完成：{len(speakers)} 位語者，共 {len(segments)} 個段落"
+        f"Speech recognition done: {len(speakers)} speaker(s), {len(segments)} segment(s)"
     )
     formatted_text = _format_transcript_with_timestamps(
         merged_text, segments, include_speakers=True,

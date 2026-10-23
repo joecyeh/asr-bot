@@ -25,7 +25,7 @@ def main():
     parser.add_argument("--inputs", required=True, type=Path, nargs="+")
     parser.add_argument("--passes", type=int, default=2)
     parser.add_argument("--port", type=int, default=18083)
-    parser.add_argument("--save-dir", type=Path, help="每趟寫 pass_N.json（含段落，供 analyze_asr_e2e 比對）")
+    parser.add_argument("--save-dir", type=Path, help="Write pass_N.json for each pass (with segments, for analyze_asr_e2e to compare)")
     args = parser.parse_args()
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TRANSFORMERS_OFFLINE"] = "1"
@@ -65,8 +65,8 @@ def main():
                 result = transcribe_file(model, str(audio), cfg)
                 elapsed = time.perf_counter() - t
                 sha = hashlib.sha256(result.formatted_text.encode()).hexdigest()
-                print(f"PASS {i} FILE {audio.name}: {elapsed:.2f}s，段落 {len(result.time_stamps or [])}，"
-                      f"sha {sha[:12]}，sidecar RSS {sidecar_rss_mb(model)} MB，GPU {gpu_used_mb()} MB", flush=True)
+                print(f"PASS {i} FILE {audio.name}: {elapsed:.2f}s, segments {len(result.time_stamps or [])}, "
+                      f"sha {sha[:12]}, sidecar RSS {sidecar_rss_mb(model)} MB, GPU {gpu_used_mb()} MB", flush=True)
                 if args.save_dir:
                     import json
                     from dataclasses import asdict
