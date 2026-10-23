@@ -331,8 +331,8 @@ class MossModel(SidecarModel):
 
         speech：呼叫端已對同一檔案、同一組正式 VAD 參數算好的語音段落
         （人聲分離品質檢查的結果），給了就不再跑一次 VAD。
-        on_progress：選配的進度回呼，每個視窗開始時收到「語音辨識 第 k／n 段」；
-        回呼失敗只記警告。
+        on_progress: optional progress callback, given "語音辨識 第 k／n 段" as each
+        window starts; a failing callback only logs a warning.
         回傳依時間排序、帶全域語者標籤（Speaker N）的段落；無語音回空列表。
         """
         import torchaudio

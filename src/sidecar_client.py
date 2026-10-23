@@ -50,8 +50,8 @@ class SidecarModel(ASRModelBase):
         self._proc: subprocess.Popen | None = None
         self._log_handle = None
         if config.enable_vocal_separation:
-            # Demucs 開始前一定會讓出 GPU（MOSS 走 /release，其餘 close()）；
-            # 延後載入避免啟動時先載一次，尚未推論就卸載，再於前處理結束後重載。
+            # Start on first use, after Demucs, so the first Demucs run gets an empty
+            # GPU; before later runs MOSS gives VRAM back through /release
             self._check_prerequisites()
             self._logger.info(
                 f"{self._display_name} 將在人聲增強完成、首次轉錄時載入"
@@ -101,9 +101,9 @@ class SidecarModel(ASRModelBase):
         self._logger.info(
             f"正在啟動 {self._display_name} sidecar（port {self._port}）..."
         )
-        # sidecar 輸出導到 log 檔（啟動失敗時可追查，不再丟進 DEVNULL）；
-        # 每次啟動截斷重寫——人聲分離會反覆重啟 sidecar，append 在常駐
-        # 容器下會無限成長，而除錯要看的就是最後一次啟動
+        # Sidecar output goes to a log file so a failed start can be traced. It is
+        # truncated on every start: debugging needs the latest start, and appending
+        # would grow with every restart in a warm container
         if self._log_handle:
             self._log_handle.close()
         self._log_handle = open(self._log_path, "wb")
@@ -229,9 +229,8 @@ class SidecarModel(ASRModelBase):
         return True
 
     def close(self) -> None:
-        # finally 保證解除 atexit 引用（讓本實例可被 GC），即使收尾途中
-        # 拋例外——否則切換路徑上的 atexit 累積修正會在異常路徑失效；
-        # 之後若經 _ensure_alive 重啟，_start_sidecar 會重新註冊
+        # finally drops the atexit reference (so the instance can be collected) even
+        # if shutting down raises; a later restart through _ensure_alive registers again
         try:
             self._join_background_start()
             self._terminate_proc()

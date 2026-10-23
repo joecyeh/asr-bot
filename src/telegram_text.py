@@ -112,7 +112,7 @@ def progress_plan(enable_vocal_separation: bool) -> list[str]:
 
 
 def _parse_stage(text: str):
-    """階段文字 → (步驟, 明細, (k, n))；認不得回 (None, None, None)。"""
+    """Stage text -> (step, detail, (k, n)); (None, None, None) if unknown."""
     if text.startswith("上傳中（") and text.endswith("）"):
         return _STEP_UPLOAD, text[len("上傳中（"):-1], None
     if text == "等待 GPU 啟動":
@@ -133,7 +133,8 @@ def _progress_bar(k: int, n: int) -> str:
 
 def _progress_state(events):
     """
-    整理事件：各步驟的首次時間、結束時間、明細、語音辨識段數、目前步驟與最後的未知階段。
+    Sort the events into each step's first time, end time and detail, the k／n of
+    語音辨識, the current step and the last unknown stage.
 
     events are (stage text, seconds) or (stage text, seconds, run), run naming the
     container run that reported it (None for the client's own stages). An event
@@ -192,8 +193,10 @@ def render_progress(name: str, plan: list[str], events, duration_sec: float | No
     """
     遠端引擎的轉錄中訊息：步驟清單（✅ 完成、⏳ 目前、▫️ 尚未開始）。
 
-    events 是 (階段文字, 單調時鐘秒) 或再帶 run（見 _progress_state）。目前步驟之前的步驟
-    都算完成，沒收到過的不顯示耗時；耗時 = 下一個不同步驟的時間 − 該步首次時間。
+    events are (stage text, monotonic seconds), optionally with a run (see
+    _progress_state). Steps before the current one count as done, without a time if
+    they were never received; a step's time is the next different step's time minus
+    its own first time.
     """
     starts, ends, details, part, current, unknown = _progress_state(events)
     # 實際收到的步驟一定顯示（例如設定說不做人聲分離、遠端卻回報了），照固定順序插入
@@ -302,7 +305,7 @@ BOT_COMMANDS = [
 
 def status_state(name: str | None, active: bool = False, step: str | None = None) -> str:
     """
-    狀態列：轉錄中、準備中、閒置中。
+    The state line: transcribing, preparing (queued) or idle.
 
     Transcribing always adds the step line below it, 準備中 until the first stage
     arrives.

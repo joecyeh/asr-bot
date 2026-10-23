@@ -157,8 +157,6 @@ def run_bot():
     # 啟動 Bot
     logger.info("正在啟動 Telegram Bot...")
     app = create_bot(model, config)
-    # 不在本函式保留模型引用，讓 telegram_bot 能完整管理模型生命週期
-    # 釋放舊模型記憶體，若這裡還握著引用，del + gc 就收不回來
     del model
 
     logger.info("✅ ASR Bot 已就緒，等待使用者訊息...")

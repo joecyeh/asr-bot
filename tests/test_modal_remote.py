@@ -60,7 +60,8 @@ class _FakeBackend:
     """實作 ModalBackend 介面的假後端；各行為可在測試中改寫。
 
     poll_script 依序是 PENDING／結果 dict／例外；用完後一律回報尚未完成。
-    progress_script 依序是 read_progress 的回傳值（容器的進度項 dict）；用完後回 None。
+    progress_script holds what read_progress returns in turn (container progress
+    entries); None once it runs out.
     """
 
     def __init__(self):

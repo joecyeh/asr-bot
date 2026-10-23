@@ -356,7 +356,7 @@ def _transcribe_self_diarizing(
     speech=None,
     on_progress=None,
 ) -> TranscriptResult:
-    """引擎自帶語者分離（MOSS）：整檔轉錄後直接組出帶語者標籤的逐字稿。"""
+    """The engine (MOSS) segments the whole file and labels speakers itself."""
     logger = get_logger(__name__, config.log_level)
 
     logger.info("正在執行語音辨識（引擎內建語者分離）...")
@@ -368,7 +368,8 @@ def _transcribe_self_diarizing(
 
 def result_from_segments(segments: list[ASRSegment], config: AppConfig) -> TranscriptResult:
     """
-    帶語者標籤的段落組成逐字稿（本機 MOSS 與遠端引擎共用）。
+    Build the transcript from speaker-labelled segments (shared by the container
+    pipeline and the remote client).
 
     時間區間是否輸出依 config.enable_timestamps；語者標籤一律輸出。
     沒有段落時回空結果。

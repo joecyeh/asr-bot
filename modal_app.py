@@ -1,5 +1,5 @@
 """
-Modal App：在雲端 GPU 跑 asr_bot 的 MOSS 轉錄管線（ASR_ENGINE=modal 的遠端）。
+Modal app: asr_bot's MOSS pipeline on cloud GPUs (the remote side of ASR_ENGINE=modal).
 
     modal deploy modal_app.py      # 建映像並部署（首次約數十分鐘）
     modal run modal_weights.py     # 一次性：下載權重到 models Volume（另一個 app，不部署）
