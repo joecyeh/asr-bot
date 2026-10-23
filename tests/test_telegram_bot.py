@@ -329,11 +329,11 @@ def test_stop_callback_all_respects_menu_generation(monkeypatch):
     assert any("全部 2 件" in e for e in update.callback_query.edits)
 
 
-def test_process_audio_cancel_during_last_segment_discards_result(
+def test_process_audio_cancel_after_last_poll_discards_result(
     monkeypatch, tmp_path
 ):
-    """最後一段推論中按 /stop：worker 沒有下一個檢查點會正常跑完，
-    結果發布前的最終檢查必須攔下，不得回傳逐字稿。"""
+    """/stop after the client's last poll: transcription returns normally, and the
+    final check before publishing must stop it, so no transcript is sent."""
     from src.transcriber import TranscriptResult
 
     class _File:
@@ -351,7 +351,7 @@ def test_process_audio_cancel_during_last_segment_discards_result(
         return func(*args, **kwargs)
 
     def fake_transcribe(model, path, config, cancel_event=None, on_progress=None):
-        # 模擬最後一段轉錄期間使用者按 /stop：event 設起但轉錄已完成
+        # The user presses /stop while the finished result is on its way back
         cancel_event.set()
         return TranscriptResult(text="不該被回傳的逐字稿", language="zh")
 
