@@ -1,25 +1,30 @@
 """
-人聲分離 runner（Demucs htdemucs_ft vocals specialist）。
+Vocal separation runner (Demucs htdemucs_ft vocals specialist).
 
-在 venv_diar（torch 2.8.0 cu126）以子行程執行。目前設計：
-- 模型：htdemucs_ft 的 vocals specialist（簽名 04573f0d），避開完整 bag 的 4 倍成本
-- 輸入：44.1kHz stereo 高品質 WAV（不可先降 16k mono——資訊不可復原）
-- 輸出兩檔（由呼叫端指定路徑，皆 16kHz mono PCM16）：
-  - mix：0.8 * vocals + 0.2 * original（observation adding，
-    enhancement artifact 對 ASR 比殘留噪音更有害，混回原音可補救）
+Runs as a subprocess in venv_diar (torch 2.8.0 cu126). Current design:
+- Model: the vocals specialist of htdemucs_ft (signature 04573f0d), avoiding 4x the
+  cost of the full bag
+- Input: 44.1kHz stereo high-quality WAV (not downsampled to 16k mono first: that
+  information cannot be recovered)
+- Two output files (paths chosen by the caller, both 16kHz mono PCM16):
+  - mix: 0.8 * vocals + 0.2 * original (observation adding: enhancement artifacts
+    hurt ASR more than leftover noise, and mixing the original back in makes up for it)
   - original: the original audio resampled by the same pipeline, for the separation
     quality check (exactly as long as mix)
-- 長檔串流：外層 300 秒分塊（左右各帶 7.8 秒 context 後裁掉），
-  完整 waveform 留在 CPU，僅內部 chunk 上 GPU——7GB RAM / 8GB VRAM 可跑 1 小時檔。
-  分塊 body 在來源時間上不重疊、直接拼接：context 已使邊界不連續性極小，
-  且輸出總長與時間軸嚴格守恆（crossfade 疊合不同時間區間反而會壓縮時間軸）
+- Long files are streamed: outer 300-second chunks (each read with 7.8 seconds of
+  context on both sides, trimmed afterwards); the full waveform stays on the CPU and
+  only the inner chunks go to the GPU, so 7GB RAM / 8GB VRAM can handle a 1-hour file.
+  Chunk bodies do not overlap in source time and are joined directly: the context
+  already keeps boundary discontinuities tiny, and the output's total length and time
+  axis are kept exactly (a crossfade over different time ranges would compress the
+  time axis instead)
 
-用法：
+Usage:
   venv_diar/bin/python sidecar/vocal_separate.py \
       --wav <hq_44k_stereo.wav> --out-mix <mix.wav> --out-original <orig.wav> \
       [--model 04573f0d] [--mix-ratio 0.8]
 
-輸出：stdout 最後一行 JSON {"ok": true}
+Output: the last stdout line is JSON {"ok": true}
 """
 
 import argparse
@@ -27,12 +32,12 @@ import json
 import sys
 
 OUT_SR = 16_000
-CHUNK_SEC = 300.0        # 外層串流分塊
-CONTEXT_SEC = 7.8        # 左右 context（= HT-Demucs 最大 segment）
+CHUNK_SEC = 300.0        # outer streaming chunk
+CONTEXT_SEC = 7.8        # context on each side (= HT-Demucs's largest segment)
 
 
 def load_separation_model(name: str):
-    """載入分離模型；vocals specialist 失敗時回退 htdemucs_ft bag、再退 htdemucs。"""
+    """Load the separation model; if the vocals specialist fails, fall back to the htdemucs_ft bag, then htdemucs."""
     from demucs.pretrained import get_model
 
     for candidate in (name, "htdemucs_ft", "htdemucs"):
@@ -67,7 +72,7 @@ def main() -> None:
     model.to(device).eval()
     model_sr = model.samplerate
 
-    # BagOfModels 沒有單一 sources 屬性時取第一個子模型的
+    # A BagOfModels without its own sources attribute uses its first model's
     sources = getattr(model, "sources", None) or model.models[0].sources
     vocals_idx = sources.index("vocals")
 
@@ -88,7 +93,7 @@ def main() -> None:
     n_chunk = 0
     while pos < total_frames:
         n_chunk += 1
-        # 帶 context 讀取（完整 waveform 不進 GPU、不整檔進 RAM）
+        # Read with context (the full waveform never goes to the GPU, nor whole into RAM)
         read_start = max(0, pos - ctx_frames)
         read_end = min(total_frames, pos + chunk_frames + ctx_frames)
         wave, sr = torchaudio.load(
@@ -102,19 +107,19 @@ def main() -> None:
         with torch.no_grad():
             out = apply_model(
                 model,
-                wave_norm[None],       # waveform 留 CPU，內部 chunk 才上 GPU
+                wave_norm[None],       # waveform stays on the CPU; only inner chunks go to the GPU
                 device=device,
                 split=True,
                 segment=7.8,
-                overlap=0.25,          # 品質優先（0.1 為速度設定）
-                shifts=0,              # 可重現
+                overlap=0.25,          # quality first (0.1 is the speed setting)
+                shifts=0,              # reproducible
                 num_workers=0,
             )[0]
-        # 只取 vocals，立即反正規化並釋放其餘 stem
+        # Keep only vocals, undo the normalization at once and free the other stems
         vocals = out[vocals_idx] * (ref.std() + 1e-8) + ref.mean()
         del out
 
-        # 去掉 context、降 16k mono
+        # Drop the context and downsample to 16k mono
         model_scale = model_sr / in_sr
         lead = round((pos - read_start) * model_scale)
         body = round(min(chunk_frames, total_frames - pos) * model_scale)
@@ -124,12 +129,13 @@ def main() -> None:
             vocals = resampler(vocals)
             original = resampler(original)
 
-        # 對齊兩者長度（resample 邊界差 1-2 frame 時 trim 到一致）
+        # Align both lengths (trim them equal when resampling edges differ by 1-2 frames)
         n = min(vocals.shape[1], original.shape[1])
         vocals, original = vocals[:, :n], original[:, :n]
         mixed = args.mix_ratio * vocals + (1.0 - args.mix_ratio) * original
 
-        # 直接拼接：body 在來源時間上不重疊，時間軸與總長嚴格守恆
+        # Join directly: bodies do not overlap in source time, so the time axis and total
+        # length are kept exactly
         mix_parts.append(mixed)
         orig_parts.append(original)
 

@@ -1,32 +1,38 @@
 """
-MOSS-Transcribe-Diarize sidecar server。
+MOSS-Transcribe-Diarize sidecar server.
 
-在獨立的 Python 3.12 環境（venv_moss：torch 2.8 + transformers 5）中常駐執行，
-bot 主行程透過 localhost HTTP 呼叫。只用標準函式庫 + transformers 遠端程式碼
-（權重目錄內附的 modeling／processing 檔），不安裝上游套件。
+Runs resident in its own Python 3.12 environment (venv_moss: torch 2.8 + transformers 5),
+and the bot's main process calls it over localhost HTTP. Uses only the standard library
++ transformers remote code (the modeling / processing files shipped in the weights
+directory); the upstream package is not installed.
 
-用法：
+Usage:
   venv_moss/bin/python sidecar/moss_server.py \\
-      --port 8083 --model-dir <權重目錄> [--attn auto|sdpa|flash_attention_2] \\
+      --port 8083 --model-dir <weights dir> [--attn auto|sdpa|flash_attention_2] \\
       [--decode hf|fast]
 
---decode fast：繞過 transformers generate() 的自寫貪婪解碼——語言模型 attention
-換成 flash_attn_with_kvcache（custom op）、StaticCache 依 4096 分桶預配置並重用、
-torch.compile(reduce-overhead) 走 CUDA graph、每 16 步才同步檢查 EOS／取消。
-600 秒視窗實測生成快約 2 倍；輸出與 hf 路徑非位元相同（bf16 累加順序，貪婪
-解碼近平手 token 會分岔，文字相似度約 99%）。prefill 與 Whisper 編碼器不變。
+--decode fast: our own greedy decoding that bypasses transformers generate(): the
+language model's attention becomes flash_attn_with_kvcache (a custom op), StaticCache
+is preallocated in 4096-token buckets and reused, torch.compile(reduce-overhead) runs
+CUDA graphs, and EOS / cancellation are checked with a sync only every 16 steps.
+Generation on 600-second windows measured about 2x faster; the output is not
+bit-identical to the hf path (bf16 accumulation order makes greedy decoding diverge on
+near-tie tokens, about 99% text similarity). Prefill and the Whisper encoder are
+unchanged.
 
-介面：
+Interface:
   GET  /health → {"status": "ok"|"loading", "device", "attn", "decode", "pid"}
   POST /transcribe {"path", "req_id", "max_new_tokens"}
-       → {"text": "<模型原始輸出：[start][Sxx]文字[end]…（簡體）>", "cancelled": bool}
-       視窗塞不進 VRAM（CUDA OOM）→ 503 {"error", "oom": true}
+       → {"text": "<raw model output: [start][Sxx]text[end]… (Simplified)>", "cancelled": bool}
+       a window that does not fit in VRAM (CUDA OOM) → 503 {"error", "oom": true}
   POST /release → {"ok": true}
-       Demucs 期間讓出 VRAM：丟掉 fast 路徑的預配置 cache 與編譯結果、歸還快取池；
-       權重留在 GPU、不殺行程（下次 /transcribe 需重新編譯，見 _release_gpu）
+       Gives back VRAM during Demucs: drops the fast path's preallocated cache and
+       compiled results and returns the cache pool; the weights stay on the GPU and the
+       process keeps running (the next /transcribe recompiles, see _release_gpu)
   POST /cancel {"req_id"} → {"ok": true}
-       設定取消旗標；對應 req_id 的解碼於下一個檢查點停止（hf 每個 token、
-       fast 每 16 個 token），回傳已產生的部分並標 cancelled=true。req_id 不符時無作用。
+       Sets the cancel flag; decoding for that req_id stops at the next checkpoint (hf
+       every token, fast every 16 tokens) and returns what it produced so far with
+       cancelled=true. No effect when req_id does not match.
 """
 
 import argparse
@@ -55,8 +61,9 @@ def parse_args():
 
 ARGS = parse_args()
 
-# 配置器用可擴張區段：同一個 600 秒視窗實測保留量 5.71→4.95 GiB（已配置 4.68 不變），
-# 與 CUDA graph 併用正常（torch ≥ 2.4）。使用者自己設了 PYTORCH_CUDA_ALLOC_CONF 就尊重
+# Expandable segments for the allocator: on the same 600-second window the reserved
+# amount measured 5.71→4.95 GiB (allocated stayed at 4.68), and it works with CUDA graphs
+# (torch ≥ 2.4). A PYTORCH_CUDA_ALLOC_CONF the user set is respected
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import numpy as np  # noqa: E402
@@ -71,7 +78,8 @@ from transformers import (  # noqa: E402
 
 SR = 16_000
 
-# 官方預設 prompt（簡中）；模型輸出簡體，由 bot 端 OpenCC 轉台灣正體
+# The official default prompt (Simplified Chinese); the model outputs Simplified Chinese,
+# which the bot side converts to Taiwan Traditional with OpenCC
 PROMPT = (
     "请将音频转写为文本，每一段需以起始时间戳和说话人编号"
     "（[S01]、[S02]、[S03]…）开头，正文为对应的语音内容，"
@@ -84,18 +92,18 @@ DEVICE = "loading"
 ATTN = "?"
 DECODE = "?"
 
-# --decode fast 的狀態（_setup_fast_decode 建立）
+# State of --decode fast (created by _setup_fast_decode)
 _FAST_ATTN_NAME = "moss_fast"
 _FAST_CACHE_BUCKET = 4096
 _FAST_CHECK_EVERY = 16
-_fast_seqlens = None      # int32[1]，目前有效 KV 長度（flash cache_seqlens）；原地更新供 CUDA graph
-_fast_forward = None      # torch.compile 過的 MODEL.forward
-_fast_caches: dict = {}   # max_cache_len → StaticCache（重用，避免每次請求換物件觸發重編）
-_fast_compiled = False    # 本程序（GPU 執行緒）是否已跑過編譯後的 forward；/release 據此判斷 reset 失敗是否真的異常
+_fast_seqlens = None      # int32[1], current valid KV length (flash cache_seqlens); updated in place for CUDA graphs
+_fast_forward = None      # MODEL.forward after torch.compile
+_fast_caches: dict = {}   # max_cache_len → StaticCache (reused, so a new object per request does not trigger a recompile)
+_fast_compiled = False    # whether this process (GPU thread) ran the compiled forward; /release uses it to tell if a failed reset is real
 
 
 def resolve_decode(choice: str, use_gpu: bool) -> str:
-    """fast 需要 CUDA 與 flash-attn（kvcache kernel）；缺一就退回 hf，只印警告不中止。"""
+    """fast needs CUDA and flash-attn (kvcache kernel); without either it falls back to hf, printing a warning instead of stopping."""
     if choice != "fast":
         return choice
     if not use_gpu:
@@ -108,7 +116,7 @@ def resolve_decode(choice: str, use_gpu: bool) -> str:
 
 
 def resolve_attn(choice: str, use_gpu: bool) -> str:
-    """auto：裝了 flash-attn 且有 GPU 就用 FA2，否則 sdpa；FA2 只支援 CUDA 半精度。"""
+    """auto: FA2 when flash-attn is installed and there is a GPU, otherwise sdpa; FA2 supports only CUDA half precision."""
     if choice == "auto":
         if use_gpu and importlib.util.find_spec("flash_attn") is not None:
             return "flash_attention_2"
@@ -120,12 +128,16 @@ def resolve_attn(choice: str, use_gpu: bool) -> str:
 
 def apply_vram_budget(margin_mib: int) -> int:
     """
-    把 torch 配置器的上限設為「啟動時整卡剩餘 − margin」，回傳預算（bytes；0 = 未設）。
+    Cap the torch allocator at the card's free VRAM at startup minus margin; returns
+    the budget (bytes; 0 = not set).
 
-    WSL2／WDDM 下顯存用完不會報 CUDA OOM，而是溢到系統記憶體、推論近乎停擺
-    （實測一個 600 秒視窗卡 30 分鐘直到客戶端逾時）。配置器上限讓超額配置在向驅動
-    要記憶體之前就丟 torch.cuda.OutOfMemoryError，走既有的釋放→503→客戶端縮窗重試。
-    上限含 CUDA graph 私有池；基準是整卡總量，所以要用剩餘量把 Windows 端已佔的扣掉。
+    Under WSL2 / WDDM running out of VRAM raises no CUDA OOM but spills into system
+    memory, and inference nearly stalls (one 600-second window was measured stuck for
+    30 minutes until the client timed out). With the cap, an allocation over budget
+    raises torch.cuda.OutOfMemoryError before asking the driver for memory, taking the
+    existing release → 503 → client retries with a smaller window path. The cap
+    includes the CUDA graph private pools; it is relative to the card's total, so the
+    free amount is used to subtract what the Windows side already holds.
     """
     if margin_mib <= 0:
         return 0
@@ -144,7 +156,7 @@ def apply_vram_budget(margin_mib: int) -> int:
 
 
 def _cudagraph_pool_bytes() -> int:
-    """CUDA graph 私有池目前向驅動保留的量（memory_snapshot 依 pool id 分組）。"""
+    """How much the CUDA graph private pools currently reserve from the driver (memory_snapshot grouped by pool id)."""
     return sum(seg["total_size"] for seg in torch.cuda.memory_snapshot()
                if tuple(seg.get("segment_pool_id", (0, 0))) != (0, 0))
 
@@ -158,7 +170,8 @@ def _load_model() -> None:
         apply_vram_budget(ARGS.vram_margin_mib)
     attn = resolve_attn(ARGS.attn, use_gpu)
     device = "cuda:0" if use_gpu else "cpu"
-    # bf16 只在 CUDA；CPU 走 fp32（FA2 亦不支援 CPU，見 resolve_attn）
+    # bf16 only on CUDA; the CPU uses fp32 (FA2 does not support the CPU either, see
+    # resolve_attn)
     dtype = torch.bfloat16 if use_gpu else torch.float32
     model = AutoModelForCausalLM.from_pretrained(
         ARGS.model_dir,
@@ -179,25 +192,26 @@ def _load_model() -> None:
     )
 
 
-# 所有 GPU 工作（推論、/release）固定在同一條專用執行緒上執行：
-# torch.compile 的 CUDA graph 樹是執行緒區域狀態，HTTP server 每個請求都是新執行緒，
-# 若直接在請求執行緒跑，每個請求都會重建／重錄 graph，_dynamo.reset() 也會找不到狀態而失敗。
-# 單工也自然序列化推論（模型非執行緒安全）。
+# All GPU work (inference, /release) runs on one dedicated thread: torch.compile's CUDA
+# graph trees are thread-local state and the HTTP server uses a new thread per request,
+# so running on the request thread would rebuild / re-record the graphs on every request,
+# and _dynamo.reset() would fail to find the state. A single worker also serializes
+# inference naturally (the model is not thread-safe).
 from concurrent.futures import ThreadPoolExecutor  # noqa: E402
 
 _gpu_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="moss-gpu")
 _infer_lock = threading.Lock()
-# /cancel 設定的目標 req_id。str 指派在 CPython 為原子操作，
-# generate 每步由 _CancelCriteria 讀取比對，不需再加鎖
+# The req_id /cancel targets. Assigning a str is atomic in CPython, and _CancelCriteria
+# reads and compares it at every generate step, so no lock is needed
 _cancel_req_id: str | None = None
 
 
 class WindowTooLarge(RuntimeError):
-    """單一視窗塞不進 VRAM（CUDA OOM）；client 據此縮小視窗重試。"""
+    """One window does not fit in VRAM (CUDA OOM); the client shrinks the window and retries."""
 
 
 class _CancelCriteria(StoppingCriteria):
-    """每產生一個 token 檢查一次取消旗標；命中則停止並記錄。"""
+    """Check the cancel flag on every generated token; on a match, stop and record it."""
 
     def __init__(self, req_id: str):
         self.req_id = req_id
@@ -225,7 +239,7 @@ def _load_audio(wav_path: str) -> np.ndarray:
 
 
 def _setup_fast_decode() -> None:
-    """註冊 flash kvcache custom op 與自訂 attention，並編譯逐步 forward。"""
+    """Register the flash kvcache custom op and the custom attention, and compile the per-step forward."""
     global _fast_seqlens, _fast_forward
     from flash_attn import flash_attn_with_kvcache
     from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
@@ -233,7 +247,8 @@ def _setup_fast_decode() -> None:
     F = torch.nn.functional
     _fast_seqlens = torch.zeros(1, dtype=torch.int32, device=DEVICE)
 
-    # flash_attn 的 kvcache kernel 是 pybind 擴充，dynamo 不會追蹤；包成 custom op
+    # flash_attn's kvcache kernel is a pybind extension that dynamo does not trace, so
+    # wrap it as a custom op
     @torch.library.custom_op("moss::flash_kvcache", mutates_args=())
     def flash_kvcache(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
                       seqlens: torch.Tensor, scale: float) -> torch.Tensor:
@@ -244,8 +259,8 @@ def _setup_fast_decode() -> None:
         return torch.empty_like(q)
 
     def fast_attention(module, query, key, value, attention_mask, scaling=None, dropout=0.0, **kwargs):
-        # query [B,H,S,D]；key/value 為 StaticCache 回傳的整條預配置張量 [B,KV,Lmax,D]
-        if query.shape[2] > 1:  # prefill：只取前 S 個位置，走 sdpa 因果路徑（與 hf 路徑同 kernel）
+        # query [B,H,S,D]; key/value are the whole preallocated tensors from StaticCache [B,KV,Lmax,D]
+        if query.shape[2] > 1:  # prefill: only the first S positions, causal sdpa (same kernel as the hf path)
             n = query.shape[2]
             out = F.scaled_dot_product_attention(
                 query, key[:, :, :n], value[:, :, :n], is_causal=True, enable_gqa=True, scale=scaling
@@ -258,17 +273,21 @@ def _setup_fast_decode() -> None:
         return out, None
 
     ALL_ATTENTION_FUNCTIONS.register(_FAST_ATTN_NAME, fast_attention)
-    # 只換語言模型；Whisper 編碼器維持 sdpa。名稱不在 HF mask 對照表 → 不建 mask
+    # Only the language model switches; the Whisper encoder stays on sdpa. The name is not
+    # in HF's mask table → no mask is built
     MODEL.model.language_model.config._attn_implementation = _FAST_ATTN_NAME
     _fast_forward = torch.compile(MODEL.forward, mode="reduce-overhead", fullgraph=True)
 
 
 def _fast_cache(max_len: int):
     """
-    取得（或建立）指定長度的 StaticCache 並歸零；同長度重用物件避免重編。
+    Get (or create) the StaticCache of the given length and zero it; the same length
+    reuses the object to avoid a recompile.
 
-    同時只留一個分桶：換桶前先釋放舊桶（連編譯結果一起，因 CUDA graph 樹抓著舊 cache），
-    否則 600 秒桶 2.3 GB＋較短尾窗的桶 1.4 GB 加權重會逼近 8 GB VRAM。換桶代價約 3 秒重編。
+    Only one bucket is kept at a time: before switching, the old bucket is released
+    (with the compiled results, since the CUDA graph trees hold the old cache); otherwise
+    the 600-second bucket's 2.3 GB + a shorter tail window's 1.4 GB plus the weights
+    would approach 8 GB of VRAM. Switching costs a recompile of about 3 seconds.
     """
     from transformers import StaticCache
 
@@ -284,13 +303,13 @@ def _fast_cache(max_len: int):
 
 
 def _fast_generate(inputs, prompt_len: int, max_new_tokens: int, req_id: str) -> tuple[torch.Tensor, bool]:
-    """自寫貪婪解碼；回傳（生成 token 序列（含 EOS）, 是否被取消）。呼叫端已在 inference_mode/autocast 內。"""
+    """Our own greedy decoding; returns (generated tokens (EOS included), whether it was cancelled). The caller is already inside inference_mode/autocast."""
     import math
 
     global _fast_compiled
     eos_id = MODEL.generation_config.eos_token_id
     if _cancel_req_id == req_id:
-        # /cancel 早於 prefill 抵達：連 prefill 都省
+        # /cancel arrived before prefill: skip even the prefill
         return torch.empty(0, dtype=torch.long), True
     max_len = math.ceil((prompt_len + max_new_tokens) / _FAST_CACHE_BUCKET) * _FAST_CACHE_BUCKET
     cache = _fast_cache(max_len)
@@ -304,7 +323,7 @@ def _fast_generate(inputs, prompt_len: int, max_new_tokens: int, req_id: str) ->
     _fast_seqlens.fill_(prompt_len)
     pos = torch.tensor([prompt_len], device=DEVICE)
     toks = [tok]
-    checked = 0  # toks[:checked] 已經檢查過 EOS；prefill 產生的第一個 token 也要看
+    checked = 0  # toks[:checked] were checked for EOS; the first token from prefill must be checked too
     cancelled = False
     while len(toks) < max_new_tokens:
         _fast_compiled = True
@@ -317,7 +336,8 @@ def _fast_generate(inputs, prompt_len: int, max_new_tokens: int, req_id: str) ->
             toks.append(tok)
             if len(toks) >= max_new_tokens:
                 break
-        # 每 _FAST_CHECK_EVERY 步只同步一次：EOS 與取消都在這裡看
+        # Sync only once every _FAST_CHECK_EVERY steps: EOS and cancellation are both
+        # checked here
         recent = torch.cat(toks[checked:]).flatten().tolist()
         checked = len(toks)
         if eos_id in recent:
@@ -334,27 +354,32 @@ def _fast_generate(inputs, prompt_len: int, max_new_tokens: int, req_id: str) ->
 
 def _release_gpu() -> None:
     """
-    Demucs 期間讓出 VRAM：權重留在 GPU（約 2.1 GB），丟掉 fast 路徑的預配置 cache 與編譯結果。
+    Give back VRAM during Demucs: the weights stay on the GPU (about 2.1 GB), and the
+    fast path's preallocated cache and compiled results are dropped.
 
-    CUDA graph 樹會把被原地改寫的 cache 張量當靜態輸入留住，只清 cache 池放不掉 VRAM，
-    必須連 torch._dynamo.reset() 一起做；下次 /transcribe 重新編譯（熱快取約 5 秒），
-    但省下行程重啟與權重載入。實測搬權重到 CPU 來回約 10 秒，與重啟相當，故不搬。
-    等進行中的推論結束後才釋放。
+    The CUDA graph trees keep the cache tensors they rewrite in place as static inputs,
+    so clearing the cache pool alone frees no VRAM; torch._dynamo.reset() is needed too.
+    The next /transcribe recompiles (about 5 seconds with a warm cache) but saves a
+    process restart and weight load. Moving the weights to the CPU and back measured
+    about 10 seconds, the same as a restart, so they stay. Releases only after any
+    inference in progress ends.
     """
     with _infer_lock:
         _release_gpu_unlocked()
 
 
 def _release_gpu_unlocked() -> None:
-    """_release_gpu 的本體；呼叫端須已持有 _infer_lock（或在推論流程內）。"""
+    """The body of _release_gpu; the caller must hold _infer_lock (or be inside the inference flow)."""
     global _fast_forward, _fast_compiled
     _fast_caches.clear()
     if DECODE == "fast":
         try:
             torch._dynamo.reset()
         except AssertionError:
-            # 本執行緒尚未編譯過時 CUDA graph 樹的 TLS 不存在，reset 會斷言——這是正常的「無東西可清」。
-            # 已編譯過還斷言就是真的釋放失敗：往上拋，讓 /release 回錯誤、client 改走關閉 sidecar
+            # Before this thread has compiled anything the CUDA graph trees' TLS does not
+            # exist and reset asserts; that is the normal nothing-to-clear case. An assert
+            # after compiling is a real release failure: raise it, so /release returns an
+            # error and the client closes the sidecar instead
             if _fast_compiled:
                 raise
         _fast_compiled = False
@@ -364,7 +389,7 @@ def _release_gpu_unlocked() -> None:
 
 
 def transcribe_path(wav_path: str, req_id: str, max_new_tokens: int) -> tuple[str, bool]:
-    """轉錄單一 wav；回傳（模型原始輸出, 是否被 /cancel 中止）。"""
+    """Transcribe one wav; returns (raw model output, whether /cancel stopped it)."""
     started = time.perf_counter()
     if DEVICE.startswith("cuda"):
         torch.cuda.reset_peak_memory_stats()
@@ -395,7 +420,7 @@ def transcribe_path(wav_path: str, req_id: str, max_new_tokens: int) -> tuple[st
                     text=text,
                     audio=[audio],
                     max_length=131072,
-                    # 特徵抽取（STFT）直接在 GPU 上做
+                    # Feature extraction (STFT) runs directly on the GPU
                     audio_kwargs={"device": DEVICE} if use_gpu else {},
                     return_tensors="pt",
                 ).to(DEVICE)
@@ -419,21 +444,24 @@ def transcribe_path(wav_path: str, req_id: str, max_new_tokens: int) -> tuple[st
                     )
                     generated = outputs[0][prompt_len:].cpu()
         except torch.cuda.OutOfMemoryError:
-            # 不在 except 內清理：traceback 仍握著半成品張量
+            # Do not clean up inside except: the traceback still holds the half-built tensors
             oom = True
         finally:
             inputs = outputs = None
         if oom:
-            # fast 路徑：連預配置 cache 與編譯結果一起放掉，client 縮窗重試才有空間
+            # fast path: release the preallocated cache and compiled results too, so the
+            # client's retry with a smaller window has room
             _release_gpu_unlocked()
             raise WindowTooLarge(
                 f"視窗 {len(audio) / SR:.0f}s 推論 CUDA OOM，請縮小 MOSS_WINDOW_SEC"
             )
 
     if use_gpu and DECODE == "fast":
-        # 視窗之間把配置器閒置區塊還給驅動（幾乎零成本）。注意：一小時檔實測這不會降低
-        # 視窗「進行中」的 GPU 總用量峰值（7.5 GB：權重 1.7 + cache 2.2 + prefill 暫存 +
-        # CUDA graph 私有池／碎片約 1 GB + Windows 端 1.5 GB），只讓視窗間的足跡較小
+        # Return the allocator's idle blocks to the driver between windows (almost free).
+        # Note: on a one-hour file this did not lower the peak total GPU use during a
+        # window (7.5 GB: weights 1.7 + cache 2.2 + prefill temporaries + CUDA graph private
+        # pools / fragmentation about 1 GB + 1.5 GB on the Windows side); it only shrinks
+        # the footprint between windows
         torch.cuda.empty_cache()
     raw = PROCESSOR.tokenizer.decode(generated, skip_special_tokens=True).strip()
     finished = time.perf_counter()
@@ -466,7 +494,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            # pid 供 client 驗證「回應者就是它啟動的行程」,防孤兒 sidecar 假健康
+            # pid lets the client verify that the responder is the process it started, so
+            # an orphan sidecar cannot fake health
             self._reply(200, {
                 "status": "ok" if MODEL is not None else "loading",
                 "device": DEVICE,
@@ -496,7 +525,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if DEVICE.startswith("cuda"):
                     _gpu_worker.submit(_release_gpu).result()
-            except Exception as e:  # 釋放失敗要讓 client 知道（它會改為關閉 sidecar）
+            except Exception as e:  # the client must learn of a failed release (it then closes the sidecar)
                 print(f"[sidecar] /release 失敗：{type(e).__name__}: {e}", flush=True)
                 self._reply(500, {"error": f"{type(e).__name__}: {e}"})
                 return
@@ -524,17 +553,17 @@ class Handler(BaseHTTPRequestHandler):
         except WindowTooLarge as e:
             print(f"[sidecar] {e}", flush=True)
             self._reply(503, {"error": str(e), "oom": True})
-        except Exception as e:  # 單一請求失敗不拖垮 server
+        except Exception as e:  # one failed request must not bring down the server
             print(f"[sidecar] transcribe 錯誤：{type(e).__name__}: {e}", flush=True)
             self._reply(500, {"error": f"{type(e).__name__}: {e}"})
 
-    def log_message(self, fmt, *args):  # 安靜化 per-request 日誌
+    def log_message(self, fmt, *args):  # silence the per-request log
         pass
 
 
 if __name__ == "__main__":
-    # 先 bind:port 被占(如孤兒 sidecar)時 1 秒內失敗,
-    # 而不是載完模型才發現
+    # Bind first: when the port is taken (e.g. by an orphan sidecar) this fails within a
+    # second, instead of after loading the model
     server = ThreadingHTTPServer(("127.0.0.1", ARGS.port), Handler)
     print(f"[sidecar] listening on 127.0.0.1:{ARGS.port}", flush=True)
     _load_model()
