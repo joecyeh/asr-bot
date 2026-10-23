@@ -62,11 +62,6 @@ def failed(name: str) -> str:
     )
 
 
-MODEL_UNAVAILABLE = (
-    f"{title_line('❌', '模型目前無法使用')}\n上次切換模型失敗，請用 /model 重新載入後再傳一次。"
-)
-
-
 def too_long(name: str, duration_sec: float, limit_sec: float) -> str:
     # 長度無條件進位到顯示精度（1 小時以上到分、以下到秒），
     # 才不會出現「長度 4 小時，上限 4 小時」這種看不出超過的寫法
@@ -291,28 +286,17 @@ def status_state(name: str | None, active: bool = False, step: str | None = None
     return f"🔴 轉錄中：{escape(name)}" + (f"（{step}）" if step else "")
 
 
-MODEL_NOTE_UNAVAILABLE = "⚠️ 模型不可用，請用 /model 重新載入"
-MODEL_NOTE_RELEASED = "💤 模型已閒置釋放 VRAM，下次轉錄自動重載"
+def render_status(engine: str, state: str, waiting: int | None, gpu_text: str) -> str:
+    """
+    /status: model and job in one group, the GPU block in another; no queue line when
+    waiting is None (no job).
 
-
-def render_status(
-    engine: str,
-    model_note: str | None,
-    state: str,
-    waiting: int | None,
-    gpu_text: str,
-    ram_text: str,
-) -> str:
-    """/status：模型與工作一組、GPU 與 RAM 一組；waiting 為 None 時（沒有工作）不列排隊。"""
-    lines = [title_line("📊", "目前狀態"), "", f"🤖 模型：{engine}"]
-    if model_note:
-        lines.append(model_note)
-    lines.append(state)
+    gpu_text is the GPU container's block, with its RAM line when there is one.
+    """
+    lines = [title_line("📊", "目前狀態"), "", f"🤖 模型：{engine}", state]
     if waiting is not None:
         lines.append(f"📚 排隊：{waiting} 件" if waiting else "📚 排隊：沒有其他檔案")
     lines += ["", gpu_text]
-    if ram_text:
-        lines.append(ram_text)
     return "\n".join(lines)
 
 
