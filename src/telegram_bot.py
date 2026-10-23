@@ -167,8 +167,7 @@ class _TranscriptionStatus:
     結束訊息送出時設 finished，之後才到的階段編輯一律略過；在途的階段編輯
     則會先完成，結束訊息排在它之後——遲到的階段永遠蓋不掉結束訊息。
 
-    遠端引擎顯示步驟清單（每個新階段重畫一次），本機引擎沒有進度回呼，
-    進入席位時顯示一段固定文字。
+    The message is the step list, redrawn on every new stage.
     """
 
     def __init__(self, message, display_name: str):
@@ -178,27 +177,25 @@ class _TranscriptionStatus:
         self._finished = False
         self.duration_sec: float | None = None
         self.started_at: float | None = None  # 輪到這一件（進轉錄席位）的時間
-        self._plan: list[str] | None = None  # None＝本機引擎
+        self._plan: list[str] = []
         self._events: list[tuple[str, float]] = []
 
     def _render(self) -> str:
-        if self._plan is None:
-            return tt.render_local_progress(self._display_name, self.duration_sec)
         return tt.render_progress(
             self._display_name, self._plan, self._events, self.duration_sec
         )
 
     def step_label(self) -> str | None:
-        """/status 括號裡的目前步驟；本機引擎沒有步驟。"""
-        return tt.progress_step_label(self._events) if self._plan is not None else None
+        """/status 括號裡的目前步驟；還沒有階段時回 None。"""
+        return tt.progress_step_label(self._events)
 
-    async def begin(self, remote: bool, enable_vocal_separation: bool) -> None:
-        """進入轉錄席位：遠端引擎排好步驟清單，本機引擎顯示固定文字。"""
+    async def begin(self, enable_vocal_separation: bool) -> None:
+        """Take the transcription slot and lay out the step list."""
         self.started_at = monotonic()
         async with self._lock:
             if self._finished:
                 return
-            self._plan = tt.progress_plan(enable_vocal_separation) if remote else None
+            self._plan = tt.progress_plan(enable_vocal_separation)
             await _edit_transcription_status(self._message, self._render())
 
     async def stage(self, text: str) -> None:
@@ -294,7 +291,6 @@ async def _transcription_slot(status: _TranscriptionStatus, entry: _QueuedTransc
         _active_transcription_name = entry.display_name
         _active_status = status
         await status.begin(
-            remote=hasattr(_model, "transcribe_remote"),
             enable_vocal_separation=bool(_config and _config.enable_vocal_separation),
         )
         yield
@@ -318,15 +314,15 @@ async def _run_transcription_worker(
     若取消後立刻離開 `_transcription_slot`，下一件會在前一件仍使用 GPU 時進場。
     因此以 shield 保住 worker，直到它完成後才把取消傳回呼叫端並釋放鎖。
 
-    遠端引擎（有 transcribe_remote）才接進度回呼，把雲端階段顯示在 status；
-    本機引擎沒有進度回呼，狀態訊息維持進入席位時的固定文字。
+    With a status message, the progress callback is always passed so each stage
+    shows up in the step list.
     """
     global _model_released_for_idle
     # idle 釋放後，模型的 transcribe() 會在 worker 內自動重載
     # （FireRed / MOSS 重啟 sidecar；Breeze 重載 CT2 模型）。
     _model_released_for_idle = False
     extra = {}
-    if status is not None and hasattr(_model, "transcribe_remote"):
+    if status is not None:
         extra["on_progress"] = _remote_progress_callback(status)
     worker_task = asyncio.create_task(
         asyncio.to_thread(
