@@ -202,15 +202,6 @@ def render_progress(name: str, plan: list[str], events, duration_sec: float | No
     return "\n".join(lines)
 
 
-def render_local_progress(name: str, duration_sec: float | None) -> str:
-    """本機引擎沒有進度回呼：固定一句。"""
-    lines = [title_line("🎙️", "轉錄中", name)]
-    if duration_sec is not None:
-        lines.append(f"🎧 音檔長度：{format_duration_zh(duration_sec)}")
-    lines += ["", "⏳ 辨識中，完成後會把逐字稿傳給你。"]
-    return "\n".join(lines)
-
-
 # --- 完成摘要 ---
 
 
