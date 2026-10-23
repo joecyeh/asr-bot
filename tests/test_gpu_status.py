@@ -1,4 +1,4 @@
-"""nvidia-smi query and formatting (shared by the local /status and the cloud snapshots)."""
+"""nvidia-smi query and formatting (used for the GPU container snapshots in /status)."""
 
 from types import SimpleNamespace
 
