@@ -101,6 +101,11 @@ class GpuSnapshotSampler:
                 payload["ram_used_mb"] = int(ram_used_mb)
         except Exception as e:
             _logger().warning(f"讀取容器記憶體失敗（不影響轉錄）：{e}")
+        # The Dict keeps only the latest sample; the log keeps them all, so peaks per
+        # stage can be read off by time afterwards
+        _logger().info(
+            f"GPU sample: {csv_text.strip()} | ram_used_mb={payload.get('ram_used_mb')}"
+        )
         try:
             self._sink(self._key, payload)
         except Exception as e:
