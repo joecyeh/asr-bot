@@ -335,7 +335,7 @@ def render_status(engine: str, state: str, waiting: int | None, gpu_text: str) -
 
 STOP_MENU = title_line("⏹️", "要停止哪一個？")
 STOP_ALL_BUTTON = "⏹ 全部停止"
-_STOP_LATER = "轉錄中的檔案會在目前這一段結束後停止。"
+_STOP_LATER = "轉錄中的檔案會在幾秒內停止。"
 NOTHING_TO_STOP = "ℹ️ 目前沒有在處理的檔案。"
 STOP_MENU_EXPIRED = "ℹ️ 這個選單已過期，請重新輸入 /stop。"
 STOP_MENU_ALL_DONE = "ℹ️ 這個選單上的檔案都已經完成或取消。"
