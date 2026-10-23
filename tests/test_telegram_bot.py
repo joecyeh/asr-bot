@@ -1747,7 +1747,7 @@ def test_stop_result_escapes_file_name(monkeypatch):
     asyncio.run(tb.handle_stop_callback(update, _fake_context()))
 
     assert update.callback_query.edits[-1] == (
-        "⏹️ 已送出停止：a&lt;b&gt;&amp;c.m4a\n轉錄中的檔案會在目前這一段結束後停止。"
+        "⏹️ 已送出停止：a&lt;b&gt;&amp;c.m4a\n轉錄中的檔案會在幾秒內停止。"
     )
 
 

@@ -161,10 +161,10 @@ def test_stop_texts():
     assert tt.stop_button("a<b>.m4a", active=True) == "⏹ a<b>.m4a（轉錄中）"  # 按鈕不解析 HTML
     assert tt.stop_button("b.m4a", active=False) == "⏹ b.m4a（排隊中）"
     assert tt.stop_sent("a.m4a", active=True) == (
-        "⏹️ 已送出停止：a.m4a\n轉錄中的檔案會在目前這一段結束後停止。"
+        "⏹️ 已送出停止：a.m4a\n轉錄中的檔案會在幾秒內停止。"
     )
     assert tt.stop_sent("b.m4a", active=False) == "⏹️ 已送出停止：b.m4a"
-    assert tt.stop_sent_all(3) == "⏹️ 已送出停止：全部 3 件\n轉錄中的檔案會在目前這一段結束後停止。"
+    assert tt.stop_sent_all(3) == "⏹️ 已送出停止：全部 3 件\n轉錄中的檔案會在幾秒內停止。"
     assert tt.NOTHING_TO_STOP == "ℹ️ 目前沒有在處理的檔案。"
     assert tt.STOP_MENU_EXPIRED == "ℹ️ 這個選單已過期，請重新輸入 /stop。"
     assert tt.STOP_MENU_ALL_DONE == "ℹ️ 這個選單上的檔案都已經完成或取消。"
