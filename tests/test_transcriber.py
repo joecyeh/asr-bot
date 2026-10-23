@@ -102,7 +102,7 @@ class _SelfDiarizingModel:
 
 
 def test_transcribe_file_routes_self_diarizing_engine(monkeypatch, tmp_path):
-    """有 transcribe_long 的引擎：整檔交給引擎，不做 VAD／pyannote，輸出帶語者標籤。"""
+    """An engine with transcribe_long gets the whole file, no VAD here, and the output has speaker labels."""
     wav = tmp_path / "in.wav"
     wav.write_bytes(b"fake")
     monkeypatch.setattr(

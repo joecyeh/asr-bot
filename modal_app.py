@@ -63,10 +63,10 @@ image = (
         f"uv pip install --python {MOSS_PY} transformers==5.16.1 safetensors==0.8.0 "
         "tokenizers==0.23.1 huggingface-hub==1.29.0 numpy==2.5.2 soundfile==0.14.0",
         f"uv pip install --python {MOSS_PY} {FLASH_ATTN_WHEEL}",
-        # Demucs 環境：遠端不跑 pyannote，只裝人聲分離需要的部分
+        # Demucs environment: only what vocal separation needs
         f"uv venv --python 3.11 {REPO}/envs/venv_diar",
         f"uv pip install --python {DIAR_PY} torch==2.8.0 torchaudio==2.8.0 --index-url {TORCH_CU126}",
-        # demucs 4.1.0 在 Linux 上會 import numpy 卻沒宣告依賴（本機是 pyannote 順帶裝進來的）
+        # demucs 4.1.0 imports numpy on Linux without declaring it as a dependency
         f"uv pip install --python {DIAR_PY} demucs==4.1.0 numpy==2.4.6",
     )
     .env({

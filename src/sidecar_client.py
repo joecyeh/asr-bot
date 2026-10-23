@@ -1,5 +1,5 @@
 """
-Sidecar 模型共用基底（FireRed / MOSS）。
+Shared base for sidecar-backed models (MOSS).
 
 模型跑在獨立 venv 的子行程，主程式透過 localhost HTTP 呼叫；
 本模組集中管理 sidecar 的生命週期（啟動／健康檢查／重啟／收屍）

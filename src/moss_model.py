@@ -1,8 +1,8 @@
 """
 MOSS-Transcribe-Diarize 模型模組（sidecar client）。
 
-MOSS 一次推論同時輸出轉錄、語者標籤與時間戳（格式 [start][Sxx]文字[end]），
-不走 transcriber 的 VAD／pyannote 逐段路徑，改由本模組整檔處理：
+One MOSS inference gives the transcript, speaker labels and timestamps together
+(format [start][Sxx]text[end]). It takes the whole file and handles segmentation itself:
 
 - 8GB VRAM 塞不下上游宣稱的 90 分鐘單次推論（KV cache 每秒音訊約 12.5 個
   token 線性成長），長檔依 VAD 靜音切成 ≤ moss_window_sec 的視窗逐一送入
