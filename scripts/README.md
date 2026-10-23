@@ -1,33 +1,27 @@
 # Benchmark tools
 
-Reproducible measurement tools behind the engine numbers in the main README.
-None of them change
-the bot's production settings. All need a CUDA GPU and the local model weights;
-run them while no other GPU job is active.
+Local measurement tools for MOSS. None of them change the bot's production
+settings, which run MOSS in the GPU container on Modal. All need a
+local MOSS environment (`envs/venv_moss`, built with the same steps as the MOSS
+environment in `modal_app.py`), its model weights and a CUDA GPU; run them while
+no other GPU job is active.
+
+`benchmark_asr_e2e.py` and `benchmark_resident.py` always turn vocal separation
+on, so they also need the local Demucs environment `envs/venv_diar` (or
+`DIAR_PYTHON` pointing at one). Without it the pipeline logs that vocal
+separation failed and goes on with the original audio, so the run silently
+skips Demucs while its report still has a Demucs stage.
 
 Transcripts and JSON results belong under `data/benchmarks/` (git-ignored):
 they contain full transcripts of whatever audio you benchmark.
 
 | Script | Environment | What it measures |
 |---|---|---|
-| `benchmark_engines.py` | main `.venv` | Engine snapshot behind the README table: the same recordings through FireRed, Breeze-26 and MOSS via the bot's own engine classes (VAD segments for the first two, whole-file windowing for MOSS). ASR time, RTF, non-empty segments, peak GPU memory increase. |
 | `benchmark_asr_e2e.py` | main `.venv` | Local end-to-end time per MOSS window size (conversion, Demucs, VAD, sidecar startup, windowed inference, output), one fresh subprocess per window size. |
 | `analyze_asr_e2e.py` | any | Compares the runs of one `summary.json` against the first run: normalized text similarity, speaker agreement on matched text, token-limit hits. Not a WER/DER evaluator. |
 | `benchmark_resident.py` | main `.venv` | Transcribes several files back-to-back in one bot process to check that the resident sidecar does not leak VRAM/RSS across files (`MOSS_DECODE=fast` recommended). |
 | `benchmark_moss.py` | `envs/venv_moss` | Single window through `transformers` `generate()`: dynamic cache vs. static cache + compile. |
 | `benchmark_moss_decode.py` | `envs/venv_moss` | Per-step decode latency (head/tail averages) for the same `generate()` cache modes; the total time is inflated by per-step synchronization, read the per-step trend. |
-
-## Engine snapshot
-
-```bash
-.venv/bin/python scripts/benchmark_engines.py \
-  --inputs data/rec1.m4a data/rec2.m4a data/rec3.m4a \
-  --output data/benchmarks/engines
-```
-
-Model load and a one-segment warm-up are excluded; vocal enhancement is off;
-GPU memory is the peak increase of total usage reported by nvidia-smi (WSL2
-has no per-process figures), so run it with nothing else on the GPU.
 
 ## Window-size experiment
 
