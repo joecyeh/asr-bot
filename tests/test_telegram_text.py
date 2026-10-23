@@ -101,7 +101,7 @@ def test_summary_full():
         "✅ <b>轉錄完成</b>　voice.ogg\n"
         "\n"
         "🎧 音檔長度：1 小時 9 分\n"
-        "⏱️ 處理時間：7 分 43 秒（9.0 倍速）\n"
+        "⏱️ 處理時間：7 分 43 秒\n"
         "📝 字數：15,826 字\n"
         "👥 語者：2 位\n"
         "🌐 語言：繁體中文\n"
@@ -109,8 +109,7 @@ def test_summary_full():
     )
 
 
-def test_summary_speed_rounding_and_missing_duration():
-    assert "⏱️ 處理時間：5 分（12 倍速）" in tt.render_summary("a", 3600, 300, 1, 0, "", "moss")
+def test_summary_missing_duration():
     text = tt.render_summary("a", None, 300, 1, 0, "", "moss")
     assert "⏱️ 處理時間：5 分" in text.splitlines()
     assert "音檔長度" not in text
@@ -234,18 +233,13 @@ def test_progress_retry_clears_previous_part_count():
     assert tt.progress_step_label(events) == "語音辨識"
 
 
-def test_summary_speed_rounds_before_choosing_format_and_hides_tiny_values():
-    assert "（10 倍速）" in tt.render_summary("a", 996, 100, 1, 0, "", "moss")
-    assert "⏱️ 處理時間：40 秒" in tt.render_summary("a", 1.5, 40, 1, 0, "", "moss").splitlines()
-
-
 def test_too_long_rounds_minutes_up_so_length_exceeds_limit():
     assert "長度 4 小時 1 分，上限 4 小時。" in tt.too_long("v.ogg", 14430, 14400)
 
 
 def test_summary_lists_queue_wait_separately():
     text = tt.render_summary("a", 600, 60, 3000, 2, "繁體中文", "moss", queue_sec=1200)
-    assert "⏱️ 處理時間：1 分（10 倍速）" in text.splitlines()
+    assert "⏱️ 處理時間：1 分" in text.splitlines()
     assert "⏳ 排隊：20 分" in text.splitlines()
     assert "排隊" not in tt.render_summary("a", 600, 60, 3000, 2, "", "moss", queue_sec=9)
 
