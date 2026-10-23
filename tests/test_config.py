@@ -55,10 +55,10 @@ def test_load_config_reads_moss_settings(monkeypatch):
     config = load_config()
     assert config.moss_port == 8083
     assert config.moss_window_sec == 600.0
-    assert config.moss_attn == "flash_attention_2"  # 正規化為小寫
+    assert config.moss_attn == "flash_attention_2"  # normalized to lower case
     monkeypatch.delenv("MOSS_ATTN")
-    assert load_config().moss_attn == "sdpa"  # 預設 sdpa（實測比 FA2 快）
-    assert load_config().moss_decode == "fast"  # 預設 fast：E08–E11 驗證後切換；hf 為位元固定的保守路徑
+    assert load_config().moss_attn == "sdpa"  # sdpa by default (faster than FA2 in measurements)
+    assert load_config().moss_decode == "fast"  # fast by default: switched after E08–E11 verified it; hf is the bit-exact conservative path
     assert load_config().moss_vram_margin_mib == 512
     monkeypatch.setenv("MOSS_VRAM_MARGIN_MIB", "0")
     assert load_config().moss_vram_margin_mib == 0

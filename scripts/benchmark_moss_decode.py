@@ -1,16 +1,18 @@
-"""MOSS 解碼每步耗時與 transformers KV cache 模式比較（不啟動 Bot／HTTP）。
+"""Per-step MOSS decoding time across transformers KV cache modes (no bot / HTTP).
 
-在 MOSS 環境執行：
+Run in the MOSS environment:
   envs/venv_moss/bin/python scripts/benchmark_moss_decode.py \
       --input sample_600s.wav \
       --modes dynamic static static_compile --output <report.json>
 
-注意：StoppingCriteria 內每步 cuda.synchronize() 會讓總生成秒數偏高（600 秒視窗約 1.7 倍），
-本工具的價值在「前 N／後 N 步每步毫秒」的相對趨勢，不是絕對總時間。
+Note: the per-step cuda.synchronize() in StoppingCriteria inflates the total generation
+time (about 1.7x for a 600-second window); the value of this tool is the relative trend
+of the per-step milliseconds over the first N / last N steps, not the absolute total.
 
-每種模式各跑一次同一段音訊，記錄：生成秒數、tokens、token/s、
-前 N／後 N 個 token 的平均每步毫秒（判斷是否隨上下文長度變慢）、
-輸出 SHA256 與相對 dynamic 的文字相似度。不儲存逐字稿。
+Each mode runs once on the same audio and records: generation seconds, tokens, token/s,
+the average milliseconds per step over the first N / last N tokens (to tell whether it
+slows down as the context grows), the output SHA256 and the text similarity to dynamic.
+The transcript is not saved.
 """
 
 import argparse
