@@ -19,7 +19,7 @@ logger = get_logger(__name__)
 # Sample rate Silero VAD requires
 _VAD_SAMPLE_RATE = 16_000
 
-# Module-level cache: in bot mode the VAD model is not reloaded for every audio file
+# Module-level cache: a warm container does not reload the VAD model for every audio file
 _vad_model = None
 
 

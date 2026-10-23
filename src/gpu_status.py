@@ -1,10 +1,9 @@
 """
 nvidia-smi query and formatting.
 
-Shared by the local /status and the GPU snapshots in the Modal container: the
-container returns only the raw CSV and the bot formats it with the same function, so
-the two sides do not keep separate copies of the fields and text that slowly drift
-apart.
+Used for the GPU snapshots in the Modal container: the container returns only the
+raw CSV and the bot formats it with the functions here, so the fields and text live
+in one place.
 """
 
 import subprocess
@@ -74,5 +73,5 @@ def read_used_ram_mb(meminfo_path: str = "/proc/meminfo") -> int:
 
 
 def format_ram_line(used_mb: float, total_mb: float) -> str:
-    """The /status RAM line (shared by local and remote)."""
+    """The /status RAM line for the GPU container's memory."""
     return f"💾 RAM：{used_mb / 1024:.1f} / {total_mb / 1024:.1f} GB（{used_mb / total_mb * 100:.0f}%）"

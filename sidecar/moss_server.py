@@ -110,7 +110,7 @@ def resolve_decode(choice: str, use_gpu: bool) -> str:
         print("[sidecar] --decode fast needs CUDA; using hf", flush=True)
         return "hf"
     if importlib.util.find_spec("flash_attn") is None:
-        print("[sidecar] --decode fast needs the flash-attn package (not installed); using hf. See the README for installing it", flush=True)
+        print("[sidecar] --decode fast needs the flash-attn package (not installed); using hf. modal_app.py installs it in the image", flush=True)
         return "hf"
     return "fast"
 
