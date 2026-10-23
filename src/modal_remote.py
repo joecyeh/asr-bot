@@ -37,11 +37,16 @@ _STALE_UPLOAD_HOURS = 24.0
 
 
 def _format_size(size_bytes: int) -> str:
-    """上傳階段的檔案大小：不到 1 MB 用 KB（無條件進位），語音訊息才不會顯示 0 MB。"""
+    """
+    上傳階段的檔案大小：不到 1 MB 用 KB（無條件進位），語音訊息才不會顯示 0 MB。
+
+    From 1 MB up: two decimals with trailing zeros kept (1.50 MB). /status's step
+    line shows this same string.
+    """
     kb = max(1, math.ceil(size_bytes / 1024))
     if kb < 1024:
         return f"{kb} KB"
-    return f"{size_bytes / 1024 / 1024:.0f} MB"
+    return f"{size_bytes / 1024 / 1024:.2f} MB"
 
 
 def _pipeline_settings(config: AppConfig) -> dict:
