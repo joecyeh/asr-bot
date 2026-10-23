@@ -3,38 +3,42 @@
 [![lang-en](https://img.shields.io/badge/lang-en-red.svg)](README.md) [![lang-zh--TW](https://img.shields.io/badge/lang-zh--TW-lightgrey.svg)](README.zh-TW.md)
 
 A self-hosted speech-to-text tool tuned for everyday Taiwan Mandarin, including
-quiet voices, noisy backgrounds, and long recordings. It combines
-**FireRedASR2-AED**, optional **Demucs-based vocal enhancement**,
-**Silero VAD**, and optional **pyannote community-1** speaker labels. It can be
-used from the command line or as a Telegram Bot.
+quiet voices, noisy backgrounds, and long recordings. Every file is transcribed
+on a [Modal](https://modal.com) cloud GPU by **MOSS-Transcribe-Diarize**,
+which writes the text and labels the speakers in a single pass. Optional
+**Demucs-based vocal enhancement** and **Silero VAD** run in the same GPU
+container. The host only runs the Telegram Bot or the command line: it uploads
+the audio, follows the progress and formats the transcript, so it needs no GPU.
 
-> The earlier multi-engine implementation is available at git tag
+> The earlier multi-engine implementation (several local engines, separate
+> speaker labelling, `/model` switching) is available at git tag
 > **`multi-engine-final`**.
+>
+> **Upgrading from it:** set `ASR_ENGINE=modal` in `.env` (or remove the line).
+> Any other value now stops the bot at startup, so it never silently starts
+> billing GPU time.
 
 ---
 
 ## ✨ Features
 
-- **FireRedASR2-AED transcription**: the [upstream project](https://github.com/FireRedTeam/FireRedASR2S) reports state-of-the-art results on public Mandarin and Chinese dialect/accent benchmarks; output is converted to Taiwan Traditional Chinese with OpenCC `s2twp`
-- **Isolated sidecar**: the tested FireRed environment uses Python 3.11 and torch 2.7.1, while the main application uses Python 3.10 and torch 2.6.0; the bot calls the model over localhost HTTP
+- **MOSS-Transcribe-Diarize**: [OpenMOSS's 0.9B model](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) produces the transcript, speaker labels and timestamps in a single pass; long recordings are windowed at silences with overlapping windows so speaker numbers stay consistent across the file, and the output is converted to Taiwan Traditional Chinese with OpenCC `s2twp`
+- **Cloud GPU, no local GPU**: the container tries L40S first and falls back to A100-40GB and then A10; jobs have a deadline, cancellation and upload cleanup, see [Running on Modal](#running-on-modal)
 - **Vocal enhancement (optional)**: Demucs estimates the vocal stem, then mixes it with the original signal (80% vocals + 20% original by default) to reduce separation artifacts
-- **Speaker labels (optional)**: pyannote community-1 exclusive diarization is used to reconcile speaker segments with transcript chunks; adjacent same-speaker micro-segments are merged automatically
-- **MOSS-Transcribe-Diarize engine (optional)**: [OpenMOSS's 0.9B model](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) produces transcript, speaker labels, and timestamps in a single pass; long recordings are windowed at silence with overlapping windows so speaker numbers stay consistent across the file, and `/stop` interrupts a running window at the next cancel checkpoint (every token on the `hf` path, every 16 tokens on `fast`) instead of waiting for the window to finish
-- **Modal cloud transcription (optional)**: with `ASR_ENGINE=modal` the same MOSS pipeline runs on a Modal cloud GPU (L40S first, falling back to A100 and A10), so the local machine needs no GPU; jobs have a deadline, cancellation and upload cleanup, see [below](#modal-cloud-transcription-optional)
-- **VAD pre-processing**: Silero VAD performs silence-based segmentation with a tunable threshold and splits overlong speech near silence
-- **Robustness**: repetitive-hallucination filtering, retry with the original or normalized audio, explicit markers for unrecognized segments, and lifecycle-based temporary-file cleanup
-- **Telegram Bot**: optional self-hosted Bot API, user whitelist, FIFO processing queue, `/status` for GPU/RAM, and transcript delivery as `.txt` files with duration and processing-time statistics
+- **VAD pre-processing**: Silero VAD finds speech once, and MOSS windows the file at its silences
+- **Robustness**: repetitive-hallucination filtering, falling back to the original audio when vocal enhancement removes most of the speech, retrying a window that runs out of GPU memory at half the size, and lifecycle-based temporary-file cleanup
+- **Telegram Bot**: optional self-hosted Bot API, user whitelist, FIFO processing queue, a progress list of the steps, `/status` with the current step and the GPU container, and transcript delivery as `.txt` files with duration and processing-time statistics
 
 ---
 
-## 📊 Engine Snapshot
+## 📊 Engine comparison (history)
 
-Re-measured in September 2026 with the engines this repository ships today, on
-3 hours 21 minutes of private Taiwan Mandarin recordings (three files, two
-speakers). FireRed and Breeze receive the same 2,041 Silero VAD segments through
-the bot's own engine classes; MOSS transcribes each whole file through its own
-600 s windowing. RTX 4060 8 GB on WSL2, vocal enhancement off, model load and a
-one-segment warm-up excluded.
+Measured in September 2026 with the engines the repository shipped at the time
+(now tag `multi-engine-final`), on 3 hours 21 minutes of private Taiwan Mandarin
+recordings (three files, two speakers). FireRed and Breeze received the same
+2,041 Silero VAD segments through the bot's own engine classes; MOSS
+transcribed each whole file through its own 600 s windowing. RTX 4060 8 GB on
+WSL2, vocal enhancement off, model load and a one-segment warm-up excluded.
 
 | Engine | ASR time | RTF ↓ | Output | Peak GPU memory |
 |--------|---------:|----:|-------:|----------------:|
@@ -42,70 +46,75 @@ one-segment warm-up excluded.
 | Breeze-ASR-26 (CTranslate2 fp16, beam 5) | 47:28 | 0.236 | 100% of segments non-empty | 4.36 GB |
 | MOSS-Transcribe-Diarize (600 s windows, `fast` decode) | 29:17 † | 0.146 † | 4,855 speaker-labelled segments | 6.02 GB |
 
-† Excludes a 30-minute stall in one window: total GPU usage reached the card's
-limit and WSL2 spilled to system memory instead of raising CUDA OOM; the
-request timed out and the retry took 115 s. Measured wall time was 59:23.
-The sidecar now caps its allocator (`MOSS_VRAM_MARGIN_MIB`) so this becomes a
-clean OOM and window-halving retry.
+† Excludes a 30-minute stall in one window, where WSL2 spilled GPU memory to
+system memory instead of raising CUDA OOM; measured wall time was 59:23. The
+sidecar now caps its allocator so this becomes a clean OOM and window-halving
+retry.
 
-FireRed stays the default engine: the July 2026 side-by-side review found the
-most plausible Chinese output and the fewest obvious hallucinations on quiet or
-ambiguous segments, and it is by far the cheapest. MOSS is the engine to pick
-when speaker labels and timestamps in one pass matter more than speed and VRAM.
-This is a private-data evaluation without a reference transcript, so CER/WER
-was not calculated and the result is not independently reproducible; non-empty
-output rate is not an accuracy metric. The tool is
-[`scripts/benchmark_engines.py`](scripts/README.md).
+In the July 2026 side-by-side review FireRed gave the most plausible Chinese
+text and the fewest obvious hallucinations on quiet or ambiguous segments, and
+it is by far the cheapest, but it has no speakers; MOSS labels speakers well,
+yet it sometimes leaves stretches out of the text. pyannote speaker labels on
+top of FireRed did not work well, and Breeze-ASR-26 was slow and has no
+published Mandarin results. This is a private-data evaluation without a
+reference transcript, so CER/WER was not calculated and the result is not
+independently reproducible; non-empty output rate is not an accuracy metric.
+The measuring tool, `scripts/benchmark_engines.py`, is in the same tag.
+
+To get FireRed's text with MOSS's speakers, in October 2026 the GPU container
+ran the two side by side and merged them character by character by time. On
+2026-10-23 the same 69-minute recording was compared with MOSS alone, and the
+combination was not better: where the two differed in the spots checked, MOSS
+had the right words; at a change of speaker the first one or two characters of
+a sentence became `[未知]` or went to the previous speaker (2.74% of all
+characters were `[未知]`); FireRed adds no punctuation; and the job took twice
+as long end to end (874 s vs. 436 s). MOSS does miss some speech on its own,
+but after listening to both, MOSS alone read better, so the GPU container went
+back to MOSS only. The side-by-side version is at git tag
+`firered-moss-experiment`.
 
 ---
 
 ## 🔄 Processing Pipeline
+
+Everything below runs in the GPU container; the bot only uploads the original
+file and polls for progress.
 
 ```mermaid
 flowchart TD
     Audio(["Audio file (m4a/mp3/ogg/...)"]) --> Wav["Convert to WAV"]
     Wav --> CheckSep{"Vocal enhancement enabled?"}
     CheckSep -- "yes" --> Demucs["Demucs: 80% vocals + 20% original (default)"]
-    CheckSep -- "no" --> CheckSelf
-    Demucs --> CheckSelf{"Engine diarizes on its own? (MOSS)"}
-
-    CheckSelf -- "yes" --> Moss["Window at VAD silences (≤MOSS_WINDOW_SEC, 30s overlap)"]
-    Moss --> OutDia
-
-    CheckSelf -- "no" --> CheckDia{"Speaker labels enabled?"}
-    CheckDia -- "yes" --> Dia["pyannote community-1 exclusive diarization"]
-    Dia --> Merge["Merge adjacent same-speaker segments (≤0.35s gap, ≤20s)"]
-    Merge --> DiaASR["Transcribe each speaker segment"]
-    DiaASR --> OutDia(["[Speaker N] [MM:SS - MM:SS] text"])
-
-    CheckDia -- "no" --> CheckVAD{"VAD enabled?"}
-    CheckVAD -- "yes" --> Vad["Silero VAD segmentation"]
-    Vad --> VadASR["Transcribe each speech segment"]
-    VadASR --> OutNormal(["[MM:SS - MM:SS] text"])
-    CheckVAD -- "no" --> Direct["Transcribe the whole WAV"]
-    Direct --> OutDirect(["text or timestamped text"])
-
-    DiaASR -.-> Retry["Blank or repetitive result: retry; otherwise mark [低音量，無法辨識]"]
-    VadASR -.-> Retry
+    CheckSep -- "no" --> Vad
+    Demucs --> Vad["Silero VAD once"]
+    Vad --> Moss["MOSS: windows at silences (≤MOSS_WINDOW_SEC, 30s overlap)"]
+    Moss --> Out(["[Speaker N] [MM:SS - MM:SS] text"])
 ```
+
+If vocal enhancement leaves far less speech than the original audio has, the
+original is used instead.
+
+MOSS windows the file into chunks of at most `MOSS_WINDOW_SEC` (default 600 s).
+Adjacent windows overlap by 30 s and the per-window `[S01]`/`[S02]` labels are
+mapped back to global `Speaker N` by time overlap, so a speaker who is silent
+for the entire 30 s overlap gets a new number in the next window. A window that
+hits CUDA OOM is retried at half the size, and segments that repeat themselves
+in a loop are dropped. MOSS uses the `fast` decode path (flash-attn KV-cache
+kernel and CUDA graphs) and stays resident between files; before Demucs it
+drops its caches but keeps its weights on the GPU.
 
 ---
 
 ## 📋 Requirements
 
-The currently tested deployment is **WSL2 with Ubuntu 24.04 and an NVIDIA GPU**.
-The host-mounted Docker setup below is designed for that environment.
+- A Linux or WSL2 host with `uv`, Git, and FFmpeg (the bot uses `ffprobe` to
+  read audio length); no GPU is needed
+- **Main environment**: Python 3.10 (torch is installed for the unit tests of
+  the container-side modules)
+- A [Modal](https://modal.com) account with a payment method on file, for GPUs
 
-- `uv`, Git, and FFmpeg
-- **Main environment**: Python 3.10, torch 2.6.0 + CUDA 12.4
-- **FireRed sidecar**: Python 3.11, torch 2.7.1 + CUDA 12.6
-- **Diarization / vocal enhancement**: Python 3.11, torch 2.8.0 + CUDA 12.6, pyannote.audio 4.0.7, and Demucs 4.1.0
-- **MOSS sidecar (optional)**: Python 3.12, torch 2.8.0 + CUDA 12.6, transformers 5.16.1; optional prebuilt flash-attn 2.8.3
-- NVIDIA GPU with 8GB+ VRAM recommended; CPU fallback exists but is much slower
-- About 25GB of free disk space when the three core environments and model weights are installed (plus ~5GB for the optional MOSS environment and weights)
-
-Keep the repository, virtual environments, model weights, and Telegram API data
-on the WSL ext4 filesystem rather than under `/mnt/*`.
+On WSL2, keep the repository and the Telegram API data on the ext4 filesystem
+rather than under `/mnt/*`.
 
 ---
 
@@ -133,139 +142,50 @@ uv pip install --python .venv/bin/python \
 uv pip install --python .venv/bin/python -r requirements.txt
 ```
 
-### 2. FireRed sidecar environment
-
-The commit below is the version tested by this project. Pinning it avoids
-unexpected breakage from changes to upstream internal APIs or dependency files.
+### 2. Deploy the GPU side on Modal
 
 ```bash
-git clone https://github.com/FireRedTeam/FireRedASR2S envs/FireRedASR2S
-git -C envs/FireRedASR2S checkout 4e7d9aaf4482a47cec1724807026b9b151926eb5
+# Log in (opens a browser)
+.venv/bin/modal setup
 
-uv venv --python 3.11 envs/venv_firered
-uv pip install --python envs/venv_firered/bin/python \
-    torch==2.7.1 torchaudio==2.7.1 \
-    --index-url https://download.pytorch.org/whl/cu126
-uv pip install --python envs/venv_firered/bin/python \
-    transformers==4.57.6 numpy==1.26.4 kaldiio==2.18.1 \
-    kaldi-native-fbank==1.22.3 sentencepiece==0.2.2
-
-uvx --from "huggingface-hub==0.36.2" hf download \
-    FireRedTeam/FireRedASR2-AED \
-    --local-dir envs/pretrained_models/FireRedASR2-AED
+# Build the image and deploy (the first build takes tens of minutes),
+# then download the MOSS and Demucs weights into a Volume (one-off)
+.venv/bin/modal deploy modal_app.py
+.venv/bin/modal run modal_weights.py
 ```
 
-### 3. Diarization / vocal-enhancement environment (optional)
+The image holds the MOSS environment (Python 3.12, torch 2.8.0, transformers
+5.16.1, prebuilt flash-attn 2.8.3) and the Demucs environment (Python 3.11,
+torch 2.8.0, Demucs 4.1.0).
 
-Before first use, accept the conditions for
-[`pyannote/speaker-diarization-community-1`](https://huggingface.co/pyannote/speaker-diarization-community-1)
-and create a Hugging Face access token.
-
-```bash
-uv venv --python 3.11 envs/venv_diar
-uv pip install --python envs/venv_diar/bin/python \
-    torch==2.8.0 torchaudio==2.8.0 \
-    --index-url https://download.pytorch.org/whl/cu126
-uv pip install --python envs/venv_diar/bin/python \
-    torchcodec==0.7.0 \
-    --index-url https://download.pytorch.org/whl/cpu
-uv pip install --python envs/venv_diar/bin/python \
-    pyannote.audio==4.0.7 demucs==4.1.0 python-dotenv==1.2.2
-```
-
-TorchCodec is a pyannote dependency, but this project passes an already decoded
-waveform to pyannote and does not use TorchCodec at runtime. The CPU wheel
-avoids unnecessary CUDA video-decoding libraries.
-
-### 4. MOSS sidecar environment (optional)
-
-[MOSS-Transcribe-Diarize](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize)
-needs Python 3.12 and transformers 5.x, so it runs in its own environment. The
-sidecar loads the model from the weight directory with `trust_remote_code`; the
-upstream Python package is not required.
-
-```bash
-uv venv --python 3.12 envs/venv_moss
-uv pip install --python envs/venv_moss/bin/python \
-    torch==2.8.0 torchaudio==2.8.0 \
-    --index-url https://download.pytorch.org/whl/cu126
-uv pip install --python envs/venv_moss/bin/python \
-    transformers==5.16.1 safetensors==0.8.0 "numpy>=1.26,<3" soundfile
-
-uvx --from "huggingface-hub==0.36.2" hf download \
-    OpenMOSS-Team/MOSS-Transcribe-Diarize \
-    --local-dir envs/pretrained_models/MOSS-Transcribe-Diarize
-```
-
-flash-attn is optional. It usually cannot be compiled on WSL2 (no `nvcc`), but
-the [official release page](https://github.com/Dao-AILab/flash-attention/releases)
-ships prebuilt Linux wheels; pick the one matching torch 2.8 / CUDA 12 /
-Python 3.12 / `cxx11abiTRUE`:
-
-```bash
-uv pip install --python envs/venv_moss/bin/python \
-    https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3.post1/flash_attn-2.8.3.post1%2Bcu12torch2.8cxx11abiTRUE-cp312-cp312-linux_x86_64.whl
-```
-
-On an RTX 4060 the FA2 path decoded 20–30% slower than `sdpa` at the same peak
-VRAM (5-minute window: 36 vs 50 tokens/s; 20-minute window: 22 vs 27), so
-`MOSS_ATTN` defaults to `sdpa` and FA2 is opt-in.
-
-flash-attn is, however, what the default decode path uses. `MOSS_DECODE`
-selects how the sidecar generates tokens:
-
-| Value | What it does | When to use |
-|---|---|---|
-| `fast` (default) | Custom decode loop: flash-attn KV-cache kernel + CUDA graphs. About 2× faster generation on a 600s window (10-minute file end-to-end 264s → 128s on an RTX 4060). Needs CUDA and flash-attn; falls back to `hf` automatically if either is missing. Output is ~99% identical to `hf`; the differences are near-tie word choices, and the same input can differ slightly across processes. | Everyday use |
-| `hf` | Plain `transformers` `generate()`. Bit-for-bit reproducible, about half the speed. | Comparing outputs, debugging odd `fast` results, or saving VRAM |
-
-The MOSS sidecar stays resident between files. When Demucs vocal enhancement is
-enabled it drops its preallocated cache and compiled graphs instead of exiting
-(the weights stay on the GPU), so the second file onward skips the process
-restart and the model reload.
-
-How MOSS is used here: the whole file is windowed at Silero VAD silences into
-chunks of at most `MOSS_WINDOW_SEC` (default 600s; peak VRAM ≈ 3GB, ≈ 4.6GB
-at 1200s). Adjacent windows overlap by 30s and the per-window `[S01]`/`[S02]`
-labels are mapped back to global `Speaker N` by time overlap, so a speaker who
-is silent for the entire 30s overlap gets a new number in the next window. A
-window that hits CUDA OOM is retried at half the size. Speaker labels are
-always emitted with this engine regardless of `ENABLE_SPEAKER_LABELS`, and
-output is converted with OpenCC `s2twp` like FireRed.
-
-### 5. Configuration
+### 3. Configuration
 
 ```bash
 cp .env.example .env
 ```
 
-The default paths already match the directory layout created above. Edit `.env`
-as needed:
+Edit `.env` as needed:
 
 - Set `TELEGRAM_BOT_TOKEN` for Bot mode.
 - Set `TELEGRAM_ALLOWED_USER_IDS` before a public deployment. Leaving it empty allows anyone who finds the bot to use it.
-- Set `HF_TOKEN` and `ENABLE_SPEAKER_LABELS=true` to enable speaker labels in Bot mode. CLI users can instead pass `--speaker-labels`.
 - Set `ENABLE_VOCAL_SEPARATION=true` to enable Demucs-based vocal enhancement.
-- Set `ASR_ENGINE=moss` to run MOSS locally; it needs no `HF_TOKEN`. In Telegram, `/model moss` runs on Modal instead (see below).
-- `MOSS_DECODE=fast|hf` picks the MOSS decode path (see section 4); `MOSS_WINDOW_SEC`, `MOSS_ATTN` and `MOSS_VRAM_MARGIN_MIB` (allocator cap so that running out of VRAM on WSL2 raises a clean OOM and halves the window instead of stalling) are documented in `.env.example`.
+- For the Docker bot, set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` (copy `token_id` / `token_secret` from the host's `~/.modal.toml`): the container does not mount that file.
+- `ASR_ENGINE` is always `modal`. Pre-processing and VAD settings (`ENABLE_VOCAL_SEPARATION`, `VAD_*`, ...) and `MOSS_WINDOW_SEC` are sent with every job; the other MOSS settings are fixed in `modal_app.py`.
 
-### 6. Usage
+### 4. Usage
 
 ```bash
-# CLI: transcribe an audio file
+# CLI: transcribe an audio file (on the Modal GPU)
 .venv/bin/python main.py -i meeting.m4a -o transcript.txt
-
-# CLI: enable speaker labels
-.venv/bin/python main.py -i meeting.m4a -s
 
 # Telegram Bot on the host
 .venv/bin/python main.py --bot
 ```
 
-### 7. WSL2/Linux Docker deployment
+### 5. WSL2/Linux Docker deployment
 
-This Compose configuration bind-mounts the host environments and model weights;
-it is not a self-contained, portable image. Complete steps 1–5 first, then set
+This Compose configuration bind-mounts the host's `.venv`; it is not a
+self-contained, portable image. Complete steps 1–3 first, then set
 `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, and `TELEGRAM_LOCAL_DIR` in `.env`.
 Create `TELEGRAM_LOCAL_DIR` on the WSL ext4 filesystem before starting.
 
@@ -283,7 +203,6 @@ time: their polling loops will compete for updates.
 |--------|-------|-------------|
 | `--input` | `-i` | Input audio file path |
 | `--output` | `-o` | Output transcript path; omit to print to the terminal |
-| `--speaker-labels` | `-s` | Enable speaker labels |
 | `--bot` | `-b` | Start Telegram Bot mode |
 
 **Bot commands:**
@@ -292,8 +211,7 @@ time: their polling loops will compete for updates.
 |---------|-------------|
 | `/start` | Welcome message and feature overview |
 | `/help` | Usage instructions |
-| `/status` | Current file, queue, model, and the GPU and RAM of the machine doing the transcription |
-| `/model` | Show the current engine, or switch it (buttons, or `/model firered\|breeze\|moss`; moss runs on Modal) |
+| `/status` | Current file and step, queue, model, and the GPU and RAM of the container doing the transcription |
 | `/stop` | Stop a transcription (buttons, or `/stop all`) |
 
 ### Self-hosted Telegram Bot API
@@ -315,56 +233,41 @@ Before switching from the cloud API to a local server, call `logOut` as
 described in the official documentation. After switching back, the cloud API
 has a 10-minute login wait.
 
-### Modal cloud transcription (optional)
+### Running on Modal
 
-With `ASR_ENGINE=modal` the bot still receives files as usual, but uploads the
-original audio to a [Modal](https://modal.com) cloud GPU that runs the whole
-MOSS pipeline (conversion, Demucs, VAD, MOSS). The local machine only uploads,
-waits and formats the result, so it needs no GPU. Pre-processing and VAD
-settings (`ENABLE_VOCAL_SEPARATION`, `VAD_*`, ...) are sent from the local
-`.env` with every job, so both sides always use the same values.
-
-You need a Modal account with a payment method on file to use GPUs.
-
-```bash
-# 1. Local: install modal and log in (opens a browser)
-uv pip install --python .venv/bin/python -r requirements.txt
-.venv/bin/modal setup
-
-# 2. Build the image and deploy (the first build takes tens of minutes),
-#    then download the weights into a Volume (one-off)
-.venv/bin/modal deploy modal_app.py
-.venv/bin/modal run modal_weights.py
-```
-
-The Docker container does not mount `~/.modal.toml`, so for the containerised
-bot set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` in `.env` (copy `token_id` /
-`token_secret` from the host's `~/.modal.toml`), set `ASR_ENGINE=modal`, and run
-`docker compose restart asr-bot`. In Telegram both the MOSS button and
-`/model moss` use Modal; local MOSS is only available via `ASR_ENGINE=moss` in `.env`.
+The bot receives files as usual, uploads the original audio to the GPU container
+and polls for the result; the steps above run there.
 
 - **GPU**: falls back in order L40S → A100-40GB → A10 when the preferred type
   is unavailable; at most 5 containers at once. The GPU actually used is logged.
 - **Time limit and cost**: each job has a local deadline of
   max(20 minutes, 0.5 × audio length), covering queueing and crash retries;
   when it expires the cloud job is cancelled. Containers scale to zero after
-  2 idle minutes; that idle wait is billed as GPU time too. /stop, bot shutdown and Ctrl-C in the CLI all terminate the
-  cloud job.
+  2 idle minutes; that idle wait is billed as GPU time too. /stop, bot shutdown
+  and Ctrl-C in the CLI all terminate the cloud job.
 - **Progress**: the processing message is a step list (upload, GPU start-up,
   conversion, vocal separation, speech recognition); finished steps are ticked
-  with their duration and recognition shows a part progress bar. On completion
-  it becomes a summary (audio length, processing time and speed-up, characters,
-  speakers).
-  User-facing messages never mention Modal or the cloud; the model is shown as moss.
+  with their duration and recognition shows a part progress bar. If the
+  container crashes and reruns the job, the list times the rerun's steps
+  afresh. On completion it becomes a summary (audio length, processing time
+  and speed-up, characters, speakers). User-facing messages never mention
+  Modal or the cloud; the model is shown as MOSS.
 - **/status**: shows only the machine running the transcription — the Modal
-  container, never the bot host's hardware. While transcribing it shows the GPU
-  model, VRAM, utilisation and temperature plus the container's RAM (used vs. the
-  16 GB it is allocated; refreshed every 15 seconds, with an "updated N seconds
-  ago" note); right after submission it
+  container, never the bot host's hardware. While transcribing, the line under
+  the file name is the current step: `準備中` until the first stage arrives,
+  the upload with its size, then each step, with recognition's part count:
+
+  ```text
+  🔴 轉錄中：voice.ogg
+  ⏳ 步驟：語音辨識 3／8
+  ```
+
+  The GPU block below shows the GPU model, VRAM, utilisation and temperature
+  plus the container's RAM (used vs. the 16 GB it is allocated; refreshed every
+  15 seconds, with an "updated N seconds ago" note); right after submission it
   shows "starting"; when idle it shows "standing by (shuts down after 2 idle
-  minutes)" or "off (not billed)" depending on whether a container is still up,
-  and "not ready" while the engine is loading after a switch or a switch has failed;
-  none of these states shows a RAM line.
+  minutes)" or "off (not billed)" depending on whether a container is still
+  up; none of these states shows a RAM line.
 - **Cleanup**: uploads are deleted when a job ends; leftovers from a killed bot
   are swept at startup and by the daily cleanup once older than 24 hours.
 
@@ -391,21 +294,16 @@ behaviour (decode speed, VRAM, multi-file residency) is covered by the tools in
 ├── modal_app.py                # Modal cloud transcription: image, Volumes, GPU function
 ├── modal_weights.py            # One-off: download weights into the Modal Volume (modal run)
 ├── sidecar/
-│   ├── firered_server.py       # FireRed persistent HTTP server
 │   ├── moss_server.py          # MOSS-Transcribe-Diarize persistent HTTP server
-│   ├── diar_runner.py          # pyannote community-1 diarization
 │   └── vocal_separate.py       # Demucs-based vocal enhancement
 ├── src/
 │   ├── asr_base.py             # ASR model interface
 │   ├── asr_model.py            # Engine loading
 │   ├── sidecar_client.py       # Shared sidecar lifecycle (start / health / restart)
-│   ├── firered_model.py        # FireRed sidecar client
-│   ├── breeze_model.py         # Breeze-ASR-26 CT2 (faster-whisper)
 │   ├── moss_model.py           # MOSS sidecar client: windowing + speaker reconciliation
-│   ├── modal_remote.py         # ASR_ENGINE=modal: upload, submit, poll, cancel, cleanup
+│   ├── modal_remote.py         # Bot side: upload, submit, poll, cancel, cleanup
 │   ├── remote_pipeline.py      # Transcription body run inside the Modal container
 │   ├── remote_contract.py      # Names and data format shared by bot and cloud
-│   ├── diarization.py          # Speaker-label wrapper and segment merging
 │   ├── vad.py                  # Silero VAD
 │   ├── audio_utils.py          # Conversion, enhancement, and cleanup
 │   ├── transcriber.py          # Unified transcription flow
@@ -420,9 +318,9 @@ behaviour (decode speed, VRAM, multi-file residency) is covered by the tools in
 └── requirements.txt            # Main-environment dependencies
 ```
 
-Not in the repository: `envs/` (isolated Python environments and model
-weights), `data/` (your recordings, transcripts and benchmark output) and
-`.env`. `.gitignore` also excludes every audio format and `transcript*.txt`
+Not in the repository: `envs/` (local environments and weights, used only by
+the MOSS benchmark tools), `data/` (your recordings, transcripts and benchmark
+output) and `.env`. `.gitignore` also excludes every audio format and `transcript*.txt`
 so a private recording cannot be committed by accident.
 
 ---
@@ -430,7 +328,5 @@ so a private recording cannot be committed by accident.
 ## 📜 License
 
 - **This project's code**: MIT (see [LICENSE](LICENSE))
-- **FireRedASR2-AED**: Apache 2.0 ([model card](https://huggingface.co/FireRedTeam/FireRedASR2-AED))
 - **MOSS-Transcribe-Diarize**: Apache 2.0 ([model card](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize))
-- **pyannote/speaker-diarization-community-1**: CC-BY-4.0 ([model card](https://huggingface.co/pyannote/speaker-diarization-community-1); conditions acceptance required)
 - **Demucs**: MIT ([repository](https://github.com/facebookresearch/demucs))
