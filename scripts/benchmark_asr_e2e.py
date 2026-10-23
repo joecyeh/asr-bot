@@ -67,7 +67,8 @@ def worker(args):
     cfg.moss_window_sec = args.worker
     cfg.moss_port = 18083
     cfg.enable_vocal_separation = True
-    if cfg.device == "cpu":
+    import torch
+    if not torch.cuda.is_available():
         raise RuntimeError("GPU not available; refusing CPU benchmark")
     report = dict(started_at=timestamp(), window_sec=args.worker,
                   input=str(args.input), input_sha256=hashlib.sha256(args.input.read_bytes()).hexdigest(),

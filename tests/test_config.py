@@ -129,17 +129,6 @@ def test_load_config_rejects_unknown_engine(monkeypatch):
         load_config()
 
 
-def test_appconfig_uses_float32_on_cpu(monkeypatch):
-    import torch
-
-    import src.config as config_mod
-
-    monkeypatch.setattr(config_mod.torch.cuda, "is_available", lambda: False)
-    config = AppConfig()
-    assert config.device == "cpu"
-    assert config.dtype == torch.float32
-
-
 def test_appconfig_max_audio_duration_default():
     assert AppConfig().max_audio_duration_sec == 14400.0
 
