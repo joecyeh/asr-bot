@@ -13,16 +13,16 @@ from .config import AppConfig, CONTAINER_ENGINE, SUPPORTED_ENGINES
 
 def load_model(config: AppConfig) -> ASRModelBase:
     """
-    根據設定載入 ASR 模型。
+    Load the ASR model the settings name.
 
     Does not validate .env values: the container builds its config with
     CONTAINER_ENGINE, which .env never accepts.
 
     Args:
-        config: 應用程式設定。
+        config: Application settings.
 
     Returns:
-        ASRModelBase: 已初始化的 ASR 模型。
+        ASRModelBase: The initialized ASR model.
     """
     engine = config.asr_engine.lower()
 

@@ -1,7 +1,8 @@
 """
-應用程式設定管理模組。
+Application settings module.
 
-從 .env 檔案讀取環境變數並提供統一的設定存取介面。
+Reads environment variables from the .env file and provides one interface to the
+settings.
 """
 
 import math
@@ -19,7 +20,8 @@ SUPPORTED_ENGINES = ("modal",)
 # speaker labels (src/moss_model.py)
 CONTAINER_ENGINE = "moss"
 
-# MOSS sidecar 的 attention 實作選項（auto = 裝了 flash-attn 就用 FA2，否則 sdpa）
+# Attention implementations for the MOSS sidecar (auto = FA2 when flash-attn is
+# installed, otherwise sdpa)
 MOSS_ATTN_CHOICES = ("sdpa", "flash_attention_2", "auto")
 MOSS_DECODE_CHOICES = ("hf", "fast")
 
@@ -33,25 +35,27 @@ _ENVS_BASE = os.path.join(
 
 @dataclass
 class AppConfig:
-    """應用程式設定。"""
+    """Application settings."""
 
     # Telegram
     telegram_bot_token: str = ""
-    # 允許使用 Bot 的 Telegram user id 白名單（空 = 不限制）
+    # Whitelist of Telegram user ids allowed to use the bot (empty = no restriction)
     telegram_allowed_user_ids: frozenset = frozenset()
-    # 自架 Bot API server 位址（如 http://localhost:8081；空 = 官方雲端 API）
-    # 自架可解除雲端 API 的 20MB 下載限制；本專案另設 2000MB 輸入安全上限，
-    # 見 docker-compose.yml
+    # Self-hosted Bot API server address (e.g. http://localhost:8081; empty = the
+    # official cloud API). Self-hosting lifts the cloud API's 20MB download limit; this
+    # project sets its own 2000MB input safety cap, see docker-compose.yml
     telegram_api_base_url: str = ""
-    # 自架 server 的共享檔案目錄（主機側路徑，對應容器內 /var/lib/telegram-bot-api）
+    # Shared file directory of the self-hosted server (the host path, mapped to
+    # /var/lib/telegram-bot-api in the container)
     telegram_local_dir: str = ""
 
     # ASR engine: "modal" for the bot and CLI; the container sets CONTAINER_ENGINE
     asr_engine: str = "modal"
     enable_timestamps: bool = True
 
-    # 音檔時長上限（秒）。整檔解碼進 RAM，超長檔會壓垮 WSL2 記憶體，
-    # bot 在進轉錄佇列前即拒絕；CLI 模式不受此限（本機刻意操作）
+    # Maximum audio length (seconds). The whole file is decoded into RAM and a very long
+    # file would exhaust WSL2's memory, so the bot rejects it before the transcription
+    # queue; CLI mode has no such limit (a deliberate local run)
     max_audio_duration_sec: float = 14400.0
 
     # MOSS-Transcribe-Diarize sidecar (Python 3.12 + transformers 5); it labels
@@ -59,40 +63,53 @@ class AppConfig:
     moss_python: str = f"{_ENVS_BASE}/venv_moss/bin/python"
     moss_model_dir: str = f"{_ENVS_BASE}/pretrained_models/MOSS-Transcribe-Diarize"
     moss_port: int = 8083
-    # 單次送進模型的最長音訊（秒）。每秒音訊約 12.5 個 token，KV cache
-    # 隨之線性成長、解碼也隨上下文變慢（RTX 4060 實測：5 分鐘窗 50 token/s、
-    # 20 分鐘窗 27 token/s），視窗越小整體越快；10 分鐘在速度與跨窗語者
-    # 對位穩定度間取捨。超長檔在 VAD 靜音處切窗、相鄰視窗重疊 30 秒對齊語者
+    # Longest audio sent to the model at once (seconds). Each second of audio is about
+    # 12.5 tokens, so the KV cache grows linearly and decoding slows as the context grows
+    # (measured on an RTX 4060: 50 token/s for a 5-minute window, 27 token/s for 20
+    # minutes); smaller windows are faster overall, and 10 minutes balances speed against
+    # stable speaker matching across windows. Long files are windowed at VAD silences,
+    # with adjacent windows overlapping by 30 seconds to align speakers
     moss_window_sec: float = 600.0
-    # attention 實作：sdpa / flash_attention_2 / auto（裝了 flash-attn 就用 FA2）。
-    # RTX 4060 實測 FA2 解碼比 sdpa 慢 20-30%（5 分鐘窗 36 vs 50 token/s、
-    # 20 分鐘窗 22 vs 27）、VRAM 峰值相同，故預設 sdpa。上述為 hf 解碼路徑實測；
-    # moss_decode=fast 時語言模型改走自寫的 flash kvcache，本設定只影響 Whisper 編碼器
+    # Attention implementation: sdpa / flash_attention_2 / auto (FA2 when flash-attn is
+    # installed). On an RTX 4060, FA2 decoded 20-30% slower than sdpa (36 vs 50 token/s
+    # for 5-minute windows, 22 vs 27 for 20 minutes) with the same peak VRAM, hence the
+    # sdpa default. Those numbers are for the hf decode path; with moss_decode=fast the
+    # language model uses our own flash kvcache and this setting only affects the
+    # Whisper encoder
     moss_attn: str = "sdpa"
-    # MOSS 解碼路徑（環境變數 MOSS_DECODE），可選值：
-    #   fast（預設）：sidecar 自寫的解碼迴圈（flash-attn kvcache kernel + CUDA graph）。
-    #       600 秒視窗生成約 2 倍快，10 分鐘檔本機端到端 264→128 秒。需要 CUDA 與 flash-attn，
-    #       缺任一者 sidecar 自動退回 hf。輸出與 hf 文字相似度約 99%，差異為近乎平手的用字
-    #       （和／跟、語助詞有無），同一輸入跨行程可能有極少量差異。
-    #   hf：transformers generate()。輸出位元固定、可完全重現，速度約慢一倍。
-    #       需要對照結果、懷疑 fast 輸出異常、或想省 VRAM 時切回 hf。
+    # MOSS decode path (environment variable MOSS_DECODE), one of:
+    #   fast (default): the sidecar's own decode loop (flash-attn kvcache kernel + CUDA
+    #       graph). Generation on 600-second windows is about 2x faster; a 10-minute file
+    #       went from 264 to 128 seconds end to end locally. Needs CUDA and flash-attn;
+    #       without either the sidecar falls back to hf. The text is about 99% similar
+    #       to hf's, the differences being near-tie word choices (和／跟, a particle or
+    #       not), and the same input may differ very slightly across processes.
+    #   hf: transformers generate(). Bit-exact, fully reproducible output, about half as
+    #       fast. Switch back to hf to compare results, when fast output looks wrong, or
+    #       to save VRAM.
     moss_decode: str = "fast"
-    # sidecar 啟動時把 torch 配置器上限設為「整卡剩餘顯存 − 此額度（MiB）」。WSL2 下顯存用完
-    # 不會報 OOM 而是溢到系統記憶體停擺；有上限才會走 OOM→視窗減半重試。0 = 不設上限
+    # At startup the sidecar caps the torch allocator at the card's free VRAM minus this
+    # margin (MiB). Under WSL2 running out of VRAM raises no OOM but spills into system
+    # memory and stalls; only with a cap does it go OOM → retry at half the window.
+    # 0 = no cap
     moss_vram_margin_mib: int = 512
 
-    # 人聲增強前處理（使用 Demucs，於 venv_diar 子行程執行）：
-    # 從吵雜背景抽出人聲 stem 再送 VAD/ASR，改善小聲＋噪音情境
+    # Vocal enhancement pre-processing (Demucs, run as a subprocess in venv_diar):
+    # extract the vocal stem from a noisy background before VAD/ASR, which helps quiet
+    # voices with noise
     enable_vocal_separation: bool = False
-    # Demucs 模型：htdemucs_ft 的 vocals specialist（單模型，避開完整 bag 4 倍成本）
+    # Demucs model: the vocals specialist of htdemucs_ft (one model, avoiding 4x the cost
+    # of the full bag)
     demucs_model: str = "04573f0d"
-    # ASR 輸入混合比例：ratio*vocals + (1-ratio)*original（observation adding）
+    # Mix ratio of the ASR input: ratio*vocals + (1-ratio)*original (observation adding)
     vocal_mix_ratio: float = 0.8
 
-    # VAD（語音活動偵測）
-    # 語音判定門檻（0~1）：人聲偏小的錄音建議調低（如 0.3），避免小聲段落被當靜音
+    # VAD (voice activity detection)
+    # Speech threshold (0~1): for quiet voices lower it (e.g. 0.3) so soft passages are
+    # not taken as silence
     vad_threshold: float = 0.5
-    # 對話中的短應答（「嗯」「對啊」）常短於 500ms，故預設 250
+    # Short replies in conversation ("嗯", "對啊") are often under 500ms, hence the 250
+    # default
     vad_min_speech_duration_ms: int = 250
     vad_min_silence_duration_ms: int = 250
     vad_merge_gap_sec: float = 0.35
@@ -101,7 +118,7 @@ class AppConfig:
     # Demucs environment (vocal separation runs there as a subprocess)
     diar_python: str = f"{_ENVS_BASE}/venv_diar/bin/python"
 
-    # 日誌
+    # Logging
     log_level: str = "INFO"
 
 
@@ -137,7 +154,7 @@ def _parse_allowed_user_ids(raw: str) -> frozenset:
 
 
 def _validate_config(config: "AppConfig") -> None:
-    """啟動階段驗證設定值，錯誤的設定立即報錯而非靜默出怪結果。"""
+    """Validate the settings at startup, so a wrong setting fails at once instead of silently giving odd results."""
     if config.asr_engine.lower() not in SUPPORTED_ENGINES:
         raise ValueError(
             "ASR_ENGINE 只能是 modal：本機不跑模型，轉錄一律在 GPU 容器上執行；"
@@ -169,7 +186,8 @@ def _validate_config(config: "AppConfig") -> None:
             f"環境變數 MAX_AUDIO_DURATION_SEC 必須是正數，"
             f"目前為 {config.max_audio_duration_sec}"
         )
-    # 視窗下限 60 秒：更短的視窗語者對齊用的重疊區會佔掉大半內容
+    # Windows are at least 60 seconds: in shorter ones the overlap used to align speakers
+    # would take up most of the content
     if not math.isfinite(config.moss_window_sec) or config.moss_window_sec < 60:
         raise ValueError(
             f"環境變數 MOSS_WINDOW_SEC 必須是 ≥60 的有限數值，"
@@ -191,10 +209,10 @@ def _validate_config(config: "AppConfig") -> None:
 
 def load_config() -> AppConfig:
     """
-    從 .env 檔案載入設定。
+    Load the settings from the .env file.
 
     Returns:
-        AppConfig: 應用程式設定實例。
+        AppConfig: The application settings.
     """
     load_dotenv()
 

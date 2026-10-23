@@ -1,5 +1,5 @@
 """
-ASR 模型抽象介面。
+Abstract ASR model interface.
 
 Shared ASR model interface: MOSS inside the GPU container and the remote client on
 the bot side are called the same way.
@@ -12,7 +12,7 @@ from typing import Optional
 
 @dataclass
 class ASRSegment:
-    """單一時間戳記段落。"""
+    """A single timestamped segment."""
 
     text: str = ""
     start_time: float = 0.0
@@ -22,7 +22,7 @@ class ASRSegment:
 
 @dataclass
 class ASRResult:
-    """ASR 辨識結果（標準化格式）。"""
+    """ASR recognition result (standard format)."""
 
     text: str = ""
     language: str = ""
@@ -30,7 +30,7 @@ class ASRResult:
 
 
 class ASRModelBase(ABC):
-    """ASR 模型抽象基底類別。"""
+    """Abstract base class of ASR models."""
 
     @abstractmethod
     def transcribe(
@@ -40,14 +40,14 @@ class ASRModelBase(ABC):
         return_time_stamps: bool = False,
     ) -> list[ASRResult]:
         """
-        轉錄音訊檔案。
+        Transcribe an audio file.
 
         Args:
-            audio: WAV 音訊檔案路徑。
-            language: 指定語言（None 為自動偵測）。
-            return_time_stamps: 是否回傳時間戳記。
+            audio: Path of the WAV audio file.
+            language: Language to use (None detects it automatically).
+            return_time_stamps: Whether to return timestamps.
 
         Returns:
-            list[ASRResult]: 轉錄結果列表。
+            list[ASRResult]: The transcription results.
         """
         ...
