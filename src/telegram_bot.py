@@ -1,7 +1,8 @@
 """
-Telegram Bot 模組。
+Telegram Bot module.
 
-接收使用者上傳的音訊檔案，進行語音辨識後回傳逐字稿。
+Receives the audio files users upload, runs speech recognition and sends back the
+transcript.
 """
 
 import asyncio
@@ -39,12 +40,13 @@ from .remote_contract import CONTAINER_MEMORY_MB, SCALEDOWN_WINDOW_SEC
 from .transcriber import TranscriptionCancelled, TranscriptResult, transcribe_file
 
 
-# 模型實例（由 setup_bot 時注入）
+# Model instance (injected by setup_bot)
 _model = None
 _config = None
 
-# Telegram Bot API 的檔案限制（MB）：官方雲端 getFile 下載上限 20MB；
-# local server 下載無官方上限，但本專案設 2000MB 輸入安全上限。
+# Telegram Bot API file limits (MB): the official cloud getFile download limit is 20MB;
+# a local server has no official download limit, but this project sets a 2000MB input
+# safety cap.
 _TELEGRAM_MAX_FILE_MB = 20
 _LOCAL_API_MAX_FILE_MB = 2000
 
@@ -55,23 +57,25 @@ def _max_file_mb() -> int:
     return _TELEGRAM_MAX_FILE_MB
 
 
-# 自架 server（aiogram image）容器內的固定工作目錄
+# Fixed working directory inside the self-hosted server's container (aiogram image)
 _CONTAINER_API_DIR = "/var/lib/telegram-bot-api"
 
 
 def _resolve_local_file_path(file_path: str | None) -> str | None:
     """
-    自架 local mode：getFile 回傳容器內絕對路徑，轉換為主機側共享目錄路徑。
+    Self-hosted local mode: getFile returns an absolute path inside the container;
+    map it to the path in the host's shared directory.
 
-    回傳可直接讀取的主機路徑；非 local mode（雲端 URL / 相對路徑）回傳 None
-    交給 HTTP 下載。local mode 下映射失敗直接報錯——此時 server 不提供
-    HTTP 檔案下載，fallback 只會再 404 一次，明確的設定錯誤比較好排查。
+    Returns a host path that can be read directly; outside local mode (cloud URL /
+    relative path) returns None and leaves it to the HTTP download. In local mode a
+    failed mapping raises at once: the server offers no HTTP file download then, so a
+    fallback would only 404 again, and a clear configuration error is easier to debug.
     """
     if not file_path or not _config or not _config.telegram_local_dir:
         return None
-    # PTB 的 get_file() 發現路徑在主機上不存在時，會把它包成
-    # 「<base_file_url>//var/lib/telegram-bot-api/...」的完整 URL，
-    # 所以用搜尋而非開頭比對；帶目錄邊界避免 ...-evil 之類誤判
+    # When PTB's get_file() finds the path missing on the host, it wraps it into a full
+    # URL "<base_file_url>//var/lib/telegram-bot-api/...", so search instead of matching
+    # the start; the directory boundary avoids false matches such as ...-evil
     marker = _CONTAINER_API_DIR + "/"
     idx = file_path.find(marker)
     if idx == -1:
@@ -85,23 +89,24 @@ def _resolve_local_file_path(file_path: str | None) -> str | None:
         )
     return host_path
 
-# 序列化 ASR 推論，避免多使用者同時觸發 GPU OOM。
+# Serialize ASR inference so several users cannot trigger a GPU OOM at once.
 _transcribe_lock = asyncio.Lock()
-# 收件通知也序列化，避免 Telegram API 回應速度讓「前面 3 件」顯示在
-# 「前面 2 件」之前。這把鎖只包短暫的 reply_text，不包下載或轉錄。
+# Receipt notices are serialized too, so Telegram API latency cannot show "前面 3 件"
+# before "前面 2 件". This lock covers only the short reply_text, not the download or
+# the transcription.
 _queue_notice_lock = asyncio.Lock()
 
 
-# /stop 按鈕以 seq 指認佇列項目（display_name 可能重複）
+# /stop buttons identify queue entries by seq (display_name may repeat)
 _queue_seq = itertools.count(1)
-# 停止按鈕帶本次啟動的 nonce：重啟後 seq 從 1 重算，沒有 nonce 的話
-# 舊訊息裡殘留的按鈕會誤殺編號相同的新工作
+# Stop buttons carry this run's nonce: seq restarts from 1 after a restart, and without
+# the nonce a button left in an old message would stop a new job with the same number
 _STOP_MENU_NONCE = uuid.uuid4().hex[:8]
 
 
 @dataclass(eq=False)
 class _QueuedTranscription:
-    """收到 update 時立即保留的 FIFO 轉錄位置。"""
+    """A FIFO transcription place, reserved as soon as the update arrives."""
 
     display_name: str
     turn: asyncio.Event = field(default_factory=asyncio.Event)
@@ -112,19 +117,22 @@ class _QueuedTranscription:
     cancel_event: threading.Event = field(default_factory=threading.Event)
 
 
-# entry 從收到 update 起留在 deque，直到轉錄結束或請求提早失敗/取消。
-# 因此下載可並行，但較晚收到的檔案不會因下載較快而超車。
+# An entry stays in the deque from when its update arrives until the transcription ends
+# or the request fails or is cancelled early, so downloads can run in parallel but a
+# file received later cannot overtake by downloading faster.
 _transcription_queue: deque[_QueuedTranscription] = deque()
 _active_transcription_name: str | None = None
-# 轉錄中那件的狀態訊息物件：/status 從它讀目前步驟
+# Status message object of the file being transcribed: /status reads the current step
+# from it
 _active_status: "_TranscriptionStatus | None" = None
 
 
 def _probe_duration_sec(path: str) -> float | None:
     """
-    用 ffprobe 取得音檔時長（秒）。
+    Get the audio length (seconds) with ffprobe.
 
-    取不到（無 ffprobe、檔案損壞等）回傳 None，不中斷轉錄流程。
+    Returns None when it cannot (no ffprobe, a damaged file, etc.), without stopping
+    the transcription.
     """
     try:
         proc = subprocess.run(
@@ -144,7 +152,7 @@ def _probe_duration_sec(path: str) -> float | None:
 
 
 async def _edit_transcription_status(processing_msg, text: str) -> None:
-    """Best-effort 更新排隊/轉錄狀態；暫時性 Telegram 錯誤不可丟棄音檔。"""
+    """Best-effort update of the queue / transcription status; a transient Telegram error must not drop the audio."""
     try:
         await processing_msg.edit_text(text)
     except Exception as e:
@@ -153,10 +161,12 @@ async def _edit_transcription_status(processing_msg, text: str) -> None:
 
 class _TranscriptionStatus:
     """
-    一件工作的「處理中」訊息：遠端階段編輯與結束訊息共用一把鎖。
+    A job's in-progress message: remote stage edits and the final message share one
+    lock.
 
-    結束訊息送出時設 finished，之後才到的階段編輯一律略過；在途的階段編輯
-    則會先完成，結束訊息排在它之後——遲到的階段永遠蓋不掉結束訊息。
+    Sending the final message sets finished, and any stage edit arriving after that is
+    skipped; a stage edit already in flight finishes first and the final message comes
+    after it, so a late stage can never overwrite the final message.
 
     The message is the step list, redrawn on every new stage.
     """
@@ -167,7 +177,7 @@ class _TranscriptionStatus:
         self._lock = asyncio.Lock()
         self._finished = False
         self.duration_sec: float | None = None
-        self.started_at: float | None = None  # 輪到這一件（進轉錄席位）的時間
+        self.started_at: float | None = None  # when this file took the transcription slot
         self._plan: list[str] = []
         self._events: list[tuple[str, float, str | None]] = []
 
@@ -190,7 +200,8 @@ class _TranscriptionStatus:
             await _edit_transcription_status(self._message, self._render())
 
     async def stage(self, text: str, run=None, at: float | None = None) -> None:
-        # 進鎖前取時間：鎖裡可能還在等前一筆 Telegram 編輯，等待不該算進前一步的耗時
+        # Take the time before the lock: it may still be waiting on the previous Telegram
+        # edit, and that wait must not count toward the previous step's time
         # The progress callback passes its own time, so scheduling delay is not counted either
         if at is None:
             at = monotonic()
@@ -201,7 +212,7 @@ class _TranscriptionStatus:
             await _edit_transcription_status(self._message, self._render())
 
     async def finish(self, text: str) -> None:
-        """送出結束訊息（完成／取消／錯誤／無語音等）；例外照常往外拋。"""
+        """Send the final message (done / cancelled / error / no speech, etc.); exceptions propagate as usual."""
         async with self._lock:
             self._finished = True
             await self._message.edit_text(text)
@@ -209,9 +220,11 @@ class _TranscriptionStatus:
 
 def _remote_progress_callback(status: _TranscriptionStatus):
     """
-    給遠端引擎的進度回呼（在 worker thread 呼叫）：去重後把編輯排進 event loop。
+    Progress callback for the remote engine (called on the worker thread): drops
+    repeats and schedules the edit on the event loop.
 
-    回傳排好的 concurrent future（呼叫端可選擇等待；轉錄本身不等）。
+    Returns the scheduled concurrent future (the caller may wait on it; the
+    transcription itself does not).
     """
     loop = asyncio.get_running_loop()
     last = {"key": None}
@@ -228,17 +241,18 @@ def _remote_progress_callback(status: _TranscriptionStatus):
 
 
 def _display_file_name(file_name: str | None) -> str:
-    """產生適合 Telegram 狀態訊息的短檔名，移除路徑與控制字元。"""
+    """Make a short file name for Telegram status messages, without the path or control characters."""
     name = (file_name or "voice.ogg").replace("\\", "/").rsplit("/", 1)[-1]
     name = " ".join(name.split()) or "voice.ogg"
     return name if len(name) <= 120 else name[:117] + "..."
 
 
 def _enqueue_transcription(display_name: str) -> tuple[_QueuedTranscription, int]:
-    """按 handler 收到 update 的順序入列，回傳 entry 與加入當下的前件數。"""
+    """Enqueue in the order the handlers receive updates; returns the entry and how many were ahead when it joined."""
     entry = _QueuedTranscription(display_name=display_name)
     if _shutting_down:
-        # 關機途中框架仍會派送已收進 update_queue 的訊息：直接標成取消，不再提交新工作
+        # During shutdown the framework still dispatches messages already in update_queue:
+        # mark them cancelled at once and submit no new job
         entry.cancel_event.set()
     ahead = len(_transcription_queue)
     _transcription_queue.append(entry)
@@ -248,7 +262,7 @@ def _enqueue_transcription(display_name: str) -> tuple[_QueuedTranscription, int
 
 
 def _finish_queue_entry(entry: _QueuedTranscription) -> None:
-    """安全移除 entry；若它是隊首，立即喚醒下一件。可重複呼叫。"""
+    """Remove the entry safely; if it was at the head, wake the next one at once. Safe to call repeatedly."""
     try:
         was_head = _transcription_queue[0] is entry
         _transcription_queue.remove(entry)
@@ -259,9 +273,10 @@ def _finish_queue_entry(entry: _QueuedTranscription) -> None:
 
 
 async def _send_queue_notice(update: Update, entry: _QueuedTranscription):
-    """依入列順序送出收件通知，回傳後續可 edit 的 Telegram message。"""
+    """Send the receipt notice in queue order; returns the Telegram message to edit later."""
     async with _queue_notice_lock:
-        # 前一件若在等待通知期間已被拒絕/取消，採送出當下的實際位置。
+        # If an earlier entry was rejected or cancelled while waiting for the notice, use
+        # the actual position at the time of sending.
         ahead = list(_transcription_queue).index(entry)
         notice = tt.queued(entry.display_name, ahead) if ahead else tt.receiving(entry.display_name)
         return await update.message.reply_text(notice)
@@ -270,10 +285,12 @@ async def _send_queue_notice(update: Update, entry: _QueuedTranscription):
 @asynccontextmanager
 async def _transcription_slot(status: _TranscriptionStatus, entry: _QueuedTranscription):
     """
-    等候 entry 成為隊首，再取得唯一的 ASR 轉錄席位。
+    Wait until the entry is at the head of the queue, then take the single ASR
+    transcription slot.
 
-    FIFO entry 在下載前就建立，所以實際轉錄順序不受檔案大小或下載速度影響。
-    lock 保留為第二層保險；正常時上一件釋放 lock 後才會喚醒下一個 entry。
+    The FIFO entry is created before the download, so the actual transcription order
+    does not depend on file size or download speed. The lock stays as a second
+    safeguard; normally the next entry is woken only after the previous one releases it.
     """
     global _active_transcription_name, _active_status
     acquired = False
@@ -302,11 +319,14 @@ async def _run_transcription_worker(
     status: _TranscriptionStatus | None = None,
 ) -> TranscriptResult:
     """
-    在 worker thread 跑同步轉錄；handler 取消時仍等 worker 真正結束。
+    Run the synchronous transcription on a worker thread; when the handler is
+    cancelled, still wait for the worker to really finish.
 
-    `asyncio.to_thread` 只能取消等待它的 coroutine，無法停止已開始的 thread。
-    若取消後立刻離開 `_transcription_slot`，下一件會在前一件仍使用 GPU 時進場。
-    因此以 shield 保住 worker，直到它完成後才把取消傳回呼叫端並釋放鎖。
+    `asyncio.to_thread` can only cancel the coroutine awaiting it, not a thread that
+    has started. Leaving `_transcription_slot` right after a cancel would let the next
+    file in while the previous one still uses the GPU. So shield keeps the worker
+    going, and the cancel is passed back to the caller and the lock released only
+    after it finishes.
 
     With a status message, the progress callback is always passed so each stage
     shows up in the step list.
@@ -326,7 +346,8 @@ async def _run_transcription_worker(
         # stops billing
         if cancel_event is not None:
             cancel_event.set()
-        # shutdown 可能重複 cancel handler；無論幾次都不能提早放掉 GPU 鎖。
+        # Shutdown may cancel the handler repeatedly; however many times, the GPU lock
+        # must not be released early.
         while not worker_task.done():
             try:
                 await asyncio.shield(worker_task)
@@ -335,13 +356,13 @@ async def _run_transcription_worker(
             except Exception:
                 break
 
-        # 取走並記錄 worker 例外，避免留下「Task exception was never retrieved」；
-        # 對外仍維持原始的 handler cancellation 語意。
+        # Retrieve and log the worker's exception so no "Task exception was never
+        # retrieved" is left; to the caller it is still the original handler cancellation.
         if worker_task.done() and not worker_task.cancelled():
             try:
                 worker_task.result()
             except TranscriptionCancelled:
-                # /stop 的預期結果，不是錯誤
+                # the expected result of /stop, not an error
                 _get_logger().info("handler 取消後，背景轉錄已停止（/stop 或關機）")
             except Exception:
                 _get_logger().error(
@@ -353,7 +374,7 @@ async def _run_transcription_worker(
 
 
 def _duration_limit_message(display_name: str, duration_sec: float | None, config) -> str | None:
-    """超過時長上限時回拒絕訊息；未超限或探測不到時長（None）回 None。"""
+    """The rejection message when over the length limit; None when within it or when the length is unknown (None)."""
     limit = config.max_audio_duration_sec if config else 14400.0
     if duration_sec is None or duration_sec <= limit:
         return None
@@ -367,7 +388,7 @@ def _get_logger():
 
 
 async def _reject_if_unauthorized(update: Update) -> bool:
-    """白名單檢查：TELEGRAM_ALLOWED_USER_IDS 非空時，不在名單內的使用者一律拒絕。"""
+    """Whitelist check: when TELEGRAM_ALLOWED_USER_IDS is not empty, reject every user not on it."""
     allowed = _config.telegram_allowed_user_ids if _config else frozenset()
     if not allowed:
         return False
@@ -382,7 +403,7 @@ async def _reject_if_unauthorized(update: Update) -> bool:
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """處理 /start 指令。"""
+    """Handle the /start command."""
     logger = _get_logger()
     user = update.effective_user
     logger.info(f"使用者 {user.id} ({user.full_name}) 啟動了 Bot")
@@ -391,11 +412,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """處理 /help 指令。"""
+    """Handle the /help command."""
     await update.message.reply_text(tt.HELP_TEXT)
 
 
-# Bot 指令描述（啟動時以 set_my_commands 註冊）
+# Bot command descriptions (registered with set_my_commands at startup)
 BOT_COMMANDS = tt.BOT_COMMANDS
 
 
@@ -408,7 +429,7 @@ def _engine_display(engine: str) -> str:
 
 
 def _remote_gpu_status_text(query) -> str:
-    """遠端引擎的 GPU 列；對使用者來說它就是 GPU，文字不提雲端或 Modal。"""
+    """The remote engine's GPU lines; to users it is just the GPU, so the text never mentions the cloud or Modal."""
     try:
         status = query()
         if status.kind == "snapshot":
@@ -435,7 +456,7 @@ def _hardware_status_text(job_id) -> str:
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """處理 /status 指令：顯示伺服器 GPU / RAM 狀態與目前模型。"""
+    """Handle the /status command: show the server's GPU / RAM status and the current model."""
     if await _reject_if_unauthorized(update):
         return
 
@@ -467,7 +488,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 
 def _stop_keyboard() -> InlineKeyboardMarkup | None:
-    """組出 /stop 的停止按鈕（每件一顆＋全部停止）；佇列為空回 None。"""
+    """Build the /stop buttons (one per file plus stop-all); None when the queue is empty."""
     entries = list(_transcription_queue)
     rows = []
     for idx, entry in enumerate(entries):
@@ -481,8 +502,8 @@ def _stop_keyboard() -> InlineKeyboardMarkup | None:
     if not rows:
         return None
     if len(rows) > 1:
-        # 「全部停止」綁定產生選單當下的最大 seq：舊選單殘留的按鈕
-        # 不得取消之後才入列的工作
+        # Stop-all is bound to the largest seq when the menu was made: a button left in
+        # an old menu must not cancel jobs queued after it
         max_seq = max(e.seq for e in entries)
         rows.append([
             InlineKeyboardButton(
@@ -495,10 +516,10 @@ def _stop_keyboard() -> InlineKeyboardMarkup | None:
 
 def _cancel_entries(target: str, max_seq: int | None = None) -> str:
     """
-    設定取消旗標並回傳結果文字。target 為 "all" 或 seq 字串。
+    Set the cancel flags and return the result text. target is "all" or a seq string.
 
-    max_seq：target 為 "all" 時只取消 seq <= max_seq 的項目
-    （按鈕選單的世代邊界）；None = 不設限（打字的 /stop all）。
+    max_seq: with target "all", only entries with seq <= max_seq are cancelled
+    (the generation boundary of the button menu); None = no limit (a typed /stop all).
 
     Only sets flags and leaves the queue alone: a queued entry skips itself when its
     turn comes; for the running one the client cancels the remote job at its next
@@ -525,10 +546,10 @@ def _cancel_entries(target: str, max_seq: int | None = None) -> str:
 
 async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """
-    處理 /stop 指令：停止轉錄。
+    Handle the /stop command: stop transcriptions.
 
-    - 無參數：列出處理中／排隊中的音檔按鈕（點按即停止該件）。
-    - /stop all：停止全部。
+    - No argument: list buttons for the files in progress / queued (tapping one stops it).
+    - /stop all: stop everything.
     """
     logger = _get_logger()
     if await _reject_if_unauthorized(update):
@@ -553,7 +574,7 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def handle_stop_callback(
     update: Update, context: ContextTypes.DEFAULT_TYPE
 ) -> None:
-    """處理 /stop 按鈕 callback（data：stop:<nonce>:<seq> 或 stop:<nonce>:all:<max_seq>）。"""
+    """Handle the /stop button callback (data: stop:<nonce>:<seq> or stop:<nonce>:all:<max_seq>)."""
     logger = _get_logger()
     query = update.callback_query
 
@@ -567,10 +588,10 @@ async def handle_stop_callback(
         return
 
     await query.answer()
-    # callback data 格式：stop:<nonce>:<seq> 或 stop:<nonce>:all:<max_seq>
+    # callback data format: stop:<nonce>:<seq> or stop:<nonce>:all:<max_seq>
     parts = (query.data or "").split(":")
     if len(parts) < 3 or parts[1] != _STOP_MENU_NONCE:
-        # 重啟前殘留的舊選單：seq 已重算，不可依其操作
+        # An old menu from before a restart: seq has been reset, so do not act on it
         await query.edit_message_text(tt.STOP_MENU_EXPIRED)
         return
     if parts[2] == "all":
@@ -593,14 +614,14 @@ async def _process_audio(
     file_size: int | None = None,
 ) -> None:
     """
-    下載並處理音訊檔案。
+    Download and process an audio file.
 
     Args:
-        update: Telegram 更新物件。
-        context: Bot context。
-        file_id: Telegram 檔案 ID。
-        file_name: 原始檔案名稱。
-        file_size: 檔案大小（bytes），用於預檢 Bot API 下載上限。
+        update: Telegram update object.
+        context: Bot context.
+        file_id: Telegram file ID.
+        file_name: Original file name.
+        file_size: File size (bytes), used to check the Bot API download limit up front.
     """
     logger = _get_logger()
     global _model, _config
@@ -612,7 +633,8 @@ async def _process_audio(
     if await _reject_if_unauthorized(update):
         return
 
-    # 下載上限預檢：官方雲端 API 20MB；自架模式採本專案 2000MB 安全上限
+    # Download limit check up front: 20MB for the official cloud API; self-hosted mode
+    # uses this project's 2000MB safety cap
     limit_mb = _max_file_mb()
     if file_size and file_size > limit_mb * 1024 * 1024:
         hint = (
@@ -631,21 +653,22 @@ async def _process_audio(
     status = None
     temp_input = None
     temp_output = None
-    shared_src = None  # 自架 local mode 下 server 寫進共享目錄的原始檔
+    shared_src = None  # original the server wrote to the shared directory (self-hosted local mode)
     display_name = _display_file_name(file_name)
     queue_entry, ahead = _enqueue_transcription(display_name)
     logger.info(f"加入轉錄佇列：{display_name}（前面 {ahead} 件）")
 
     try:
-        # 收件通知依 FIFO 順序逐一送出，避免並發 API 延遲顛倒 2、3 的顯示順序。
+        # Receipt notices go out one by one in FIFO order, so concurrent API latency
+        # cannot swap the order in which 2 and 3 are shown.
         processing_msg = await _send_queue_notice(update, queue_entry)
         status = _TranscriptionStatus(processing_msg, display_name)
 
-        # 1. 下載檔案
-        # local 模式下 server 要先從 Telegram 抓完整檔才回應，
-        # 大檔會超過 PTB 預設的 read_timeout=5 秒
+        # 1. Download the file
+        # In local mode the server fetches the whole file from Telegram before it
+        # replies, and a large file exceeds PTB's default read_timeout of 5 seconds
         file = await context.bot.get_file(file_id, read_timeout=180)
-        suffix = ".ogg"  # 預設（Telegram voice 通常是 ogg）
+        suffix = ".ogg"  # default (Telegram voice messages are usually ogg)
         if file_name:
             _, ext = os.path.splitext(file_name)
             if ext:
@@ -656,20 +679,23 @@ async def _process_audio(
 
         local_path = _resolve_local_file_path(file.file_path)
         if local_path:
-            # 自架 local mode：server 已把檔案寫進共享目錄，直接複製
-            # （丟 worker thread，大檔複製不卡 event loop）；
-            # 原始檔統一在 finally 刪，複製或轉錄失敗也不留 2GB 殘檔
+            # Self-hosted local mode: the server already wrote the file to the shared
+            # directory, so copy it (on a worker thread, so copying a large file does not
+            # block the event loop); the original is always deleted in finally, so a
+            # failed copy or transcription leaves no 2GB file behind
             shared_src = local_path
             await asyncio.to_thread(shutil.copyfile, local_path, temp_input)
         else:
             await file.download_to_drive(temp_input)
         logger.info(f"已下載音訊檔案：{temp_input}（{file_name or 'voice'}）")
 
-        # 取音檔時長（失敗回 None，只影響統計顯示與上限檢查，不中斷流程）
+        # Get the audio length (None on failure, which only affects the stats shown and
+        # the limit check, without stopping the flow)
         duration_sec = await asyncio.to_thread(_probe_duration_sec, temp_input)
         status.duration_sec = duration_sec
 
-        # 時長上限：整檔解碼進 RAM，超長檔會壓垮記憶體，進轉錄佇列前先擋
+        # Length limit: the whole file is decoded into RAM and a very long file would
+        # exhaust memory, so stop it before the transcription queue
         limit_msg = _duration_limit_message(display_name, duration_sec, _config)
         if limit_msg:
             logger.warning(
@@ -678,18 +704,20 @@ async def _process_audio(
             await status.finish(limit_msg)
             return
 
-        # /stop 檢查：下載期間被取消就不進轉錄席位
+        # /stop check: if cancelled during the download, do not take the transcription slot
         if queue_entry.cancel_event.is_set():
             await status.finish(tt.cancelled(display_name))
             return
 
-        # 檔案下載與檢查完成：之後到輪到這一件之間才算「排隊」
+        # Download and checks are done: only the time from here until this file's turn
+        # counts as queueing
         ready_at = monotonic()
 
-        # 2. 轉錄：丟到 worker thread 執行，避免同步推論卡死 bot 的 event loop
-        #    （否則轉錄期間 bot 對所有使用者完全無回應）；lock 讓推論一次一件
+        # 2. Transcribe: run on a worker thread so synchronous inference does not block
+        #    the bot's event loop (otherwise the bot would not answer anyone during a
+        #    transcription); the lock runs one inference at a time
         async with _transcription_slot(status, queue_entry):
-            # 排隊等待期間被 /stop 取消：輪到也直接跳過
+            # Cancelled by /stop while queued: skip it when its turn comes
             if queue_entry.cancel_event.is_set():
                 await status.finish(tt.cancelled(display_name))
                 return
@@ -715,28 +743,31 @@ async def _process_audio(
             await status.finish(tt.no_speech(display_name))
             return
 
-        # 3. 準備回覆內容
+        # 3. Prepare the reply
         output_text = result.formatted_text or result.text
-        # 語言代碼轉成使用者看得懂的名稱(輸出經 OpenCC 轉繁,zh 即繁體中文)
+        # Turn the language code into a name users understand (the output goes through
+        # OpenCC to Traditional Chinese, so zh means 繁體中文)
         lang_display = {"zh": "繁體中文"}.get(result.language, result.language)
 
-        # 4. 不論長短，一律以 txt 檔回傳逐字稿
+        # 4. Always send the transcript back as a txt file, however long
         temp_fd, temp_output = tempfile.mkstemp(suffix=".txt", prefix="transcript_")
         os.close(temp_fd)
 
         with open(temp_output, "w", encoding="utf-8") as f:
             f.write(output_text)
-            # 檔尾保留換行，維持文字檔好習慣
+            # End with a newline, as a text file should
             if not output_text.endswith("\n"):
                 f.write("\n")
 
         stem = os.path.splitext(file_name)[0] if file_name else "transcript"
-        # 處理時間從輪到這一件算到逐字稿備妥；排隊只算檔案備妥後等轉錄鎖的時間
+        # Processing time runs from this file's turn until the transcript is ready;
+        # queueing counts only the wait for the transcription lock after the file was ready
         now = monotonic()
         started = status.started_at if status.started_at is not None else ready_at
         elapsed_sec = now - started
         queue_sec = started - ready_at
-        # 字數算辨識出的文字，不含時間戳與語者標籤（逐段短句時那些會佔掉一半）
+        # The character count covers the recognized text only, without timestamps and
+        # speaker labels (with short segments those would take up half)
         char_count = len(result.text.strip()) or len(output_text)
         speakers = {
             seg.speaker for seg in (result.time_stamps or []) if getattr(seg, "speaker", None)
@@ -764,20 +795,23 @@ async def _process_audio(
     except Exception as e:
         logger.error(f"處理音訊時發生錯誤：{e}", exc_info=True)
         try:
-            # 詳細錯誤只留在伺服器日誌，避免內部路徑等資訊外洩給使用者
+            # Error details stay in the server log, so internal paths and the like do not
+            # leak to users
             user_msg = tt.failed(display_name)
             if status is not None:
                 await status.finish(user_msg)
             else:
-                # 「處理中」提示本身發送失敗:改直接回覆
+                # Sending the in-progress notice itself failed: reply directly instead
                 await update.message.reply_text(user_msg)
         except Exception:
             pass
 
     finally:
-        # 下載/格式/時長檢查等若在進 slot 前失敗，也不能永久堵住後續 FIFO。
+        # A failure before the slot (download / format / length checks, etc.) must not
+        # block the FIFO forever.
         _finish_queue_entry(queue_entry)
-        # 清除共享目錄的原始檔（同一檔案重傳時 server 會自動重新下載，無副作用）
+        # Delete the original in the shared directory (if the same file is sent again the
+        # server downloads it again, so this has no side effects)
         if shared_src:
             try:
                 os.remove(shared_src)
@@ -785,16 +819,16 @@ async def _process_audio(
                 pass
             except OSError as e:
                 logger.warning(f"清理共享目錄音檔失敗：{shared_src}（{e}）")
-        # 清除暫存檔
+        # Delete the temp files
         paths_to_clean = [p for p in [temp_input, temp_output] if p]
         if paths_to_clean:
             cleanup_temp_files(*paths_to_clean)
 
 
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """處理語音訊息。"""
+    """Handle a voice message."""
     if update.message is None or update.effective_user is None:
-        return  # channel_post 等非私訊 update:無授權主體,直接忽略
+        return  # channel_post and other non-private updates: no user to authorize, so ignore
     logger = _get_logger()
     logger.info(f"收到語音訊息，來自使用者 {update.effective_user.id}")
     voice = update.message.voice
@@ -805,9 +839,9 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """處理音訊檔案。"""
+    """Handle an audio file."""
     if update.message is None or update.effective_user is None:
-        return  # channel_post 等非私訊 update:無授權主體,直接忽略
+        return  # channel_post and other non-private updates: no user to authorize, so ignore
     logger = _get_logger()
     audio = update.message.audio
 
@@ -825,9 +859,9 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """處理文件上傳（音訊格式）。"""
+    """Handle a document upload (in an audio format)."""
     if update.message is None or update.effective_user is None:
-        return  # channel_post 等非私訊 update:無授權主體,直接忽略
+        return  # channel_post and other non-private updates: no user to authorize, so ignore
     logger = _get_logger()
     doc = update.message.document
 
@@ -849,7 +883,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 async def handle_error(update, context) -> None:
-    """全域 error handler:漏出 handler 的例外進自家日誌,而非只進 PTB 內部 logger。"""
+    """Global error handler: exceptions that escape a handler go to our own log, not only to PTB's internal logger."""
     _get_logger().error(
         f"未攔截的 handler 例外：{context.error}", exc_info=context.error
     )
@@ -857,9 +891,11 @@ async def handle_error(update, context) -> None:
 
 def _daily_cleanup_once() -> None:
     """
-    清一次超過 24 小時的殘檔：本機暫存檔，以及遠端引擎的上傳殘檔。
+    Clean up leftovers older than 24 hours once: local temp files and the remote
+    engine's leftover uploads.
 
-    bot 常駐數月不重啟時，工作中途被殺留下的雲端上傳檔只靠這裡回收。
+    When the bot runs for months without a restart, cloud uploads left by jobs killed
+    midway are reclaimed only here.
     """
     cleanup_stale_temp_files(24.0)
     sweep = getattr(_model, "cleanup_stale_uploads", None)
@@ -872,18 +908,18 @@ def _daily_cleanup_once() -> None:
 
 
 async def _daily_cleanup_loop() -> None:
-    """每 24 小時清一次超齡殘檔（bot crash 過的話啟動清理才是主力，這是兜底）。"""
+    """Clean up stale leftovers every 24 hours (after a bot crash the startup cleanup does the main work; this is the backstop)."""
     while True:
         await asyncio.sleep(24 * 3600)
         await asyncio.to_thread(_daily_cleanup_once)
 
 
-# 關機已開始（_BotApplication.stop）；之後才入列的工作一律標成取消
+# Shutdown has started (_BotApplication.stop); any job queued after this is marked cancelled
 _shutting_down = False
 
 
 def _cancel_all_transcriptions() -> int:
-    """設起佇列中每件工作（含轉錄中的那件）的取消旗標，回傳件數。"""
+    """Set the cancel flag of every job in the queue (the one being transcribed included); returns the count."""
     entries = list(_transcription_queue)
     for entry in entries:
         entry.cancel_event.set()
@@ -892,10 +928,11 @@ def _cancel_all_transcriptions() -> int:
 
 class _BotApplication(Application):
     """
-    關機時先取消所有轉錄，再交給框架收尾。
+    On shutdown, cancel every transcription first, then let the framework wrap up.
 
-    PTB 的 stop() 會等處理中的 handler 自己結束、不會取消它們；轉錄可能還要
-    跑很久，docker 30 秒後就強制結束，遠端引擎的雲端工作會沒人取消、繼續計費。
+    PTB's stop() waits for running handlers to end on their own and does not cancel
+    them; a transcription may run much longer, docker kills the process after 30
+    seconds, and the remote engine's cloud job would be left uncancelled and keep billing.
     Setting every cancel flag first makes the remote engine cancel its GPU job.
     """
 
@@ -910,14 +947,14 @@ class _BotApplication(Application):
 
 def create_bot(model, config: AppConfig) -> Application:
     """
-    建立 Telegram Bot Application。
+    Build the Telegram Bot Application.
 
     Args:
-        model: 已載入的 ASR 模型。
-        config: 應用程式設定。
+        model: The loaded ASR model.
+        config: Application settings.
 
     Returns:
-        Application: Telegram Bot Application。
+        Application: The Telegram Bot Application.
     """
     global _model, _config, _active_transcription_name, _shutting_down
     _model = model
@@ -928,20 +965,22 @@ def create_bot(model, config: AppConfig) -> Application:
 
     logger = get_logger(__name__, config.log_level)
     logger.info("正在建立 Telegram Bot...")
-    # 無條件清上一輪殘留（0 小時門檻）：crash 後幾秒內自動重啟時，
-    # 殘檔還很新，24 小時門檻會全部漏掉，之後常駐數月都沒機會再清
+    # Clean up the previous run's leftovers unconditionally (0-hour threshold): after a
+    # crash and an automatic restart within seconds they are still new, a 24-hour
+    # threshold would miss them all, and months of uptime would give no other chance
     cleanup_stale_temp_files(max_age_hours=0.0)
 
     async def _register_commands(application: Application) -> None:
-        """啟動時註冊 Telegram 指令選單（使用者打 / 時的自動補全提示）。"""
+        """Register the Telegram command menu at startup (the suggestions shown when the user types /)."""
         from telegram import BotCommand
 
         await application.bot.set_my_commands(
             [BotCommand(cmd, desc) for cmd, desc in BOT_COMMANDS]
         )
         logger.info(f"已註冊 {len(BOT_COMMANDS)} 個指令選單提示")
-        # 常駐容器只有重啟才會走上面的啟動清理，另排每日清理兜底
-        # （24 小時門檻：處理中的暫存檔不會超齡，不會誤刪）
+        # A long-running container goes through the startup cleanup above only when it
+        # restarts, so a daily cleanup runs as a backstop (24-hour threshold: temp files
+        # in use are never that old, so they are not deleted)
         application.bot_data["cleanup_task"] = asyncio.create_task(
             _daily_cleanup_loop()
         )
@@ -951,22 +990,23 @@ def create_bot(model, config: AppConfig) -> Application:
         if task:
             task.cancel()
 
-    # concurrent_updates：讓指令/訊息在轉錄期間仍可即時回應
-    # （推論本身由 _transcribe_lock 序列化，不會並發吃 GPU）
+    # concurrent_updates: commands and messages still get answered during a transcription
+    # (inference itself is serialized by _transcribe_lock, so it never shares the GPU)
     builder = (
         Application.builder()
         .application_class(_BotApplication)
         .token(config.telegram_bot_token)
         .concurrent_updates(True)
-        # 所有訊息與檔案說明都用 HTML（粗體標題）；動態內容在 telegram_text 裡 escape
+        # Every message and file caption uses HTML (bold titles); dynamic content is
+        # escaped in telegram_text
         .defaults(Defaults(parse_mode=ParseMode.HTML))
         .post_init(_register_commands)
         .post_shutdown(_cancel_background_tasks)
     )
 
-    # 自架 Bot API server：切換 base_url，解除 20MB 下載限制。
-    # local_mode 需與 server 的 TELEGRAM_LOCAL=1 配對：getFile 回傳共享目錄
-    # 的絕對路徑，PTB 直接從磁碟複製，不走 HTTP 下載。
+    # Self-hosted Bot API server: switch base_url to lift the 20MB download limit.
+    # local_mode pairs with the server's TELEGRAM_LOCAL=1: getFile returns an absolute
+    # path in the shared directory, and PTB copies from disk instead of downloading over HTTP.
     if config.telegram_api_base_url:
         base = config.telegram_api_base_url
         builder = (
@@ -979,17 +1019,18 @@ def create_bot(model, config: AppConfig) -> Application:
 
     app = builder.build()
 
-    # 漏出個別 handler 的例外(如「處理中」訊息發送失敗)進自家日誌
+    # Exceptions that escape a handler (e.g. failing to send the in-progress message) go
+    # to our own log
     app.add_error_handler(handle_error)
 
-    # 註冊指令處理器
+    # Register the command handlers
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("stop", cmd_stop))
     app.add_handler(CallbackQueryHandler(handle_stop_callback, pattern=r"^stop:"))
 
-    # 註冊訊息處理器
+    # Register the message handlers
     app.add_handler(MessageHandler(filters.VOICE, handle_voice))
     app.add_handler(MessageHandler(filters.AUDIO, handle_audio))
     app.add_handler(
