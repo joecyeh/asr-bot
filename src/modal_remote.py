@@ -1,5 +1,5 @@
 """
-Modal 雲端轉錄引擎（ASR_ENGINE=modal）。
+Modal cloud transcription engine (ASR_ENGINE=modal).
 
 `RemoteTranscriber` is not a model: it hands the whole file to the function deployed
 on Modal, which runs the full pipeline (conversion, vocal separation, VAD, MOSS);
@@ -33,7 +33,7 @@ from .transcriber import TranscriptionCancelled, TranscriptResult, result_from_s
 
 _MAX_POLL_FAILURES = 5
 _MIN_JOB_TIME_LIMIT_SEC = 20 * 60
-# 與本機 cleanup_stale_temp_files 的每日清理門檻一致
+# Same as the daily cleanup threshold of the local cleanup_stale_temp_files
 _STALE_UPLOAD_HOURS = 24.0
 
 
@@ -56,7 +56,7 @@ def _pipeline_settings(config: AppConfig) -> dict:
 
 
 def _probe_duration_sec(path: str) -> Optional[float]:
-    """用 ffprobe 取音檔時長（秒）；取不到回 None（與 bot 的同名函式同邏輯）。"""
+    """Get the audio length (seconds) with ffprobe; None when it cannot (same logic as the bot's function of the same name)."""
     try:
         proc = subprocess.run(
             [
@@ -75,48 +75,50 @@ def _probe_duration_sec(path: str) -> Optional[float]:
 
 
 class RemoteNotDeployedError(Exception):
-    """Modal 上查不到已部署的 function。"""
+    """No deployed function found on Modal."""
 
 
 class RemoteAuthError(Exception):
-    """Modal 憑證被拒。"""
+    """Modal rejected the credentials."""
 
 
 class RemoteConnectionError(Exception):
-    """連不上 Modal（網路或服務問題）。"""
+    """Cannot reach Modal (network or service problem)."""
 
 
 class RemoteJobFailed(RuntimeError):
-    """遠端工作本身失敗（管線例外、超過函式 timeout、結果過期）；不該重試。"""
+    """The remote job itself failed (pipeline exception, function timeout exceeded, result expired); do not retry."""
 
 
 class RemoteCallTimeout(Exception):
-    """一次 Modal SDK 呼叫在時限內沒有回應（網路或服務卡住）；當作一次連線失敗。"""
+    """A Modal SDK call did not answer in time (network or service stuck); counts as one connection failure."""
 
 
 @dataclass(frozen=True)
 class RemoteGpuStatus:
     """
-    遠端 GPU 狀態（給 /status）。
+    Remote GPU status (for /status).
 
-    kind：snapshot＝轉錄中且有快照（csv_row、age_sec）；starting＝工作進行中但
-    還沒有快照（上傳中、等 GPU）；idle＝沒有工作（containers＝目前容器數）。
+    kind: snapshot = transcribing, with a snapshot (csv_row, age_sec); starting = a job
+    is in progress but has no snapshot yet (uploading, waiting for the GPU); idle = no
+    job (containers = the current number of containers).
     """
 
     kind: str
     csv_row: Optional[str] = None
     age_sec: Optional[int] = None
     containers: Optional[int] = None
-    ram_used_mb: Optional[int] = None  # 容器已用記憶體；舊快照或讀不到時為 None
+    ram_used_mb: Optional[int] = None  # container's used memory; None for an old snapshot or if unreadable
 
 
 class _SdkCall:
     """
-    在背景執行緒跑一次 Modal SDK 呼叫，讓呼叫端可以設等待上限。
+    Run one Modal SDK call on a background thread so the caller can cap the wait.
 
-    SDK 的網路呼叫本身沒有總時限，網路卡住時會無限等；那樣本機總時限、/stop
-    都會失效，bot 的佇列也會整個卡住。執行緒無法強制終止，逾時的呼叫留在背景
-    （daemon），呼叫端照常往下走。
+    The SDK's network calls have no overall time limit and wait forever when the
+    network hangs; the local deadline and /stop would then stop working, and the bot's
+    whole queue would get stuck. A thread cannot be killed, so a call that times out
+    stays in the background (daemon) and the caller moves on.
     """
 
     def __init__(self, fn, *, start: bool = True):
@@ -135,7 +137,7 @@ class _SdkCall:
     def _run(self, fn):
         try:
             value, error = fn(), None
-        except BaseException as e:  # 包含 KeyboardInterrupt 等，交回呼叫端處理
+        except BaseException as e:  # KeyboardInterrupt and the like too, handed back to the caller
             value, error = None, e
         with self._lock:
             self._value, self._error = value, error
@@ -149,9 +151,11 @@ class _SdkCall:
 
     def on_late_result(self, callback) -> None:
         """
-        呼叫端放棄等待後，若呼叫之後才成功完成，就把結果交給 callback（在背景執行緒）。
+        If the call succeeds after the caller gave up waiting, pass the result to
+        callback (on the background thread).
 
-        用在提交：雲端可能已接受工作、handle 卻晚到；不處理的話那件工作沒人取消。
+        Used for submission: the cloud may have accepted the job while the handle
+        arrives late; otherwise nobody would cancel that job.
         """
         with self._lock:
             if not self._done.is_set():
@@ -199,7 +203,7 @@ class _StageReporter:
 
 
 class _ModalJobHandle:
-    """一件已提交的遠端工作（包著 modal.FunctionCall）。"""
+    """A submitted remote job (wraps a modal.FunctionCall)."""
 
     def __init__(self, call, modal_module):
         self._call = call
@@ -211,12 +215,13 @@ class _ModalJobHandle:
 
     def poll(self):
         """
-        回傳 (是否完成, 結果)。
+        Return (done, result).
 
-        `get(timeout=0)` 結果未就緒時丟的是 Python 內建 TimeoutError——這是唯一的
-        「還在跑」。遠端端的失敗（超過函式 timeout、結果過期、遠端本體轉成
-        RuntimeError 的管線例外）一律轉成 RemoteJobFailed；其餘（連線問題）原樣
-        拋出，由呼叫端當暫時性錯誤重試。
+        When the result is not ready, `get(timeout=0)` raises Python's built-in
+        TimeoutError; that is the only "still running". Failures on the remote side
+        (function timeout exceeded, result expired, pipeline exceptions the remote body
+        turned into RuntimeError) all become RemoteJobFailed; anything else (connection
+        problems) is raised as is, for the caller to retry as a transient error.
         """
         exc = self._modal.exception
         try:
@@ -231,15 +236,17 @@ class _ModalJobHandle:
             raise RemoteJobFailed(str(e)) from e
 
     def cancel(self) -> None:
-        # 一般 cancel 對已在執行的程式是否有效未經驗證；直接終止容器最確實
+        # Whether a plain cancel stops code already running is unverified; terminating
+        # the container is the surest
         self._call.cancel(terminate_containers=True)
 
 
 class ModalBackend:
-    """封裝 `modal` SDK 呼叫的真實後端。"""
+    """The real backend that wraps the `modal` SDK calls."""
 
     def __init__(self):
-        # 延後匯入：modal 在匯入時讀環境變數，load_config() 的 load_dotenv() 要先跑
+        # Deferred import: modal reads environment variables on import, so load_dotenv()
+        # in load_config() must run first
         import modal
 
         self._modal = modal
@@ -248,7 +255,8 @@ class ModalBackend:
         self._progress = None
 
     def verify_deployed(self) -> None:
-        # from_name 是延遲查找，hydrate() 才真的向伺服器確認 function 存在
+        # from_name is a lazy lookup; only hydrate() asks the server whether the
+        # function exists
         exc = self._modal.exception
         try:
             self._function.hydrate()
@@ -260,7 +268,8 @@ class ModalBackend:
             raise RemoteConnectionError(str(e)) from e
 
     def upload(self, local_path: str, remote_rel_path: str) -> None:
-        # batch 的 context 離開時檔案才真的寫進 Volume，之後才能提交工作
+        # The file is written to the Volume only when the batch context exits; the job
+        # can be submitted after that
         with self._uploads.batch_upload(force=True) as batch:
             batch.put_file(local_path, remote_rel_path)
 
@@ -298,7 +307,7 @@ class ModalBackend:
 
 
 class RemoteTranscriber(ASRModelBase):
-    """把整檔轉錄交給 Modal 雲端 GPU 的引擎物件。"""
+    """Engine object that hands whole-file transcription to a Modal cloud GPU."""
 
     def __init__(
         self,
@@ -323,18 +332,19 @@ class RemoteTranscriber(ASRModelBase):
         self._sdk_timeout_sec = sdk_timeout_sec
         self._progress_timeout_sec = progress_timeout_sec
         self._backend = backend if backend is not None else ModalBackend()
-        # 進行中的工作（給 /status 查 GPU 快照）；從產生 job id 到清理完成
+        # The job in flight (for /status to look up GPU snapshots); from creating the
+        # job id until cleanup ends
         self._active_job_id: Optional[str] = None
         self._check_prerequisites()
-        # bot 在工作中途被殺時，上傳檔沒人刪：載入時先掃一次
+        # When the bot is killed mid-job nobody deletes the upload, so sweep once on load
         self.cleanup_stale_uploads(_STALE_UPLOAD_HOURS)
 
     def _sdk(self, fn, timeout_sec: Optional[float] = None):
-        """以時限執行一次 SDK 呼叫（上傳除外：大檔上傳本來就可能很久）。"""
+        """Run one SDK call with a time limit (not uploads: a large upload can take long anyway)."""
         return _SdkCall(fn).result(self._sdk_timeout_sec if timeout_sec is None else timeout_sec)
 
     def cleanup_stale_uploads(self, max_age_hours: float, now: Optional[float] = None) -> int:
-        """刪除上傳 Volume 內超過門檻的項目，回傳刪除數；失敗只記警告。"""
+        """Delete entries older than the threshold from the uploads Volume and return how many; failures only log a warning."""
         now = self._wall_clock() if now is None else now
         try:
             entries = self._sdk(self._backend.list_uploads)
@@ -394,7 +404,8 @@ class RemoteTranscriber(ASRModelBase):
         try:
             report(f"上傳中（{_format_size(os.path.getsize(file_path))}）")
             self._backend.upload(file_path, remote_path)
-            # 查長度（ffprobe 最多 30 秒）要在取消檢查之前，期間按的 /stop 才擋得住提交
+            # Probe the length (ffprobe takes up to 30 seconds) before the cancel check,
+            # so a /stop sent meanwhile still blocks the submission
             limit_sec = self._job_time_limit_sec(file_path)
             if cancel_event is not None and cancel_event.is_set():
                 raise TranscriptionCancelled("轉錄已取消")
@@ -406,15 +417,18 @@ class RemoteTranscriber(ASRModelBase):
                 start=False,
             )
             try:
-                # 啟動也要在保護區內：Ctrl-C 可能在執行緒剛啟動時就到
+                # Starting must be inside the guarded block too: Ctrl-C may arrive just
+                # as the thread starts
                 spawn_call.start()
                 handle = spawn_call.result(self._sdk_timeout_sec)
             except KeyboardInterrupt:
-                # 提交途中按 Ctrl-C：雲端可能已接受工作，等提交回來拿到 handle 再取消
+                # Ctrl-C during submission: the cloud may have accepted the job, so wait
+                # for the handle and cancel it
                 self._cancel_late_submission(spawn_call)
                 raise
             except RemoteCallTimeout as e:
-                # 提交卡住不等了，但雲端可能已接受：handle 晚到時一到就取消
+                # Stop waiting on a stuck submission, but the cloud may have accepted it:
+                # cancel the handle as soon as it arrives
                 spawn_call.on_late_result(self._cancel_best_effort)
                 raise RuntimeError(f"提交遠端工作逾時，請檢查與 Modal 的連線：{e}") from e
             deadline = self._clock() + limit_sec
@@ -424,12 +438,14 @@ class RemoteTranscriber(ASRModelBase):
             )
             return self._result_from_payload(payload)
         except KeyboardInterrupt:
-            # CLI 的 Ctrl-C：已提交的雲端工作要停掉，否則會繼續跑、繼續計費
+            # Ctrl-C in the CLI: stop the submitted cloud job, or it keeps running and
+            # billing
             if handle is not None:
                 self._cancel_best_effort(handle)
             raise
         finally:
-            # 遠端被取消時容器會被終止、自己的 finally 跑不到，所以清理責任在這裡
+            # A cancelled remote job's container is terminated before its own finally
+            # runs, so the cleanup is done here
             self._cleanup_job(job_id)
             self._active_job_id = None
 
@@ -440,9 +456,10 @@ class RemoteTranscriber(ASRModelBase):
 
     def remote_gpu_status(self, job_id: Optional[str]) -> RemoteGpuStatus:
         """
-        給 bot /status 的 GPU 狀態；後端失敗或逾時原樣拋出。
+        GPU status for the bot's /status; backend failures or timeouts are raised as is.
 
-        快照的 at 是容器的 Unix 時間，距今秒數要用 wall clock 算（單調時鐘只給時限用）。
+        A snapshot's at is the container's Unix time, so its age is computed with the
+        wall clock (the monotonic clock is only for deadlines).
 
         job_id is the active_job_id the caller read with the file it shows; the job
         in flight may have changed since, so it is not read again here.
@@ -453,7 +470,8 @@ class RemoteTranscriber(ASRModelBase):
             )
             if not snapshot:
                 return RemoteGpuStatus("starting")
-            # 兩台主機的時差可能讓快照看起來來自未來，當 0 秒
+            # Clock skew between the two hosts can make a snapshot look like it is from
+            # the future; count that as 0 seconds
             age = max(0, int(self._wall_clock() - snapshot["at"]))
             return RemoteGpuStatus(
                 "snapshot",
@@ -476,10 +494,12 @@ class RemoteTranscriber(ASRModelBase):
 
     def _job_time_limit_sec(self, file_path: str) -> float:
         """
-        本機總時限：max(20 分鐘, 音檔長度 × 0.5)，長度取不到時以時長上限代替。
+        Local overall deadline: max(20 minutes, audio length × 0.5), using the length
+        limit when the length is unknown.
 
-        Modal 的函式 timeout 不含排隊、每次重試重新計時，容器崩潰還會無限重試，
-        擋不住一件卡住的工作持續計費；這個時限才是真正的上限。
+        Modal's function timeout excludes queueing and restarts with every retry, and a
+        crashing container is retried forever, so it cannot stop a stuck job from
+        billing on; this deadline is the real limit.
         """
         duration = self._probe_duration(file_path)
         if duration is None:
@@ -499,7 +519,8 @@ class RemoteTranscriber(ASRModelBase):
             except RemoteJobFailed as e:
                 raise RuntimeError(f"遠端轉錄失敗：{e}") from e
             except Exception as e:
-                # 本機連線抖動：工作在雲端照跑（spawn 不怕斷線），重試幾次再放棄
+                # A local connection glitch: the job keeps running in the cloud (spawn
+                # survives disconnects), so retry a few times before giving up
                 failures += 1
                 self._logger.warning(f"讀取遠端工作狀態失敗（第 {failures} 次）：{e}")
                 if failures >= _MAX_POLL_FAILURES:
@@ -533,12 +554,14 @@ class RemoteTranscriber(ASRModelBase):
         try:
             handle = spawn_call.result(self._sdk_timeout_sec)
         except RemoteCallTimeout as e:
-            # 還是沒回來：交給晚到回呼，行程若還活著，handle 一到就取消
+            # Still no answer: leave it to the late callback, which cancels the handle as
+            # soon as it arrives if the process is still alive
             spawn_call.on_late_result(self._cancel_best_effort)
             self._logger.warning(f"提交途中中斷，等不到提交結果：{e}")
             return
         except BaseException as e:
-            # 例如又按了一次 Ctrl-C：不再等，但 handle 晚到時仍要取消
+            # E.g. Ctrl-C pressed again: stop waiting, but still cancel the handle if it
+            # arrives late
             spawn_call.on_late_result(self._cancel_best_effort)
             self._logger.warning(f"提交途中中斷，無法確認雲端是否已接受工作：{e!r}")
             return

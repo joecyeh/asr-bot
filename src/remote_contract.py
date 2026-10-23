@@ -1,8 +1,9 @@
 """
-本機 bot 與 Modal 遠端轉錄共用的名稱與資料格式。
+Names and data format shared by the local bot and the Modal remote transcription.
 
-兩端都 import 這個模組，名稱只在這裡定義一次；段落以 JSON 基本型別傳遞，
-不傳 dataclass（cloudpickle 還原時兩邊都得有同一個型別）。
+Both sides import this module, so each name is defined only here; segments travel as
+plain JSON types, not dataclasses (restoring them with cloudpickle would need the same
+type on both sides).
 """
 
 from .asr_base import ASRSegment
@@ -14,25 +15,28 @@ MODELS_VOLUME_NAME = "asr-bot-models"
 CACHE_VOLUME_NAME = "asr-bot-cache"
 PROGRESS_DICT_NAME = "asr-bot-progress"
 
-# 三個 Volume 在 Modal 容器內的掛載點
+# Mount points of the three Volumes in the Modal container
 UPLOADS_MOUNT = "/uploads"
 MODELS_MOUNT = "/models"
 CACHE_MOUNT = "/cache"
 
-# 容器閒置多久縮到零（modal_app 的 scaledown_window；bot /status 的閒置文字也由它算）
+# How long an idle container lasts before scaling to zero (modal_app's scaledown_window;
+# the bot's /status idle text is computed from it too)
 SCALEDOWN_WINDOW_SEC = 120
-# 容器內 GPU 快照的取樣間隔（給 bot 的 /status）
+# Sampling interval of GPU snapshots in the container (for the bot's /status)
 GPU_SNAPSHOT_INTERVAL_SEC = 15
-# 配給轉錄容器的記憶體（modal_app 的 memory）；容器裡讀不到真正的總量，/status 用它當分母
+# Memory given to the transcription container (modal_app's memory); the real total cannot
+# be read inside the container, so /status uses this as the denominator
 CONTAINER_MEMORY_MB = 16384
 
 
 def gpu_snapshot_key(job_id: str) -> str:
-    """進度 Dict 裡該件 GPU 快照的鍵；與階段文字分開，兩邊寫入才不會互蓋。"""
+    """Key of the job's GPU snapshot in the progress Dict; kept apart from the stage text so the two writers do not overwrite each other."""
     return f"{job_id}:gpu"
 
-# 隨每件工作送到遠端、套用到容器設定的管線參數。sidecar 層的 attn／decode
-# 固定在遠端部署，不在此列；清單外的鍵遠端一律忽略。
+# Pipeline settings sent with each job and applied to the container's settings. The
+# sidecar-level attn / decode are fixed in the remote deployment and not listed; the
+# remote ignores any key not on the list.
 PIPELINE_SETTING_KEYS = (
     "enable_vocal_separation",
     "demucs_model",
@@ -47,7 +51,7 @@ PIPELINE_SETTING_KEYS = (
 
 
 def segments_to_json(segments: list[ASRSegment]) -> list[dict]:
-    """段落轉成只含 JSON 基本型別的 dict 列表。"""
+    """Turn segments into a list of dicts holding only plain JSON types."""
     return [
         {
             "text": seg.text,
@@ -61,10 +65,10 @@ def segments_to_json(segments: list[ASRSegment]) -> list[dict]:
 
 def segments_from_json(items: list[dict]) -> list[ASRSegment]:
     """
-    還原 `segments_to_json` 的輸出；型別不符一律拋 ValueError。
+    Restore the output of `segments_to_json`; any type mismatch raises ValueError.
 
-    檢查要嚴格：例如 `{}` 或 `""` 若被當成空列表，使用者會收到「沒有語音」
-    而不是錯誤。
+    The checks must be strict: if `{}` or `""` were taken as an empty list, the user
+    would get the no-speech message instead of an error.
     """
     if not isinstance(items, list):
         raise ValueError(f"segments 應為列表，收到 {type(items).__name__}")
