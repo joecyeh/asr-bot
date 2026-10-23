@@ -1,7 +1,8 @@
 """
 ASR 模型抽象介面。
 
-定義統一的 ASR 模型介面，讓不同引擎（FireRed、Breeze、MOSS）都遵循相同的呼叫方式。
+Shared ASR model interface: MOSS inside the GPU container and the remote client on
+the bot side are called the same way.
 """
 
 from abc import ABC, abstractmethod
