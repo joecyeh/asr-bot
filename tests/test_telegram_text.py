@@ -138,9 +138,6 @@ def test_end_states():
         "❌ <b>轉錄失敗</b>　voice.ogg\n處理時發生錯誤，請稍後再傳一次。\n"
         "💡 一直失敗的話，請確認檔案能正常播放。"
     )
-    assert tt.MODEL_UNAVAILABLE == (
-        "❌ <b>模型目前無法使用</b>\n上次切換模型失敗，請用 /model 重新載入後再傳一次。"
-    )
     assert tt.too_long("voice.ogg", 18120, 14400) == (
         "⚠️ <b>音檔太長</b>　voice.ogg\n長度 5 小時 2 分，上限 4 小時。\n"
         "💡 請切成較短的檔案分次上傳，或在主機上用 CLI 處理。"
@@ -176,11 +173,9 @@ def test_stop_texts():
 def test_status_layout():
     text = tt.render_status(
         engine="moss",
-        model_note=None,
         state=tt.status_state("voice.ogg", active=True, step="語音辨識 3／8"),
         waiting=2,
-        gpu_text="🖥️ GPU：X",
-        ram_text="💾 RAM：R",
+        gpu_text="🖥️ GPU：X\n💾 RAM：R",
     )
     assert text == (
         "📊 <b>目前狀態</b>\n\n🤖 模型：moss\n🔴 轉錄中：voice.ogg（語音辨識 3／8）\n"
@@ -188,9 +183,9 @@ def test_status_layout():
     )
     assert tt.status_state("v.ogg", active=False) == "🟡 準備中：v.ogg"
     assert tt.status_state(None) == "🟢 閒置中"
-    idle = tt.render_status("moss", None, tt.status_state(None), None, "🖥️ GPU：X", "")
+    idle = tt.render_status("moss", tt.status_state(None), None, "🖥️ GPU：X")
     assert "📚" not in idle and not idle.endswith("\n")
-    assert "📚 排隊：沒有其他檔案" in tt.render_status("moss", None, "s", 0, "g", "")
+    assert "📚 排隊：沒有其他檔案" in tt.render_status("moss", "s", 0, "g")
 
 
 def test_dynamic_names_are_escaped():

@@ -32,13 +32,7 @@ from telegram.ext import (
 
 from .audio_utils import cleanup_stale_temp_files, cleanup_temp_files, is_supported_audio
 from .config import AppConfig
-from .gpu_status import (
-    NvidiaSmiNoOutput,
-    format_gpu_rows,
-    format_ram_line,
-    query_nvidia_smi,
-    read_meminfo_mb,
-)
+from .gpu_status import format_gpu_rows, format_ram_line
 from .logger import get_logger
 from . import telegram_text as tt
 from .remote_contract import CONTAINER_MEMORY_MB, SCALEDOWN_WINDOW_SEC
@@ -123,10 +117,6 @@ _transcription_queue: deque[_QueuedTranscription] = deque()
 _active_transcription_name: str | None = None
 # 轉錄中那件的狀態訊息物件：/status 從它讀目前步驟
 _active_status: "_TranscriptionStatus | None" = None
-# 從收到音檔到回傳/失敗清理完成都計入，idle 釋放不得只看 GPU lock。
-_processing_audio_count = 0
-_last_audio_activity_at = monotonic()
-_model_released_for_idle = False
 
 
 def _probe_duration_sec(path: str) -> float | None:
@@ -317,10 +307,6 @@ async def _run_transcription_worker(
     With a status message, the progress callback is always passed so each stage
     shows up in the step list.
     """
-    global _model_released_for_idle
-    # idle 釋放後，模型的 transcribe() 會在 worker 內自動重載
-    # （FireRed / MOSS 重啟 sidecar；Breeze 重載 CT2 模型）。
-    _model_released_for_idle = False
     extra = {}
     if status is not None:
         extra["on_progress"] = _remote_progress_callback(status)
@@ -436,42 +422,13 @@ def _remote_gpu_status_text(query) -> str:
     return "🖥️ GPU：未開機（不計費）"
 
 
-def _hardware_status_texts() -> tuple[str, str]:
+def _hardware_status_text() -> str:
     """
-    /status 的 (GPU 區塊, RAM 列)：一律是正在跑這個音檔的那台電腦。
+    The /status GPU block (with the container's RAM line), always from the GPU container.
 
-    遠端引擎時整塊來自容器（RAM 已在 GPU 區塊裡），不放 bot 主機的硬體；遠端或本機在
-    開頭只判斷一次——查遠端最久要 10 秒，期間 /model 切換會改全域，分兩次判斷會混到兩台。
+    The bot host runs no model, so its own GPU and RAM are never shown or read.
     """
-    model = _model
-    engine = _config.asr_engine.lower() if _config is not None else ""
-    remote_query = getattr(model, "remote_gpu_status", None)
-    if remote_query is not None:
-        return _remote_gpu_status_text(remote_query), ""
-    # 遠端引擎還在載入，或切換失敗後模型不可用：還不能查，也不能拿本機硬體充數
-    if engine == "modal":
-        return "🖥️ GPU：未就緒", ""
-    return _gpu_status_text(), _ram_status_text()
-
-
-def _gpu_status_text() -> str:
-    """以本機 nvidia-smi 組出 GPU 狀態文字；無 GPU 或查詢失敗時回傳對應說明。"""
-    try:
-        return format_gpu_rows(query_nvidia_smi(timeout_sec=15))
-    except FileNotFoundError:
-        return "🖥️ GPU：無（找不到 nvidia-smi）"
-    except NvidiaSmiNoOutput:
-        return "🖥️ GPU：查詢失敗（nvidia-smi 無輸出）"
-    except Exception as e:
-        return f"🖥️ GPU：查詢失敗（{escape(type(e).__name__)}）"
-
-
-def _ram_status_text() -> str:
-    """讀 /proc/meminfo 組出主機 RAM 狀態文字；失敗時回傳空字串。"""
-    try:
-        return format_ram_line(*read_meminfo_mb())
-    except Exception:
-        return ""
+    return _remote_gpu_status_text(lambda: _model.remote_gpu_status())
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -479,8 +436,8 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if await _reject_if_unauthorized(update):
         return
 
-    # 查詢丟 worker thread，不卡 event loop；GPU 與 RAM 一次決定，見 _hardware_status_texts
-    gpu_text, ram_text = await asyncio.to_thread(_hardware_status_texts)
+    # Query on a worker thread so the event loop is not blocked
+    gpu_text = await asyncio.to_thread(_hardware_status_text)
 
     engine = _config.asr_engine if _config else "(未知)"
     active_name = _active_transcription_name
@@ -497,17 +454,8 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         state = tt.status_state(None)
         waiting = None
 
-    # 模型狀態：VRAM 數字要對得上（閒置釋放後 VRAM 掉到接近 0 是正常的），
-    # 切換雙重失敗後也要讓使用者知道現在傳檔會被退回
-    model_note = None
-    if _model is None and _config is not None:
-        model_note = tt.MODEL_NOTE_UNAVAILABLE
-    elif _model_released_for_idle:
-        model_note = tt.MODEL_NOTE_RELEASED
     await update.message.reply_text(
-        tt.render_status(
-            _engine_display(engine), model_note, state, waiting, gpu_text, ram_text
-        )
+        tt.render_status(_engine_display(engine), state, waiting, gpu_text)
     )
 
 
@@ -629,67 +577,6 @@ async def handle_stop_callback(
     await query.edit_message_text(_cancel_entries(target, max_seq=limit))
 
 
-async def _release_model_if_idle() -> bool:
-    """
-    已達 idle timeout 且完全沒有音檔工作時，安全釋放模型 VRAM
-    （FireRed / MOSS 關 sidecar、Breeze 釋放 CT2 模型；下次轉錄自動重載）。
-
-    先做快速檢查，再取得和推論相同的 lock 後重查一次，避免檢查結束到
-    close 之間剛好有音檔開始。回傳這次是否真的執行了釋放。
-    """
-    global _model_released_for_idle
-
-    config = _config
-    model = _model
-    timeout = config.firered_idle_timeout_sec if config else 0.0
-    if (
-        timeout <= 0
-        or model is None
-        or _model_released_for_idle
-        or _processing_audio_count
-        or _transcription_queue
-        or monotonic() - _last_audio_activity_at < timeout
-    ):
-        return False
-
-    async with _transcribe_lock:
-        # 等 lock 期間可能有新 update 入列；關閉前必須以最新狀態再判斷。
-        if (
-            _model_released_for_idle
-            or _processing_audio_count
-            or _transcription_queue
-            or monotonic() - _last_audio_activity_at < timeout
-        ):
-            return False
-
-        close = getattr(model, "close", None)
-        if not callable(close):
-            return False
-        await asyncio.to_thread(close)
-        _model_released_for_idle = True
-        _get_logger().info(
-            f"Bot 已閒置 {timeout / 60:g} 分鐘，已釋放 ASR 模型"
-            f"（{_config.asr_engine if _config else '?'}）的 VRAM"
-        )
-        return True
-
-
-async def _model_idle_release_loop() -> None:
-    """定期檢查 ASR 模型是否已符合閒置釋放條件。"""
-    timeout = _config.firered_idle_timeout_sec if _config else 0.0
-    if timeout <= 0:
-        return
-    check_interval = min(60.0, max(1.0, timeout))
-    while True:
-        await asyncio.sleep(check_interval)
-        try:
-            await _release_model_if_idle()
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            _get_logger().error("閒置釋放 ASR 模型失敗", exc_info=True)
-
-
 async def _process_audio(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -708,11 +595,8 @@ async def _process_audio(
         file_size: 檔案大小（bytes），用於預檢 Bot API 下載上限。
     """
     logger = _get_logger()
-    global _model, _config, _processing_audio_count, _last_audio_activity_at
+    global _model, _config
 
-    # 只擋設定未就緒；_model 為 None（模型切換進行中）時照常入列，
-    # 進入轉錄席位（等到切換釋放鎖）後再檢查模型可用性——切換期間
-    # 上傳的音檔會排隊等待，而不是被「系統還在啟動」退件
     if _config is None:
         await update.message.reply_text(tt.NOT_READY)
         return
@@ -743,8 +627,6 @@ async def _process_audio(
     display_name = _display_file_name(file_name)
     queue_entry, ahead = _enqueue_transcription(display_name)
     logger.info(f"加入轉錄佇列：{display_name}（前面 {ahead} 件）")
-    _processing_audio_count += 1
-    _last_audio_activity_at = monotonic()
 
     try:
         # 收件通知依 FIFO 順序逐一送出，避免並發 API 延遲顛倒 2、3 的顯示順序。
@@ -803,13 +685,7 @@ async def _process_audio(
             if queue_entry.cancel_event.is_set():
                 await status.finish(tt.cancelled(display_name))
                 return
-            # 席位內（持轉錄鎖）模型不可能被切換：此時仍為 None 代表
-            # 先前的切換雙重失敗，明確告知而非丟 generic 錯誤
-            if _model is None:
-                await status.finish(tt.MODEL_UNAVAILABLE)
-                return
-            # 持鎖期間引擎不會變，在此快照供完成訊息標註——
-            # 鎖釋放後到訊息送出前可能發生切換，屆時全域值會標錯
+            # The engine named in the completion message
             engine_used = _config.asr_engine if _config else ""
             try:
                 result = await _run_transcription_worker(
@@ -857,7 +733,6 @@ async def _process_audio(
         speakers = {
             seg.speaker for seg in (result.time_stamps or []) if getattr(seg, "speaker", None)
         }
-        # 標註使用的模型：用轉錄席位內的快照，不讀全域（見席位內註解）
         await status.finish(
             tt.render_summary(
                 display_name,
@@ -906,8 +781,6 @@ async def _process_audio(
         paths_to_clean = [p for p in [temp_input, temp_output] if p]
         if paths_to_clean:
             cleanup_temp_files(*paths_to_clean)
-        _processing_audio_count -= 1
-        _last_audio_activity_at = monotonic()
 
 
 async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1038,17 +911,12 @@ def create_bot(model, config: AppConfig) -> Application:
     Returns:
         Application: Telegram Bot Application。
     """
-    global _model, _config, _active_transcription_name
-    global _processing_audio_count, _last_audio_activity_at
-    global _model_released_for_idle, _shutting_down
+    global _model, _config, _active_transcription_name, _shutting_down
     _model = model
     _config = config
     _shutting_down = False
     _transcription_queue.clear()
     _active_transcription_name = None
-    _processing_audio_count = 0
-    _last_audio_activity_at = monotonic()
-    _model_released_for_idle = False
 
     logger = get_logger(__name__, config.log_level)
     logger.info("正在建立 Telegram Bot...")
@@ -1069,16 +937,11 @@ def create_bot(model, config: AppConfig) -> Application:
         application.bot_data["cleanup_task"] = asyncio.create_task(
             _daily_cleanup_loop()
         )
-        if config.firered_idle_timeout_sec > 0:
-            application.bot_data["model_idle_task"] = asyncio.create_task(
-                _model_idle_release_loop()
-            )
 
     async def _cancel_background_tasks(application: Application) -> None:
-        for key in ("cleanup_task", "model_idle_task"):
-            task = application.bot_data.get(key)
-            if task:
-                task.cancel()
+        task = application.bot_data.get("cleanup_task")
+        if task:
+            task.cancel()
 
     # concurrent_updates：讓指令/訊息在轉錄期間仍可即時回應
     # （推論本身由 _transcribe_lock 序列化，不會並發吃 GPU）
