@@ -1,26 +1,24 @@
 # ==========================================
 # 主環境依賴（bot 本體）
 #
-# ASR 模型（FireRedASR2-AED）與語者分離／人聲增強工具跑在獨立環境，
-# 不在此清單：見 README「獨立環境」章節與 sidecar/ 目錄。
+# MOSS-Transcribe-Diarize and Demucs run in their own environments inside the GPU
+# container (modal_app.py), not from this list.
 # ==========================================
 
 # --- 音訊處理 ---
 # 格式轉檔直呼系統 ffmpeg/ffprobe(src/audio_utils.py 串流子行程),無 Python 套件
-# torch / torchaudio: VAD 與音訊段落處理（建議依 CUDA 版本安裝，見 README）
+# torch / torchaudio / silero-vad / numpy: the bot and CLI no longer import them, but the
+# container-side modules (src/vad.py, src/transcriber.py, src/moss_model.py) do, and
+# their unit tests run in this environment (locally and in CI). Moving them to a
+# separate test requirements list is left for later.
 torch
 torchaudio
-# silero-vad: 語音活動偵測，過濾靜音段落
 silero-vad
 numpy
 
-# faster-whisper: Breeze-ASR-26 CT2 引擎（CTranslate2 後端；
-# cuBLAS/cuDNN 由 pip 版 torch 附帶的 nvidia wheels 提供，載入時預載）
-faster-whisper
-
 # --- 文字處理 ---
-# opencc-python-reimplemented: 純 Python OpenCC（s2twp 簡轉台灣正體），
-# FireRed 輸出為簡體，由 bot 端轉換
+# opencc-python-reimplemented: pure-Python OpenCC (s2twp); MOSS outputs Simplified
+# Chinese, and src/moss_model.py converts it in the GPU container
 opencc-python-reimplemented
 
 # --- Telegram Bot ---
