@@ -1853,13 +1853,33 @@ def test_start_help_and_command_menu_texts(monkeypatch):
     asyncio.run(tb.cmd_start(start, _fake_context()))
     asyncio.run(tb.cmd_help(help_, _fake_context()))
 
-    assert start.message.replies == [tt.START_TEXT]
-    assert help_.message.replies == [tt.HELP_TEXT]
+    assert start.message.replies == [
+        "👋 <b>嗨，我是語音轉文字機器人</b>\n\n"
+        "傳語音訊息或音檔給我，我會把逐字稿整理成 .txt 傳回來。\n\n"
+        "✨ <b>我會幫你</b>\n"
+        "• 標註每一段的時間\n"
+        "• 分出不同的說話者\n"
+        "• 輸出繁體中文\n\n"
+        "📋 <b>指令</b>\n"
+        "/status　目前狀態\n"
+        "/stop　停止轉錄\n"
+        "/help　使用說明"
+    ]
+    assert help_.message.replies == [
+        "📖 <b>使用說明</b>\n\n"
+        "<b>怎麼傳</b>\n"
+        "1️⃣ 按住 🎤 錄音，放開就送出\n"
+        "2️⃣ 或用 📎 上傳音檔（m4a、mp3、wav、ogg、flac、opus…）\n"
+        "3️⃣ 等處理完成，我會傳回逐字稿 .txt\n\n"
+        "<b>指令</b>\n"
+        "/status　目前檔案、排隊件數與 GPU 狀態\n"
+        "/stop　選擇要停止的檔案；/stop all 全部停止\n\n"
+        "💡 逐字稿會附上音檔長度、處理時間與語言。"
+    ]
     assert tb.BOT_COMMANDS == [
         ("start", "開始使用"),
         ("help", "使用說明"),
         ("status", "目前狀態與 GPU"),
-        ("model", "查看或切換模型（firered / breeze / moss）"),
         ("stop", "停止轉錄"),
     ]
 

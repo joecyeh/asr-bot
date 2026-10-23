@@ -225,7 +225,6 @@ def test_static_texts_have_no_html_special_chars():
     for text in static:
         bare = text.replace("<b>", "").replace("</b>", "")
         assert not any(ch in bare for ch in "<>&"), text
-    assert "/model 名稱" in tt.HELP_TEXT
 
 
 def test_progress_shows_a_received_step_even_if_not_planned():

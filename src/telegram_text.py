@@ -36,8 +36,6 @@ def title_line(icon: str, title: str, name: str | None = None) -> str:
     return f"{line}　{escape(name)}" if name else line
 
 
-ENGINES_TEXT = "firered / breeze / moss"
-
 # --- 收件、排隊與結束 ---
 
 
@@ -263,11 +261,10 @@ START_TEXT = (
     "傳語音訊息或音檔給我，我會把逐字稿整理成 .txt 傳回來。\n\n"
     "✨ <b>我會幫你</b>\n"
     "• 標註每一段的時間\n"
-    "• 分出不同的說話者（moss 模型）\n"
+    "• 分出不同的說話者\n"
     "• 輸出繁體中文\n\n"
     "📋 <b>指令</b>\n"
     "/status　目前狀態\n"
-    "/model　切換辨識模型\n"
     "/stop　停止轉錄\n"
     "/help　使用說明"
 )
@@ -280,8 +277,6 @@ HELP_TEXT = (
     "3️⃣ 等處理完成，我會傳回逐字稿 .txt\n\n"
     "<b>指令</b>\n"
     "/status　目前檔案、排隊件數與 GPU 狀態\n"
-    f"/model　查看或切換模型（{ENGINES_TEXT}）\n"
-    "/model 名稱　直接切換，例如 /model moss\n"
     "/stop　選擇要停止的檔案；/stop all 全部停止\n\n"
     "💡 逐字稿會附上音檔長度、處理時間與語言。"
 )
@@ -290,7 +285,6 @@ BOT_COMMANDS = [
     ("start", "開始使用"),
     ("help", "使用說明"),
     ("status", "目前狀態與 GPU"),
-    ("model", f"查看或切換模型（{ENGINES_TEXT}）"),
     ("stop", "停止轉錄"),
 ]
 
