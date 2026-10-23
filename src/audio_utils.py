@@ -51,10 +51,10 @@ def convert_to_wav(input_path: str, output_dir: str | None = None) -> str:
 
     # Already wav: return it as is
     if ext == ".wav":
-        logger.info(f"音訊已是 WAV 格式，無需轉換：{input_path}")
+        logger.info(f"Audio is already WAV, no conversion needed: {input_path}")
         return input_path
 
-    logger.info(f"正在將音訊轉換為 WAV 格式：{input_path} ({ext})")
+    logger.info(f"Converting audio to WAV: {input_path} ({ext})")
 
     # Choose the output path
     if output_dir is None:
@@ -76,7 +76,7 @@ def convert_to_wav(input_path: str, output_dir: str | None = None) -> str:
             os.rmdir(output_dir)
         raise
 
-    logger.info(f"音訊轉換完成：{output_path}")
+    logger.info(f"Audio conversion done: {output_path}")
     return output_path
 
 
@@ -88,7 +88,7 @@ def convert_to_wav_hq(input_path: str) -> str:
     stereo cues for good, so it takes a separate high-quality intermediate file.
     Returns the temp file path; the caller cleans it up.
     """
-    logger.info(f"正在產生高品質中繼 WAV（44.1kHz stereo）：{input_path}")
+    logger.info(f"Making the high-quality intermediate WAV (44.1kHz stereo): {input_path}")
     output_dir = tempfile.mkdtemp(prefix="asr_hq_")
     output_path = os.path.join(output_dir, Path(input_path).stem + "_hq.wav")
     try:
@@ -124,7 +124,7 @@ def _ffmpeg_convert(input_path: str, output_path: str, channels: int, rate: int)
     )
     if proc.returncode != 0:
         raise RuntimeError(
-            f"ffmpeg 轉檔失敗（exit {proc.returncode}）："
+            f"ffmpeg conversion failed (exit {proc.returncode}): "
             f"{proc.stderr.strip()[-300:]}"
         )
 
@@ -134,14 +134,14 @@ def _validate_wav_output(path: str, expect_duration_sec: float) -> None:
     import torchaudio
 
     if not os.path.isfile(path) or os.path.getsize(path) == 0:
-        raise RuntimeError(f"人聲分離輸出不存在或為空：{path}")
+        raise RuntimeError(f"Vocal separation output is missing or empty: {path}")
     info = torchaudio.info(path)
     if info.sample_rate != 16_000:
-        raise RuntimeError(f"人聲分離輸出取樣率異常：{info.sample_rate}")
+        raise RuntimeError(f"Vocal separation output has an unexpected sample rate: {info.sample_rate}")
     duration = info.num_frames / info.sample_rate
     if abs(duration - expect_duration_sec) > max(2.0, expect_duration_sec * 0.02):
         raise RuntimeError(
-            f"人聲分離輸出長度異常：{duration:.1f}s（預期 {expect_duration_sec:.1f}s）"
+            f"Vocal separation output has an unexpected length: {duration:.1f}s (expected {expect_duration_sec:.1f}s)"
         )
 
 
@@ -208,13 +208,13 @@ def separate_vocals(
         )
         if proc.returncode != 0:
             raise RuntimeError(
-                f"人聲分離子行程失敗（exit {proc.returncode}）："
+                f"Vocal separation subprocess failed (exit {proc.returncode}): "
                 f"{proc.stderr.strip()[-300:]}"
             )
         # Trust only the output paths we chose, never a path the runner returns
         _validate_wav_output(mix_path, duration_sec)
         _validate_wav_output(orig_path, duration_sec)
-        logger.info(f"人聲分離完成：mix={mix_path}")
+        logger.info(f"Vocal separation done: mix={mix_path}")
         return mix_path, orig_path
     except Exception:
         cleanup_temp_files(*(p for p in (mix_path, orig_path) if p))
@@ -232,13 +232,13 @@ def cleanup_temp_files(*paths: str) -> None:
         try:
             if path and os.path.exists(path):
                 os.remove(path)
-                logger.debug(f"已刪除暫存檔案：{path}")
+                logger.debug(f"Deleted temp file: {path}")
                 parent = os.path.dirname(path)
                 if os.path.basename(parent).startswith("asr_") and not os.listdir(parent):
                     os.rmdir(parent)
-                    logger.debug(f"已刪除暫存目錄：{parent}")
+                    logger.debug(f"Deleted temp directory: {parent}")
         except OSError as e:
-            logger.warning(f"刪除暫存檔案失敗：{path}，錯誤：{e}")
+            logger.warning(f"Failed to delete temp file {path}: {e}")
 
 
 # Prefixes of every temp artifact of this project (keep in sync when adding one; the
@@ -274,7 +274,7 @@ def cleanup_stale_temp_files(max_age_hours: float = 24.0) -> None:
                     removed += 1
             except OSError as e:
                 failed += 1
-                logger.warning(f"清理殘留暫存檔失敗：{path}（{e}）")
+                logger.warning(f"Failed to clean up leftover temp file {path} ({e})")
     for path in glob.glob(os.path.join(tmp_dir, _STALE_DIR_PATTERN)):
         try:
             if os.path.isdir(path) and os.path.getmtime(path) < cutoff:
@@ -282,8 +282,8 @@ def cleanup_stale_temp_files(max_age_hours: float = 24.0) -> None:
                 removed += 1
         except OSError as e:
             failed += 1
-            logger.warning(f"清理殘留暫存目錄失敗：{path}（{e}）")
+            logger.warning(f"Failed to clean up leftover temp directory {path} ({e})")
     if removed:
-        logger.info(f"已清理 {removed} 個殘留暫存檔")
+        logger.info(f"Cleaned up {removed} leftover temp file(s)")
     if failed:
-        logger.warning(f"有 {failed} 個殘留暫存檔清不掉，將於下輪清理重試")
+        logger.warning(f"Could not remove {failed} leftover temp file(s); the next cleanup will retry")

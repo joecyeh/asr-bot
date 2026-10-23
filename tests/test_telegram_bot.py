@@ -869,7 +869,7 @@ def test_cancelled_handler_logs_late_worker_error(monkeypatch):
         with pytest.raises(asyncio.CancelledError):
             await task
         assert len(logger.errors) == 1
-        assert "背景轉錄仍以錯誤結束" in logger.errors[0][0]
+        assert "ended with an error" in logger.errors[0][0]
         assert logger.errors[0][1]["exc_info"] is True
 
     asyncio.run(scenario())

@@ -127,7 +127,7 @@ def _env_float(name: str, default: str) -> float:
     try:
         return float(raw)
     except ValueError as e:
-        raise ValueError(f"環境變數 {name} 必須是數字，目前為：{raw!r}") from e
+        raise ValueError(f"Environment variable {name} must be a number, got {raw!r}") from e
 
 
 def _env_int(name: str, default: str) -> int:
@@ -135,7 +135,7 @@ def _env_int(name: str, default: str) -> int:
     try:
         return int(raw)
     except ValueError as e:
-        raise ValueError(f"環境變數 {name} 必須是整數，目前為：{raw!r}") from e
+        raise ValueError(f"Environment variable {name} must be an integer, got {raw!r}") from e
 
 
 def _parse_allowed_user_ids(raw: str) -> frozenset:
@@ -148,7 +148,7 @@ def _parse_allowed_user_ids(raw: str) -> frozenset:
             ids.add(int(part))
         except ValueError as e:
             raise ValueError(
-                f"TELEGRAM_ALLOWED_USER_IDS 需為逗號分隔的數字 user id，目前為：{raw!r}"
+                f"TELEGRAM_ALLOWED_USER_IDS must be comma-separated numeric user ids, got {raw!r}"
             ) from e
     return frozenset(ids)
 
@@ -157,18 +157,18 @@ def _validate_config(config: "AppConfig") -> None:
     """Validate the settings at startup, so a wrong setting fails at once instead of silently giving odd results."""
     if config.asr_engine.lower() not in SUPPORTED_ENGINES:
         raise ValueError(
-            "ASR_ENGINE 只能是 modal：本機不跑模型，轉錄一律在 GPU 容器上執行；"
-            "舊版本機引擎在 git 標籤 multi-engine-final。"
-            f"目前為：{config.asr_engine!r}"
+            "ASR_ENGINE must be modal: the host runs no model and every transcription runs "
+            "in the GPU container; the old local engines are in git tag multi-engine-final. "
+            f"Got {config.asr_engine!r}"
         )
     if not 0.0 <= config.vocal_mix_ratio <= 1.0:
         raise ValueError(
-            f"VOCAL_MIX_RATIO 必須在 0~1 之間，目前為 {config.vocal_mix_ratio}"
+            f"VOCAL_MIX_RATIO must be between 0 and 1, got {config.vocal_mix_ratio}"
         )
     if not 0.0 <= config.vad_threshold <= 1.0:
         raise ValueError(
-            f"VAD_THRESHOLD 必須在 0~1 之間，目前為 {config.vad_threshold}"
-            "（超出範圍會導致完全偵測不到語音或把噪音當語音）"
+            f"VAD_THRESHOLD must be between 0 and 1, got {config.vad_threshold}"
+            " (out of range it detects no speech at all, or takes noise for speech)"
         )
     for name, value in [
         ("VAD_MIN_SPEECH_DURATION_MS", config.vad_min_speech_duration_ms),
@@ -177,33 +177,33 @@ def _validate_config(config: "AppConfig") -> None:
         ("VAD_MAX_SEGMENT_DURATION_SEC", config.vad_max_segment_duration_sec),
     ]:
         if not math.isfinite(value) or value < 0:
-            raise ValueError(f"環境變數 {name} 必須是非負的有限數值，目前為 {value}")
+            raise ValueError(f"Environment variable {name} must be a finite non-negative number, got {value}")
     if (
         not math.isfinite(config.max_audio_duration_sec)
         or config.max_audio_duration_sec <= 0
     ):
         raise ValueError(
-            f"環境變數 MAX_AUDIO_DURATION_SEC 必須是正數，"
-            f"目前為 {config.max_audio_duration_sec}"
+            f"Environment variable MAX_AUDIO_DURATION_SEC must be positive, "
+            f"got {config.max_audio_duration_sec}"
         )
     # Windows are at least 60 seconds: in shorter ones the overlap used to align speakers
     # would take up most of the content
     if not math.isfinite(config.moss_window_sec) or config.moss_window_sec < 60:
         raise ValueError(
-            f"環境變數 MOSS_WINDOW_SEC 必須是 ≥60 的有限數值，"
-            f"目前為 {config.moss_window_sec}"
+            f"Environment variable MOSS_WINDOW_SEC must be a finite number ≥60, "
+            f"got {config.moss_window_sec}"
         )
     if config.moss_attn not in MOSS_ATTN_CHOICES:
         raise ValueError(
-            f"MOSS_ATTN 必須是 {' / '.join(MOSS_ATTN_CHOICES)} 其中之一，"
-            f"目前為：{config.moss_attn!r}"
+            f"MOSS_ATTN must be one of {' / '.join(MOSS_ATTN_CHOICES)}, "
+            f"got {config.moss_attn!r}"
         )
     if config.moss_vram_margin_mib < 0:
-        raise ValueError(f"MOSS_VRAM_MARGIN_MIB 不可為負數，目前為：{config.moss_vram_margin_mib}")
+        raise ValueError(f"MOSS_VRAM_MARGIN_MIB must not be negative, got {config.moss_vram_margin_mib}")
     if config.moss_decode not in MOSS_DECODE_CHOICES:
         raise ValueError(
-            f"MOSS_DECODE 必須是 {' / '.join(MOSS_DECODE_CHOICES)} 其中之一，"
-            f"目前為：{config.moss_decode!r}"
+            f"MOSS_DECODE must be one of {' / '.join(MOSS_DECODE_CHOICES)}, "
+            f"got {config.moss_decode!r}"
         )
 
 

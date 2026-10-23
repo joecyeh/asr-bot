@@ -239,7 +239,7 @@ def test_modal_toml_counts_as_credentials(monkeypatch, tmp_path):
     [
         (RemoteNotDeployedError("asr-bot not found"), "modal deploy"),
         (RemoteAuthError("token rejected"), "MODAL_TOKEN_ID"),
-        (RemoteConnectionError("dns failure"), "連線"),
+        (RemoteConnectionError("dns failure"), "connect"),
     ],
 )
 def test_deployment_check_failures_become_actionable_errors(
@@ -412,7 +412,7 @@ def test_five_consecutive_poll_failures_cancel_then_fail(modal_credentials, audi
     backend = _FakeBackend()
     backend.poll_script = [ConnectionError("down")] * 5
 
-    with pytest.raises(RuntimeError, match="遠端"):
+    with pytest.raises(RuntimeError, match="remote"):
         _engine(backend).transcribe_remote(audio)
 
     assert backend.cancel_calls == 1
@@ -438,7 +438,7 @@ def test_payload_without_segments_is_an_error(modal_credentials, audio):
     backend = _FakeBackend()
     backend.poll_script = [{"language": "zh"}]
 
-    with pytest.raises(RuntimeError, match="格式"):
+    with pytest.raises(RuntimeError, match="format"):
         _engine(backend).transcribe_remote(audio)
 
 
@@ -705,7 +705,7 @@ def test_short_file_times_out_at_twenty_minutes(modal_credentials, audio):
     backend = _FakeBackend()
     clock = _FakeClock(step=601)  # 第三次輪詢時已過 1202 秒
 
-    with pytest.raises(RuntimeError, match="逾時") as err:
+    with pytest.raises(RuntimeError, match="timed out") as err:
         _engine(backend, clock=clock, duration=600.0).transcribe_remote(audio)
 
     assert "1200" in str(err.value)
@@ -728,7 +728,7 @@ def test_unknown_duration_uses_half_the_duration_cap(modal_credentials, audio):
     clock = _FakeClock(step=7201)
     config = _modal_config(max_audio_duration_sec=14400.0)
 
-    with pytest.raises(RuntimeError, match="逾時") as err:
+    with pytest.raises(RuntimeError, match="timed out") as err:
         _engine(backend, config, clock=clock, duration=None).transcribe_remote(audio)
 
     assert "7200" in str(err.value)
@@ -739,7 +739,7 @@ def test_failed_cancel_on_timeout_logs_call_id(modal_credentials, audio):
     backend.cancel_error = ConnectionError("cancel lost")
     engine = _spied(_engine(backend, clock=_FakeClock(step=601), duration=600.0))
 
-    with pytest.raises(RuntimeError, match="逾時"):
+    with pytest.raises(RuntimeError, match="timed out"):
         engine.transcribe_remote(audio)
 
     assert "fc-123" in engine._logger.text("ERROR")
@@ -962,7 +962,7 @@ def test_backend_function_timeout_is_remote_failure(fake_modal):
     handle = _real_backend().spawn(job_id="j", audio_path="j/a.m4a", settings={})
     fake_modal.get_error = fake_modal.exception.FunctionTimeoutError("7200s")
 
-    with pytest.raises(RemoteJobFailed, match="遠端逾時"):
+    with pytest.raises(RemoteJobFailed, match="Remote timeout"):
         handle.poll()
 
 
@@ -1141,7 +1141,7 @@ def test_malformed_segments_are_a_format_error_not_silence(modal_credentials, au
     backend = _FakeBackend()
     backend.poll_script = [payload]
 
-    with pytest.raises(RuntimeError, match="格式"):
+    with pytest.raises(RuntimeError, match="format"):
         _engine(backend).transcribe_remote(audio)
 
 
@@ -1189,7 +1189,7 @@ def test_stuck_progress_read_does_not_block_the_deadline(modal_credentials, audi
 
     _, error = _watchdog(lambda: engine.transcribe_remote(audio))
 
-    assert isinstance(error, RuntimeError) and "逾時" in str(error)
+    assert isinstance(error, RuntimeError) and "timed out" in str(error)
     assert backend.cancel_calls == 1
 
 
@@ -1207,7 +1207,7 @@ def test_stuck_poll_counts_as_a_failure_and_eventually_cancels(modal_credentials
 
     _, error = _watchdog(lambda: engine.transcribe_remote(audio))
 
-    assert isinstance(error, RuntimeError) and "遠端" in str(error)
+    assert isinstance(error, RuntimeError) and "remote" in str(error)
     assert backend.cancel_calls == 1
 
 
@@ -1273,7 +1273,7 @@ def test_stuck_deployment_check_is_reported_as_a_connection_problem(modal_creden
 
     _, error = _watchdog(lambda: _bounded_engine(backend))
 
-    assert isinstance(error, RuntimeError) and "連線" in str(error)
+    assert isinstance(error, RuntimeError) and "connect" in str(error)
 
 
 # --- 第 2 輪審查：提交逾時後晚到的 handle ---
@@ -1295,7 +1295,7 @@ def test_submit_timeout_cancels_the_job_when_its_handle_arrives_late(modal_crede
 
     _, error = _watchdog(lambda: engine.transcribe_remote(audio))
 
-    assert isinstance(error, RuntimeError) and "連線" in str(error)
+    assert isinstance(error, RuntimeError) and "connect" in str(error)
     assert backend.cancel_calls == 0  # 本機已放棄，handle 還沒回來
     stuck.set()  # handle 遲到
     deadline = time.monotonic() + 5

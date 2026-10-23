@@ -167,7 +167,7 @@ class _SdkCall:
 
     def result(self, timeout_sec: float):
         if not self._done.wait(timeout_sec):
-            raise RemoteCallTimeout(f"Modal 呼叫超過 {timeout_sec:g} 秒沒有回應")
+            raise RemoteCallTimeout(f"Modal call got no answer within {timeout_sec:g} seconds")
         if self._error is not None:
             raise self._error
         return self._value
@@ -199,7 +199,7 @@ class _StageReporter:
         try:
             self._on_progress(text, run=run)
         except Exception as e:
-            self._logger.warning(f"進度回呼失敗（不影響轉錄）：{e}")
+            self._logger.warning(f"Progress callback failed (transcription continues): {e}")
 
 
 class _ModalJobHandle:
@@ -229,9 +229,9 @@ class _ModalJobHandle:
         except TimeoutError:
             return False, None
         except exc.FunctionTimeoutError as e:
-            raise RemoteJobFailed(f"遠端逾時：{e}") from e
+            raise RemoteJobFailed(f"Remote timeout: {e}") from e
         except exc.OutputExpiredError as e:
-            raise RemoteJobFailed(f"遠端結果已過期：{e}") from e
+            raise RemoteJobFailed(f"Remote result expired: {e}") from e
         except RuntimeError as e:
             raise RemoteJobFailed(str(e)) from e
 
@@ -349,7 +349,7 @@ class RemoteTranscriber(ASRModelBase):
         try:
             entries = self._sdk(self._backend.list_uploads)
         except Exception as e:
-            self._logger.warning(f"列出上傳 Volume 失敗，略過殘留掃除：{e}")
+            self._logger.warning(f"Listing the uploads Volume failed; skipping the leftover sweep: {e}")
             return 0
         removed = 0
         for path, mtime in entries:
@@ -359,9 +359,9 @@ class RemoteTranscriber(ASRModelBase):
                 self._sdk(lambda: self._backend.remove_upload(path))
                 removed += 1
             except Exception as e:
-                self._logger.warning(f"刪除殘留上傳檔 {path} 失敗：{e}")
+                self._logger.warning(f"Deleting leftover upload {path} failed: {e}")
         if removed:
-            self._logger.info(f"已清除 {removed} 個殘留上傳檔（超過 {max_age_hours:g} 小時）")
+            self._logger.info(f"Removed {removed} leftover upload(s) (older than {max_age_hours:g} hours)")
         return removed
 
     def _check_prerequisites(self) -> None:
@@ -369,22 +369,22 @@ class RemoteTranscriber(ASRModelBase):
         has_toml = os.path.exists(os.path.expanduser("~/.modal.toml"))
         if not has_env_token and not has_toml:
             raise RuntimeError(
-                "找不到 Modal 憑證：請在 .env 設定 MODAL_TOKEN_ID 與 "
-                "MODAL_TOKEN_SECRET，或在主機執行 modal setup"
+                "No Modal credentials found: set MODAL_TOKEN_ID and "
+                "MODAL_TOKEN_SECRET in .env, or run modal setup on the host"
             )
         try:
             self._sdk(self._backend.verify_deployed)
         except RemoteNotDeployedError as exc:
             raise RuntimeError(
-                f"Modal 上找不到轉錄 function，請先執行 modal deploy modal_app.py（{exc}）"
+                f"The transcription function is not on Modal; run modal deploy modal_app.py first ({exc})"
             ) from exc
         except RemoteAuthError as exc:
             raise RuntimeError(
-                f"Modal 拒絕憑證，請確認 .env 的 MODAL_TOKEN_ID 與 "
-                f"MODAL_TOKEN_SECRET（{exc}）"
+                f"Modal rejected the credentials; check MODAL_TOKEN_ID and "
+                f"MODAL_TOKEN_SECRET in .env ({exc})"
             ) from exc
         except (RemoteConnectionError, RemoteCallTimeout) as exc:
-            raise RuntimeError(f"無法連線到 Modal，請檢查網路（{exc}）") from exc
+            raise RuntimeError(f"Cannot connect to Modal; check the network ({exc})") from exc
 
     def transcribe(
         self,
@@ -392,7 +392,7 @@ class RemoteTranscriber(ASRModelBase):
         language: Optional[str] = None,
         return_time_stamps: bool = False,
     ) -> list[ASRResult]:
-        raise NotImplementedError("遠端引擎只支援整檔轉錄（transcribe_remote）")
+        raise NotImplementedError("The remote engine only supports whole-file transcription (transcribe_remote)")
 
     def transcribe_remote(self, file_path, cancel_event=None, on_progress=None):
         """Upload the original file, submit the job and wait; result shaped like the container's."""
@@ -408,7 +408,7 @@ class RemoteTranscriber(ASRModelBase):
             # so a /stop sent meanwhile still blocks the submission
             limit_sec = self._job_time_limit_sec(file_path)
             if cancel_event is not None and cancel_event.is_set():
-                raise TranscriptionCancelled("轉錄已取消")
+                raise TranscriptionCancelled("Transcription cancelled")
             settings = _pipeline_settings(self._config)
             spawn_call = _SdkCall(
                 lambda: self._backend.spawn(
@@ -430,7 +430,7 @@ class RemoteTranscriber(ASRModelBase):
                 # Stop waiting on a stuck submission, but the cloud may have accepted it:
                 # cancel the handle as soon as it arrives
                 spawn_call.on_late_result(self._cancel_best_effort)
-                raise RuntimeError(f"提交遠端工作逾時，請檢查與 Modal 的連線：{e}") from e
+                raise RuntimeError(f"Submitting the remote job timed out; check the connection to Modal: {e}") from e
             deadline = self._clock() + limit_sec
             report("等待 GPU 啟動")
             payload = self._wait_for_result(
@@ -484,13 +484,13 @@ class RemoteTranscriber(ASRModelBase):
 
     def _cleanup_job(self, job_id: str) -> None:
         for action, call in (
-            ("刪除上傳檔", lambda: self._backend.remove_upload(job_id)),
-            ("刪除進度項", lambda: self._backend.clear_progress(job_id)),
+            ("deleting the upload", lambda: self._backend.remove_upload(job_id)),
+            ("deleting the progress entry", lambda: self._backend.clear_progress(job_id)),
         ):
             try:
                 self._sdk(call)
             except Exception as e:
-                self._logger.warning(f"遠端工作 {job_id} {action}失敗（不影響結果）：{e}")
+                self._logger.warning(f"Remote job {job_id}: {action} failed (the result is not affected): {e}")
 
     def _job_time_limit_sec(self, file_path: str) -> float:
         """
@@ -513,20 +513,20 @@ class RemoteTranscriber(ASRModelBase):
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 self._cancel_best_effort(handle)
-                raise TranscriptionCancelled("轉錄已取消")
+                raise TranscriptionCancelled("Transcription cancelled")
             try:
                 done, value = self._sdk(handle.poll)
             except RemoteJobFailed as e:
-                raise RuntimeError(f"遠端轉錄失敗：{e}") from e
+                raise RuntimeError(f"Remote transcription failed: {e}") from e
             except Exception as e:
                 # A local connection glitch: the job keeps running in the cloud (spawn
                 # survives disconnects), so retry a few times before giving up
                 failures += 1
-                self._logger.warning(f"讀取遠端工作狀態失敗（第 {failures} 次）：{e}")
+                self._logger.warning(f"Reading the remote job status failed (attempt {failures}): {e}")
                 if failures >= _MAX_POLL_FAILURES:
                     self._cancel_best_effort(handle)
                     raise RuntimeError(
-                        f"連續 {failures} 次讀不到遠端工作狀態，已放棄並取消：{e}"
+                        f"Could not read the remote job status {failures} times in a row; gave up and cancelled: {e}"
                     ) from e
             else:
                 failures = 0
@@ -535,7 +535,7 @@ class RemoteTranscriber(ASRModelBase):
                 self._report_remote_stage(job_id, report)
             if self._clock() >= deadline:
                 self._cancel_best_effort(handle)
-                raise RuntimeError(f"遠端轉錄逾時：超過本機總時限 {limit_sec:.0f} 秒，已取消")
+                raise RuntimeError(f"Remote transcription timed out: over the local deadline of {limit_sec:.0f} seconds; cancelled")
             self._sleep(self._poll_interval_sec)
 
     def _report_remote_stage(self, job_id, report) -> None:
@@ -544,7 +544,7 @@ class RemoteTranscriber(ASRModelBase):
                 lambda: self._backend.read_progress(job_id), self._progress_timeout_sec
             )
         except Exception as e:
-            self._logger.debug(f"讀取遠端進度失敗（不影響轉錄）：{e}")
+            self._logger.debug(f"Reading remote progress failed (transcription continues): {e}")
             return
         # An entry that is not a dict comes from an older container; skip it
         if isinstance(item, dict) and item.get("stage"):
@@ -557,13 +557,13 @@ class RemoteTranscriber(ASRModelBase):
             # Still no answer: leave it to the late callback, which cancels the handle as
             # soon as it arrives if the process is still alive
             spawn_call.on_late_result(self._cancel_best_effort)
-            self._logger.warning(f"提交途中中斷，等不到提交結果：{e}")
+            self._logger.warning(f"Interrupted during submission; the submission result did not arrive: {e}")
             return
         except BaseException as e:
             # E.g. Ctrl-C pressed again: stop waiting, but still cancel the handle if it
             # arrives late
             spawn_call.on_late_result(self._cancel_best_effort)
-            self._logger.warning(f"提交途中中斷，無法確認雲端是否已接受工作：{e!r}")
+            self._logger.warning(f"Interrupted during submission; cannot tell whether the cloud accepted the job: {e!r}")
             return
         self._cancel_best_effort(handle)
 
@@ -572,15 +572,15 @@ class RemoteTranscriber(ASRModelBase):
             self._sdk(handle.cancel)
         except Exception as e:
             self._logger.error(
-                f"取消遠端工作失敗，請到 Modal 儀表板手動停止（call id：{handle.call_id}）：{e}"
+                f"Cancelling the remote job failed; stop it by hand on the Modal dashboard (call id: {handle.call_id}): {e}"
             )
 
     def _result_from_payload(self, payload) -> TranscriptResult:
         try:
             segments = segments_from_json(payload["segments"])
         except (KeyError, TypeError, ValueError) as e:
-            raise RuntimeError(f"遠端回傳格式不符：{e!r}") from e
+            raise RuntimeError(f"The remote result has the wrong format: {e!r}") from e
         gpu = payload.get("gpu")
         if gpu:
-            self._logger.info(f"遠端轉錄使用 GPU：{gpu}")
+            self._logger.info(f"Remote transcription used GPU: {gpu}")
         return result_from_segments(segments, self._config)

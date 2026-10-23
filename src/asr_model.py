@@ -35,6 +35,6 @@ def load_model(config: AppConfig) -> ASRModelBase:
         return RemoteTranscriber(config)
 
     raise ValueError(
-        f"不支援的 ASR 引擎：{engine}，"
-        f"請選擇 {' / '.join(repr(e) for e in (CONTAINER_ENGINE, *SUPPORTED_ENGINES))}"
+        f"Unsupported ASR engine: {engine}; "
+        f"choose {' / '.join(repr(e) for e in (CONTAINER_ENGINE, *SUPPORTED_ENGINES))}"
     )

@@ -39,7 +39,7 @@ def _apply_settings(config, settings: dict) -> None:
     """
     for key, value in settings.items():
         if key not in PIPELINE_SETTING_KEYS:
-            _logger().warning(f"忽略不在管線參數清單內的設定：{key}")
+            _logger().warning(f"Ignoring a setting not on the pipeline settings list: {key}")
             continue
         setattr(config, key, value)
 
@@ -94,7 +94,7 @@ class GpuSnapshotSampler:
         try:
             csv_text = self._query()
         except Exception as e:
-            _logger().warning(f"GPU 快照查詢失敗（不影響轉錄）：{e}")
+            _logger().warning(f"GPU snapshot query failed (transcription continues): {e}")
             return
         payload = {"csv": csv_text, "at": self._wall_clock()}
         # The /status RAM must come from this container too; if it cannot be read, send
@@ -104,7 +104,7 @@ class GpuSnapshotSampler:
             if ram_used_mb is not None:
                 payload["ram_used_mb"] = int(ram_used_mb)
         except Exception as e:
-            _logger().warning(f"讀取容器記憶體失敗（不影響轉錄）：{e}")
+            _logger().warning(f"Reading the container's memory failed (transcription continues): {e}")
         # The Dict keeps only the latest sample; the log keeps them all, so peaks per
         # stage can be read off by time afterwards
         _logger().info(
@@ -113,7 +113,7 @@ class GpuSnapshotSampler:
         try:
             self._sink(self._key, payload)
         except Exception as e:
-            _logger().warning(f"GPU 快照寫入失敗（不影響轉錄）：{e}")
+            _logger().warning(f"Writing the GPU snapshot failed (transcription continues): {e}")
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -187,4 +187,4 @@ def run_job(
         try:
             cache_volume.commit()
         except Exception as e:
-            _logger().warning(f"編譯快取 Volume commit 失敗（不影響結果）：{e}")
+            _logger().warning(f"Committing the compile cache Volume failed (the result is not affected): {e}")

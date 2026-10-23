@@ -273,7 +273,7 @@ def test_transcribe_long_halves_window_on_oom_and_continues(monkeypatch):
     assert calls[0] > 100  # 第一次用 200 秒窗 OOM
     assert all(d <= 100 + 1e-6 for d in calls[1:])  # 之後全部 ≤ 100 秒
     assert result and all(s.speaker == "Speaker 1" for s in result)
-    assert any("縮小為 100s" in w for w in model._logger.warnings)
+    assert any("shrinking to 100s" in w for w in model._logger.warnings)
 
 
 def test_transcribe_long_gives_up_at_minimum_window(monkeypatch):
@@ -284,7 +284,7 @@ def test_transcribe_long_gives_up_at_minimum_window(monkeypatch):
         raise MossWindowTooLarge("oom")
 
     model._transcribe_window = always_oom
-    with pytest.raises(RuntimeError, match="下限"):
+    with pytest.raises(RuntimeError, match="minimum"):
         model.transcribe_long("dummy.wav")
 
 

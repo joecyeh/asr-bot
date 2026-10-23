@@ -43,19 +43,19 @@ def load_separation_model(name: str):
     for candidate in (name, "htdemucs_ft", "htdemucs"):
         try:
             model = get_model(candidate)
-            print(f"[vocal_separate] 模型：{candidate}", file=sys.stderr, flush=True)
+            print(f"[vocal_separate] model: {candidate}", file=sys.stderr, flush=True)
             return model
         except Exception as e:
             print(
-                f"[vocal_separate] 載入 {candidate} 失敗：{e}",
+                f"[vocal_separate] loading {candidate} failed: {e}",
                 file=sys.stderr, flush=True,
             )
-    raise RuntimeError("所有 Demucs 模型皆載入失敗")
+    raise RuntimeError("Every Demucs model failed to load")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--wav", required=True, help="44.1kHz stereo 高品質 WAV")
+    parser.add_argument("--wav", required=True, help="44.1kHz stereo high-quality WAV")
     parser.add_argument("--out-mix", required=True)
     parser.add_argument("--out-original", required=True)
     parser.add_argument("--model", default="04573f0d")
@@ -140,7 +140,7 @@ def main() -> None:
         orig_parts.append(original)
 
         print(
-            f"[vocal_separate] chunk {n_chunk}（{pos / in_sr:.0f}s / {total_frames / in_sr:.0f}s）",
+            f"[vocal_separate] chunk {n_chunk} ({pos / in_sr:.0f}s / {total_frames / in_sr:.0f}s)",
             file=sys.stderr, flush=True,
         )
         pos += chunk_frames

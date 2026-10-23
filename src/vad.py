@@ -65,7 +65,7 @@ def detect_speech_segments(
     Returns:
         list[SpeechSegment]: The speech segments.
     """
-    logger.info(f"正在執行 VAD 語音偵測：{wav_path}")
+    logger.info(f"Running VAD speech detection: {wav_path}")
 
     # Load the audio
     waveform, sample_rate = torchaudio.load(wav_path)
@@ -104,7 +104,7 @@ def detect_speech_segments(
     )
 
     if not timestamps:
-        logger.warning("VAD 未偵測到任何語音段落")
+        logger.warning("VAD found no speech segments")
         return []
 
     # Convert to seconds
@@ -126,9 +126,9 @@ def detect_speech_segments(
     total_audio = waveform.shape[0] / sample_rate
 
     logger.info(
-        f"VAD 偵測完成：{len(merged)} 個語音段落，"
-        f"語音 {total_speech:.1f}s / 總長 {total_audio:.1f}s "
-        f"（跳過 {total_audio - total_speech:.1f}s 靜音）"
+        f"VAD done: {len(merged)} speech segment(s), "
+        f"speech {total_speech:.1f}s / total {total_audio:.1f}s "
+        f"(skipping {total_audio - total_speech:.1f}s of silence)"
     )
 
     return merged

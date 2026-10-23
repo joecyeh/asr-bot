@@ -215,11 +215,11 @@ class MossModel(SidecarModel):
     def _check_prerequisites(self) -> None:
         cfg = self._config
         for path, desc in [
-            (cfg.moss_python, "MOSS_PYTHON（sidecar Python 直譯器）"),
-            (cfg.moss_model_dir, "MOSS_MODEL_DIR（模型權重）"),
+            (cfg.moss_python, "MOSS_PYTHON (sidecar Python interpreter)"),
+            (cfg.moss_model_dir, "MOSS_MODEL_DIR (model weights)"),
         ]:
             if not os.path.exists(path):
-                raise FileNotFoundError(f"{desc} 不存在：{path}")
+                raise FileNotFoundError(f"{desc} does not exist: {path}")
 
     def _sidecar_command(self) -> list[str]:
         cfg = self._config
@@ -235,8 +235,8 @@ class MossModel(SidecarModel):
 
     def _on_ready(self, info: dict) -> None:
         self._logger.info(
-            f"MOSS sidecar 就緒（device={info.get('device')}，"
-            f"attn={info.get('attn')}，decode={info.get('decode')}）✓"
+            f"MOSS sidecar ready (device={info.get('device')}, "
+            f"attn={info.get('attn')}, decode={info.get('decode')}) ✓"
         )
 
     def release_gpu(self) -> None:
@@ -254,7 +254,7 @@ class MossModel(SidecarModel):
             # Waits for any inference in progress to end, so the timeout is generous
             self._post_json("/release", {}, timeout=_RELEASE_TIMEOUT_SEC)
         except Exception as e:
-            self._logger.warning(f"MOSS /release 失敗，改為關閉 sidecar：{e}")
+            self._logger.warning(f"MOSS /release failed; closing the sidecar instead: {e}")
             self.close()
 
     def _make_http_error(self, code: int, body: dict, reason) -> RuntimeError:
@@ -287,7 +287,7 @@ class MossModel(SidecarModel):
                     except Exception as e:
                         # If it cannot be sent, let the window finish; the transcriber's
                         # checkpoint still stops it
-                        self._logger.warning(f"送出 /cancel 失敗：{e}")
+                        self._logger.warning(f"Sending /cancel failed: {e}")
                     return
 
         t = threading.Thread(target=watch, daemon=True, name="moss-cancel-watch")
@@ -338,7 +338,7 @@ class MossModel(SidecarModel):
             if not text:
                 continue
             if _is_hallucination_loop(text):
-                self._logger.warning(f"MOSS 段落疑似幻覺迴圈，已捨棄：{text[:30]}…")
+                self._logger.warning(f"Dropped a MOSS segment that looks like a hallucination loop: {text[:30]}…")
                 continue
             out.append(_LocalSegment(start + start_sec, end + start_sec, speaker, text))
         return out
@@ -377,13 +377,13 @@ class MossModel(SidecarModel):
                 merge_gap_sec=cfg.vad_merge_gap_sec,
                 max_segment_duration_sec=cfg.vad_max_segment_duration_sec,
             )
-            self._logger.info(f"MOSS VAD 耗時：{time.perf_counter() - vad_started:.2f}s")
+            self._logger.info(f"MOSS VAD took {time.perf_counter() - vad_started:.2f}s")
         _check_cancelled(cancel_event)
 
         window_sec = cfg.moss_window_sec
         windows = deque(plan_windows(speech, 0.0, total_sec, window_sec))
         if not windows:
-            self._logger.warning("VAD 未偵測到語音，跳過 MOSS 轉錄")
+            self._logger.warning("VAD found no speech; skipping MOSS transcription")
             return []
 
         result: list[ASRSegment] = []
@@ -394,37 +394,37 @@ class MossModel(SidecarModel):
             _check_cancelled(cancel_event)
             w_start, w_end = windows.popleft()
             k, n = done + 1, done + 1 + len(windows)
-            label = f"MOSS 視窗 {k}/{n}"
+            label = f"MOSS window {k}/{n}"
             self._logger.info(
-                f"正在轉錄 {label} "
-                f"({w_start:.1f}s - {w_end:.1f}s, 長度 {w_end - w_start:.1f}s)"
+                f"Transcribing {label} "
+                f"({w_start:.1f}s - {w_end:.1f}s, length {w_end - w_start:.1f}s)"
             )
             if on_progress is not None:
                 try:
-                    # Text users see avoids internal terms; the log keeps "MOSS 視窗"
+                    # Text users see avoids internal terms; the log keeps "MOSS window"
                     on_progress(f"語音辨識 第 {k}／{n} 段")
                 except Exception as e:
-                    self._logger.warning(f"進度回呼失敗（不影響轉錄）：{e}")
+                    self._logger.warning(f"Progress callback failed (transcription continues): {e}")
             try:
                 started = time.perf_counter()
                 local = self._transcribe_window(wav_path, w_start, w_end, cancel_event)
             except MossWindowTooLarge as e:
                 if window_sec / 2 < _MIN_WINDOW_SEC:
                     raise RuntimeError(
-                        f"MOSS 視窗已縮至下限 {window_sec:.0f}s 仍 CUDA OOM：{e}"
+                        f"MOSS window is at its {window_sec:.0f}s minimum and still hits CUDA OOM: {e}"
                     ) from e
                 window_sec /= 2
                 self._logger.warning(
-                    f"MOSS 視窗 CUDA OOM，縮小為 {window_sec:.0f}s 重排後續視窗"
-                    "（可調低 MOSS_WINDOW_SEC 避免重試）"
+                    f"MOSS window hit CUDA OOM; shrinking to {window_sec:.0f}s and planning the remaining windows again"
+                    " (lower MOSS_WINDOW_SEC to avoid the retry)"
                 )
                 windows = deque(plan_windows(speech, w_start, total_sec, window_sec))
                 continue
 
             elapsed = time.perf_counter() - started
             self._logger.info(
-                f"MOSS 視窗完成：耗時 {elapsed:.1f}s，"
-                f"RTF={elapsed / (w_end - w_start):.3f}（越低越快）"
+                f"MOSS window done in {elapsed:.1f}s, "
+                f"RTF={elapsed / (w_end - w_start):.3f} (lower is faster)"
             )
             cut = prev_end if prev_end is not None else -math.inf
             mapping, next_id = map_speakers(result, local, cut, next_id)

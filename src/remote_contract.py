@@ -71,18 +71,18 @@ def segments_from_json(items: list[dict]) -> list[ASRSegment]:
     would get the no-speech message instead of an error.
     """
     if not isinstance(items, list):
-        raise ValueError(f"segments 應為列表，收到 {type(items).__name__}")
+        raise ValueError(f"segments must be a list, got {type(items).__name__}")
     segments = []
     for item in items:
         if not isinstance(item, dict):
-            raise ValueError(f"段落應為 dict，收到 {type(item).__name__}")
+            raise ValueError(f"A segment must be a dict, got {type(item).__name__}")
         text, start, end, speaker = (
             item.get("text"), item.get("start"), item.get("end"), item.get("speaker")
         )
         if not isinstance(text, str) or not isinstance(speaker, str):
-            raise ValueError(f"段落的 text／speaker 應為字串：{item!r}")
+            raise ValueError(f"A segment's text / speaker must be strings: {item!r}")
         if not all(isinstance(t, (int, float)) and not isinstance(t, bool) for t in (start, end)):
-            raise ValueError(f"段落的 start／end 應為數字：{item!r}")
+            raise ValueError(f"A segment's start / end must be numbers: {item!r}")
         segments.append(
             ASRSegment(text=text, start_time=float(start), end_time=float(end), speaker=speaker)
         )
