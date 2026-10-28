@@ -74,6 +74,10 @@ def too_long(name: str, duration_sec: float, limit_sec: float) -> str:
     )
 
 
+def no_audio_track(name: str) -> str:
+    return f"{title_line('⚠️', '影片沒有可用的音軌', name)}\n找不到能處理的聲音，請確認影片有錄到聲音。"
+
+
 def too_large(size_mb: float, limit_mb: int, hint: str) -> str:
     return (
         f"{title_line('⚠️', '檔案太大')}（約 {size_mb:.0f} MB）\n"
@@ -81,8 +85,11 @@ def too_large(size_mb: float, limit_mb: int, hint: str) -> str:
     )
 
 
-UNSUPPORTED_FILE = f"{title_line('⚠️', '不支援這種檔案')}\n請傳音訊檔：m4a、mp3、ogg、flac、wav、opus、aac"
-UNKNOWN_FILE_TYPE = f"{title_line('⚠️', '認不出檔案類型')}\n請上傳音訊檔案。"
+UNSUPPORTED_FILE = (
+    f"{title_line('⚠️', '不支援這種檔案')}\n"
+    "請傳音檔（m4a、mp3、ogg、flac、wav、opus、aac）或影片（mov、mp4、m4v、mkv、webm…）"
+)
+UNKNOWN_FILE_TYPE = f"{title_line('⚠️', '認不出檔案類型')}\n請上傳音檔或影片。"
 # Also used in callback pop-ups (no HTML parsing), so no tags
 UNAUTHORIZED = "🚫 你沒有使用這個 Bot 的權限。"
 NOT_READY = "⏳ 系統還在啟動，請稍後再試。"
@@ -268,7 +275,7 @@ def render_summary(
 
 START_TEXT = (
     "👋 <b>嗨，我是語音轉文字機器人</b>\n\n"
-    "傳語音訊息或音檔給我，我會把逐字稿整理成 .txt 傳回來。\n\n"
+    "傳語音訊息、音檔或影片給我，我會把逐字稿整理成 .txt 傳回來。\n\n"
     "✨ <b>我會幫你</b>\n"
     "• 標註每一段的時間\n"
     "• 分出不同的說話者\n"
@@ -283,7 +290,7 @@ HELP_TEXT = (
     "📖 <b>使用說明</b>\n\n"
     "<b>怎麼傳</b>\n"
     "1️⃣ 按住 🎤 錄音，放開就送出\n"
-    "2️⃣ 或用 📎 上傳音檔（m4a、mp3、wav、ogg、flac、opus…）\n"
+    "2️⃣ 或用 📎 上傳音檔或影片（m4a、mp3、wav、ogg、mov、mp4…）\n"
     "3️⃣ 等處理完成，我會傳回逐字稿 .txt\n\n"
     "<b>指令</b>\n"
     "/status　目前檔案、排隊件數與 GPU 狀態\n"

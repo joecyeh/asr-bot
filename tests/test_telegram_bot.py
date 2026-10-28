@@ -1411,6 +1411,7 @@ def test_static_texts_have_no_internal_terms():
     ]
     texts = [tt.START_TEXT, tt.HELP_TEXT, *(desc for _, desc in tb.BOT_COMMANDS)]
     texts += tt.progress_plan(True) + gpu_texts
+    texts.append(tt.no_audio_track("x.mov").replace("x.mov", ""))
 
     for text in texts:
         for term in ("Modal", "雲端", "視窗", "modal"):
@@ -1768,7 +1769,7 @@ def test_start_help_and_command_menu_texts(monkeypatch):
 
     assert start.message.replies == [
         "👋 <b>嗨，我是語音轉文字機器人</b>\n\n"
-        "傳語音訊息或音檔給我，我會把逐字稿整理成 .txt 傳回來。\n\n"
+        "傳語音訊息、音檔或影片給我，我會把逐字稿整理成 .txt 傳回來。\n\n"
         "✨ <b>我會幫你</b>\n"
         "• 標註每一段的時間\n"
         "• 分出不同的說話者\n"
@@ -1782,7 +1783,7 @@ def test_start_help_and_command_menu_texts(monkeypatch):
         "📖 <b>使用說明</b>\n\n"
         "<b>怎麼傳</b>\n"
         "1️⃣ 按住 🎤 錄音，放開就送出\n"
-        "2️⃣ 或用 📎 上傳音檔（m4a、mp3、wav、ogg、flac、opus…）\n"
+        "2️⃣ 或用 📎 上傳音檔或影片（m4a、mp3、wav、ogg、mov、mp4…）\n"
         "3️⃣ 等處理完成，我會傳回逐字稿 .txt\n\n"
         "<b>指令</b>\n"
         "/status　目前檔案、排隊件數與 GPU 狀態\n"
@@ -1976,9 +1977,9 @@ def test_unsupported_and_unknown_documents(monkeypatch):
     asyncio.run(tb.handle_document(nameless, _fake_context()))
 
     assert pdf.message.replies == [
-        "⚠️ <b>不支援這種檔案</b>\n請傳音訊檔：m4a、mp3、ogg、flac、wav、opus、aac"
+        "⚠️ <b>不支援這種檔案</b>\n請傳音檔（m4a、mp3、ogg、flac、wav、opus、aac）或影片（mov、mp4、m4v、mkv、webm…）"
     ]
-    assert nameless.message.replies == ["⚠️ <b>認不出檔案類型</b>\n請上傳音訊檔案。"]
+    assert nameless.message.replies == ["⚠️ <b>認不出檔案類型</b>\n請上傳音檔或影片。"]
 
 
 def test_unauthorized_popup_is_plain_text(monkeypatch):

@@ -149,8 +149,10 @@ def test_rejections_before_download():
     assert lines[0] == "⚠️ <b>檔案太大</b>（約 2100 MB）"
     assert lines[1] == "超過目前 2000 MB 的下載上限。"
     assert lines[-1] == "💡 請改用 CLI 模式處理此檔案。"
-    assert tt.UNSUPPORTED_FILE == "⚠️ <b>不支援這種檔案</b>\n請傳音訊檔：m4a、mp3、ogg、flac、wav、opus、aac"
-    assert tt.UNKNOWN_FILE_TYPE == "⚠️ <b>認不出檔案類型</b>\n請上傳音訊檔案。"
+    assert tt.UNSUPPORTED_FILE == (
+        "⚠️ <b>不支援這種檔案</b>\n請傳音檔（m4a、mp3、ogg、flac、wav、opus、aac）或影片（mov、mp4、m4v、mkv、webm…）"
+    )
+    assert tt.UNKNOWN_FILE_TYPE == "⚠️ <b>認不出檔案類型</b>\n請上傳音檔或影片。"
     assert tt.UNAUTHORIZED == "🚫 你沒有使用這個 Bot 的權限。"
     assert tt.NOT_READY == "⏳ 系統還在啟動，請稍後再試。"
 
@@ -203,8 +205,24 @@ def test_dynamic_names_are_escaped():
         assert "a&lt;b&gt;&amp;c.m4a" in text and evil not in text
 
 
+def test_no_audio_track_text():
+    assert tt.no_audio_track("IMG_9269.mov") == (
+        "⚠️ <b>影片沒有可用的音軌</b>　IMG_9269.mov\n找不到能處理的聲音，請確認影片有錄到聲音。"
+    )
+
+
+def test_no_audio_track_escapes_the_file_name():
+    text = tt.no_audio_track("a<b>&c.mov")
+    assert "a&lt;b&gt;&amp;c.mov" in text
+    assert "a<b>&c.mov" not in text
+    bare = text.replace("<b>", "").replace("</b>", "")
+    for entity in ("&lt;", "&gt;", "&amp;"):
+        bare = bare.replace(entity, "")
+    assert not any(ch in bare for ch in "<>&"), text
+
+
 def test_static_texts_have_no_html_special_chars():
-    static = [tt.START_TEXT, tt.HELP_TEXT]
+    static = [tt.START_TEXT, tt.HELP_TEXT, tt.no_audio_track("x.mov").replace("x.mov", "")]
     static += [desc for _, desc in tt.BOT_COMMANDS]
     for text in static:
         bare = text.replace("<b>", "").replace("</b>", "")
