@@ -4,7 +4,7 @@
 .env
 
 # ============================================
-# Audio files (personal recordings)
+# Audio and video files (personal recordings)
 # ============================================
 # The whole folder of personal recordings and test audio stays out of version
 # control (this also covers transcripts and intermediate files the extension
@@ -18,6 +18,31 @@ data/
 *.opus
 *.aac
 *.wma
+# Phones and cameras often name videos in upper case (IMG_0001.MOV, 00001.MTS)
+*.mov
+*.mp4
+*.m4v
+*.3gp
+*.webm
+*.mkv
+*.mts
+*.m2ts
+*.avi
+*.wmv
+*.mpg
+*.mpeg
+*.MOV
+*.MP4
+*.M4V
+*.3GP
+*.WEBM
+*.MKV
+*.MTS
+*.M2TS
+*.AVI
+*.WMV
+*.MPG
+*.MPEG
 
 # ============================================
 # Transcript output
