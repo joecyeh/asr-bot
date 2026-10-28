@@ -8,9 +8,11 @@ Two modes:
 
 import argparse
 import os
+import shutil
 import sys
+import tempfile
 
-from src.audio_utils import cleanup_stale_temp_files
+from src.audio_utils import NoAudioTrackError, cleanup_stale_temp_files, extract_audio_track, is_video_file
 from src.config import load_config
 from src.logger import get_logger, write_console_text
 from src.asr_model import load_model
@@ -50,7 +52,7 @@ def _cleanup_stale_cli_tmp(out_dir: str, max_age_hours: float = 24.0) -> None:
 
 
 def run_cli(args):
-    """CLI mode: transcribe the audio file directly."""
+    """CLI mode: transcribe the audio or video file directly."""
     config = load_config()
     logger = get_logger("cli", config.log_level)
 
@@ -58,7 +60,7 @@ def run_cli(args):
     # bot running at the same time is still processing are not deleted)
     cleanup_stale_temp_files()
 
-    logger.info(f"Input audio: {args.input}")
+    logger.info(f"Input file: {args.input}")
 
     # Check the input and output paths before transcribing, so a long recording does
     # not finish only to find the output cannot be written
@@ -77,13 +79,30 @@ def run_cli(args):
         # Atomic-write temp files left in the output directory when the CLI was killed
         _cleanup_stale_cli_tmp(output_dir)
 
-    # Load the model
-    logger.info(f"ASR engine: {config.asr_engine}")
-    logger.info("Setting up the remote engine and checking the GPU container deployment...")
-    model = load_model(config)
+    # A video's audio track is extracted before connecting to the remote side, so a
+    # silent video fails fast. asrcli_ is outside the bot's asr_* sweep, so a bot
+    # starting on the same host never deletes the track while it uploads
+    source, track_dir = args.input, None
+    try:
+        if is_video_file(args.input):
+            track_dir = tempfile.mkdtemp(prefix="asrcli_")
+            try:
+                source = extract_audio_track(args.input, output_dir=track_dir)
+            except NoAudioTrackError as e:
+                logger.error(f"No usable audio track in the video ({e}): {args.input}")
+                sys.exit(1)
 
-    # Transcribe
-    result = transcribe_file(model, args.input, config)
+        # Load the model
+        logger.info(f"ASR engine: {config.asr_engine}")
+        logger.info("Setting up the remote engine and checking the GPU container deployment...")
+        model = load_model(config)
+
+        # Transcribe
+        result = transcribe_file(model, source, config)
+    finally:
+        # The track is only needed for the transcription; Ctrl-C lands here too
+        if track_dir:
+            shutil.rmtree(track_dir, ignore_errors=True)
 
     if not result.text.strip() and not (result.formatted_text or "").strip():
         logger.warning("No speech detected")
@@ -96,8 +115,6 @@ def run_cli(args):
     # so a failure or kill mid-write leaves no half transcript that looks complete,
     # and an existing file is not emptied
     if args.output:
-        import tempfile
-
         tmp_out = None
         tmp_dir = None
         try:
@@ -180,6 +197,9 @@ Examples:
   # CLI mode: transcribe an audio file and save it to a file
   python3 main.py --input meeting.m4a --output transcript.txt
 
+  # CLI mode: transcribe a video (its audio track is extracted locally first)
+  python3 main.py --input IMG_0001.mov
+
   # Telegram Bot mode (set TELEGRAM_BOT_TOKEN in .env first)
   python3 main.py -b
         """,
@@ -189,7 +209,7 @@ Examples:
     group.add_argument(
         "--input", "-i",
         type=str,
-        help="Input audio file path (m4a/mp3/ogg/wav/flac, etc.)",
+        help="Input audio or video file path (m4a/mp3/ogg/wav/flac, mov/mp4, etc.)",
     )
     group.add_argument(
         "--bot", "-b",
