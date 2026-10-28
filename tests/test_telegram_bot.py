@@ -1585,6 +1585,7 @@ def test_application_stop_cancels_every_job_before_waiting_for_handlers(monkeypa
     """PTB's stop() waits for running handlers to end on their own (no cancel); cancelling must come before that."""
     from telegram.ext import Application
 
+    monkeypatch.setattr(tb, "cleanup_stale_temp_files", lambda **k: None)
     app = tb.create_bot(model=object(), config=AppConfig(telegram_bot_token="123:abc"))
     running = tb._QueuedTranscription(display_name="running.m4a")
     waiting = tb._QueuedTranscription(display_name="waiting.m4a")
@@ -1605,6 +1606,7 @@ def test_audio_arriving_after_shutdown_began_is_cancelled(monkeypatch):
     """During shutdown the framework still handles messages already in update_queue; those new jobs must be marked cancelled at once."""
     from telegram.ext import Application
 
+    monkeypatch.setattr(tb, "cleanup_stale_temp_files", lambda **k: None)
     app = tb.create_bot(model=object(), config=AppConfig(telegram_bot_token="123:abc"))
     monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
     seen = {}
@@ -1767,7 +1769,9 @@ def test_create_bot_registers_no_model_handlers(monkeypatch):
     )
 
 
-def test_create_bot_sends_html_by_default():
+def test_create_bot_sends_html_by_default(monkeypatch):
+    # The startup sweep runs with 0 hours: without the stub it would clear the dev machine's /tmp
+    monkeypatch.setattr(tb, "cleanup_stale_temp_files", lambda **k: None)
     app = tb.create_bot(model=object(), config=AppConfig(telegram_bot_token="123:abc"))
     assert app.bot.defaults.parse_mode == "HTML"
 
@@ -2602,3 +2606,88 @@ def test_video_without_audio_track_lets_the_next_file_run(monkeypatch, tmp_path)
 
     asyncio.run(scenario())
 
+
+# --- video-input: sweeping this bot's media folders in the shared directory ---
+
+
+def _aged(path, hours_ago):
+    import time
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x")
+    t = time.time() - hours_ago * 3600
+    os.utime(path, (t, t))
+    return path
+
+
+def _shared_tree(tmp_path):
+    """Two bots' folders under the shared directory: old files everywhere, plus one new file in documents/."""
+    own = tmp_path / "123:own"
+    return {
+        "voice": _aged(own / "voice" / "a.oga", 25),
+        "music": _aged(own / "music" / "f.m4a", 25),
+        "videos": _aged(own / "videos" / "b.mov", 25),
+        "old_document": _aged(own / "documents" / "g.m4a", 25),
+        "temp": _aged(own / "temp" / "c.part", 25),
+        "binlog": _aged(own / "td.binlog", 25),
+        "documents": _aged(own / "documents" / "d.m4a", 1),
+        "other_bot": _aged(tmp_path / "456:other" / "videos" / "e.mov", 25),
+        "server_binlog": _aged(tmp_path / "tqueue.binlog", 25),
+    }
+
+
+def test_cleanup_stale_shared_files_removes_only_this_bots_old_media_files(tmp_path):
+    tree = _shared_tree(tmp_path)
+    tb.cleanup_stale_shared_files(str(tmp_path), "123:own", 24)
+    assert {k for k, p in tree.items() if not p.exists()} == {"voice", "music", "videos", "old_document"}
+    for sub in ("voice", "music", "videos", "temp", "documents"):
+        assert (tmp_path / "123:own" / sub).is_dir()
+
+
+def test_create_bot_sweeps_the_shared_dir_at_startup_with_0_hours_only_when_configured(monkeypatch, tmp_path):
+    monkeypatch.setattr(tb, "cleanup_stale_temp_files", lambda **k: None)
+    monkeypatch.setattr(tb, "_config", None)  # create_bot sets it; restored after the test
+    fresh = _aged(tmp_path / _TOKEN / "videos" / "new.mov", 0)
+    tb.create_bot(model=object(), config=AppConfig(telegram_bot_token=_TOKEN, telegram_local_dir=str(tmp_path)))
+    assert not fresh.exists()
+
+    calls = []
+    monkeypatch.setattr(tb, "cleanup_stale_shared_files", lambda *a: calls.append(a))
+    tb.create_bot(model=object(), config=AppConfig(telegram_bot_token=_TOKEN, telegram_local_dir=""))
+    assert calls == []
+
+
+def test_daily_cleanup_sweeps_the_shared_dir_with_24_hours(monkeypatch, tmp_path):
+    order = []
+
+    class _Model:
+        def cleanup_stale_uploads(self, hours):
+            order.append(("remote", hours))
+
+    monkeypatch.setattr(tb, "_model", _Model())
+    monkeypatch.setattr(tb, "_config", AppConfig(telegram_bot_token=_TOKEN, telegram_local_dir=str(tmp_path)))
+    monkeypatch.setattr(tb, "cleanup_stale_temp_files", lambda hours: order.append(("local", hours)))
+    monkeypatch.setattr(tb, "cleanup_stale_shared_files", lambda *a: order.append(("shared", *a)))
+
+    tb._daily_cleanup_once()
+
+    assert order == [("local", 24.0), ("shared", str(tmp_path), _TOKEN, 24.0), ("remote", 24.0)]
+
+
+def test_cleanup_stale_shared_files_tolerates_missing_dirs_and_remove_errors(monkeypatch, tmp_path, bot_log):
+    monkeypatch.setattr(tb, "_config", AppConfig(telegram_bot_token=_TOKEN, telegram_local_dir=str(tmp_path)))
+    tb.cleanup_stale_shared_files(str(tmp_path / "missing"), _TOKEN, 0)
+    tb.cleanup_stale_shared_files(str(tmp_path), _TOKEN, 0)  # no <token> folder yet
+
+    old = _aged(tmp_path / _TOKEN / "videos" / "old.mov", 25)
+
+    def failing_remove(path):
+        raise OSError(errno.EPERM, "Operation not permitted", path)  # str() carries the path
+
+    monkeypatch.setattr(tb.os, "remove", failing_remove)
+    tb.cleanup_stale_shared_files(str(tmp_path), _TOKEN, 0)
+
+    assert old.exists()
+    assert any(r.levelno == logging.WARNING for r in bot_log.records)
+    assert "<token>/videos/" in bot_log.text
+    assert "TESTTOKENxyz" not in bot_log.text

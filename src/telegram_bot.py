@@ -975,15 +975,47 @@ async def handle_error(update, context) -> None:
     )
 
 
+# Media subdirectories of this bot's folder in the shared directory (tdlib file type
+# names); temp/ holds the server's downloads in progress and is never swept
+_SHARED_MEDIA_DIRS = ("voice", "music", "documents", "videos")
+
+
+def cleanup_stale_shared_files(local_dir: str, token: str, max_age_hours: float) -> None:
+    """
+    Delete leftover media files in this bot's own folder of the shared directory.
+
+    Each job deletes its original in finally; a crash or a forced shutdown leaves it
+    behind. Only <local_dir>/<token>/<media subdirectory>/* is swept: the folder is
+    named after this bot's token, so other bots' folders, temp/ and the binlogs are
+    never touched.
+    """
+    import glob
+    import time
+
+    cutoff = time.time() - max_age_hours * 3600
+    for sub in _SHARED_MEDIA_DIRS:
+        for path in glob.glob(os.path.join(local_dir, token, sub, "*")):
+            try:
+                if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
+                    os.remove(path)
+            except OSError as e:
+                _get_logger().warning(
+                    f"Failed to clean up a leftover file in the shared directory: {_redact_token(path)} "
+                    f"({_redact_token(str(e))})"
+                )
+
+
 def _daily_cleanup_once() -> None:
     """
-    Clean up leftovers older than 24 hours once: local temp files and the remote
-    engine's leftover uploads.
+    Clean up leftovers older than 24 hours once: local temp files, this bot's media
+    files in the shared directory and the remote engine's leftover uploads.
 
     When the bot runs for months without a restart, cloud uploads left by jobs killed
     midway are reclaimed only here.
     """
     cleanup_stale_temp_files(24.0)
+    if _config and _config.telegram_local_dir:
+        cleanup_stale_shared_files(_config.telegram_local_dir, _config.telegram_bot_token, 24.0)
     sweep = getattr(_model, "cleanup_stale_uploads", None)
     if sweep is None:
         return
@@ -1055,6 +1087,10 @@ def create_bot(model, config: AppConfig) -> Application:
     # crash and an automatic restart within seconds they are still new, a 24-hour
     # threshold would miss them all, and months of uptime would give no other chance
     cleanup_stale_temp_files(max_age_hours=0.0)
+    # Same for this bot's media files in the shared directory: no job of this process
+    # has started yet, so every one there is left from the previous run
+    if config.telegram_local_dir:
+        cleanup_stale_shared_files(config.telegram_local_dir, config.telegram_bot_token, 0.0)
 
     async def _register_commands(application: Application) -> None:
         """Register the Telegram command menu at startup (the suggestions shown when the user types /)."""
