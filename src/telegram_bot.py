@@ -61,6 +61,15 @@ def _max_file_mb() -> int:
 _CONTAINER_API_DIR = "/var/lib/telegram-bot-api"
 
 
+def _redact_token(text: str) -> str:
+    """
+    Replace the bot token with <token>: the shared directory's per-bot folder is named
+    after the token, so every shared path must go through this before a log or an exception.
+    """
+    token = _config.telegram_bot_token if _config else ""
+    return text.replace(token, "<token>") if token else text
+
+
 def _resolve_local_file_path(file_path: str | None) -> str | None:
     """
     Self-hosted local mode: getFile returns an absolute path inside the container;
@@ -84,7 +93,7 @@ def _resolve_local_file_path(file_path: str | None) -> str | None:
     host_path = _config.telegram_local_dir + container_path[len(_CONTAINER_API_DIR):]
     if not os.path.isfile(host_path):
         raise FileNotFoundError(
-            f"Self-hosted local mode file mapping failed: {host_path} does not exist. "
+            f"Self-hosted local mode file mapping failed: {_redact_token(host_path)} does not exist. "
             "Check that the docker-compose mount directory matches TELEGRAM_LOCAL_DIR in .env."
         )
     return host_path
@@ -818,7 +827,10 @@ async def _process_audio(
             except FileNotFoundError:
                 pass
             except OSError as e:
-                logger.warning(f"Failed to clean up the audio in the shared directory: {shared_src} ({e})")
+                logger.warning(
+                    f"Failed to clean up the audio in the shared directory: {_redact_token(shared_src)} "
+                    f"({_redact_token(str(e))})"
+                )
         # Delete the temp files
         paths_to_clean = [p for p in [temp_input, temp_output] if p]
         if paths_to_clean:

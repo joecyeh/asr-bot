@@ -1,4 +1,6 @@
 import asyncio
+import errno
+import logging
 import re
 import os
 import sys
@@ -27,10 +29,33 @@ def _no_invalid_html_sent():
     assert not _html_violations, _html_violations
 
 
+# A distinctive fake bot token: the shared directory's folder name is the token, so
+# leak checks grep the logs for it
+_TOKEN = "123456:TESTTOKENxyz"
+
+
+@pytest.fixture
+def bot_log(caplog):
+    """Project loggers do not propagate, so hand caplog's handler to the bot and audio loggers.
+
+    Propagation is switched off here too: when no earlier test has set the loggers up, they
+    still propagate and caplog would get every record twice.
+    """
+    loggers = [logging.getLogger(name) for name in ("src.telegram_bot", "src.audio_utils")]
+    saved = [logger.propagate for logger in loggers]
+    for logger in loggers:
+        logger.addHandler(caplog.handler)
+        logger.propagate = False
+    yield caplog
+    for logger, propagate in zip(loggers, saved):
+        logger.removeHandler(caplog.handler)
+        logger.propagate = propagate
+
+
 def test_resolve_local_file_path_translates_container_prefix(monkeypatch, tmp_path):
     shared = tmp_path / "tgapi"
-    (shared / "token" / "documents").mkdir(parents=True)
-    f = shared / "token" / "documents" / "file_1.m4a"
+    (shared / _TOKEN / "documents").mkdir(parents=True)
+    f = shared / _TOKEN / "documents" / "file_1.m4a"
     f.write_bytes(b"audio")
 
     config = AppConfig()
@@ -38,15 +63,15 @@ def test_resolve_local_file_path_translates_container_prefix(monkeypatch, tmp_pa
     monkeypatch.setattr(tb, "_config", config)
 
     got = tb._resolve_local_file_path(
-        "/var/lib/telegram-bot-api/token/documents/file_1.m4a"
+        f"/var/lib/telegram-bot-api/{_TOKEN}/documents/file_1.m4a"
     )
     assert got == str(f)
 
     # PTB get_file() wraps an absolute path missing on the host into a full URL; that
     # must resolve too
     wrapped = (
-        "http://localhost:8081/file/bottoken:AAA"
-        "//var/lib/telegram-bot-api/token/documents/file_1.m4a"
+        f"http://localhost:8081/file/bot{_TOKEN}"
+        f"//var/lib/telegram-bot-api/{_TOKEN}/documents/file_1.m4a"
     )
     assert tb._resolve_local_file_path(wrapped) == str(f)
 
@@ -60,7 +85,17 @@ def test_resolve_local_file_path_raises_when_mapping_broken(monkeypatch, tmp_pat
     monkeypatch.setattr(tb, "_config", config)
 
     with pytest.raises(FileNotFoundError):
-        tb._resolve_local_file_path("/var/lib/telegram-bot-api/token/documents/nope.m4a")
+        tb._resolve_local_file_path(f"/var/lib/telegram-bot-api/{_TOKEN}/documents/nope.m4a")
+
+
+def test_resolve_local_file_path_error_does_not_leak_the_token(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        tb, "_config", AppConfig(telegram_bot_token=_TOKEN, telegram_local_dir=str(tmp_path))
+    )
+    with pytest.raises(FileNotFoundError) as exc:
+        tb._resolve_local_file_path(f"/var/lib/telegram-bot-api/{_TOKEN}/documents/nope.m4a")
+    assert "<token>/documents/nope.m4a" in str(exc.value)
+    assert "TESTTOKENxyz" not in str(exc.value)
 
 
 def test_resolve_local_file_path_ignores_non_container_paths(monkeypatch, tmp_path):
@@ -77,7 +112,7 @@ def test_resolve_local_file_path_ignores_non_container_paths(monkeypatch, tmp_pa
 def test_resolve_local_file_path_none_without_local_dir(monkeypatch):
     config = AppConfig()
     monkeypatch.setattr(tb, "_config", config)
-    assert tb._resolve_local_file_path("/var/lib/telegram-bot-api/x/y.m4a") is None
+    assert tb._resolve_local_file_path(f"/var/lib/telegram-bot-api/{_TOKEN}/y.m4a") is None
 
 
 def test_cleanup_stale_temp_files(monkeypatch, tmp_path):
@@ -1084,14 +1119,34 @@ class _RemoteModel:
         raise AssertionError("bot 經 transcribe_file 分派，不直接呼叫")
 
 
+def _local_config(tmp_path, **kwargs):
+    """Self-hosted local mode with the fake token; the shared directory is tmp_path."""
+    return AppConfig(
+        telegram_bot_token=_TOKEN, telegram_local_dir=str(tmp_path),
+        telegram_api_base_url="http://localhost:8081", **kwargs,
+    )
+
+
 def _run_audio(
     monkeypatch, model, fake_transcribe, after=None, message=None, config=None,
-    file_name="a.m4a", probe=True,
+    file_name="a.m4a", probe=True, tmp_path=None, local_path=None,
 ):
-    """Run _process_audio once on a real worker thread and return the stand-in user message."""
+    """
+    Run _process_audio once on a real worker thread and return the stand-in user message.
+
+    local_path (e.g. "music/file_3.m4a", needs tmp_path): self-hosted local mode, the
+    file is written to tmp_path/<token>/<local_path> and getFile returns its container path.
+    """
+    container_path = None
+    if local_path:
+        config = config or _local_config(tmp_path)
+        shared = tmp_path / _TOKEN / local_path
+        shared.parent.mkdir(parents=True, exist_ok=True)
+        shared.write_bytes(b"media")
+        container_path = f"/var/lib/telegram-bot-api/{_TOKEN}/{local_path}"
 
     class _File:
-        file_path = None
+        file_path = container_path
 
         async def download_to_drive(self, path):
             with open(path, "wb") as f:
@@ -2044,3 +2099,28 @@ def test_html_validator_rejects_stray_brackets():
             _assert_telegram_html(bad)
 
 
+
+
+def _ok_transcribe(model, path, config, cancel_event=None, on_progress=None):
+    from src.transcriber import TranscriptResult
+
+    return TranscriptResult(text="你好", formatted_text="你好", language="zh")
+
+
+def test_shared_file_cleanup_warning_does_not_leak_the_token(monkeypatch, tmp_path, bot_log):
+    shared = str(tmp_path / _TOKEN / "music" / "file_3.m4a")
+    real_remove = os.remove
+
+    def remove(path):
+        if path == shared:
+            raise OSError(errno.EBUSY, "Device or resource busy", path)  # str() carries the path
+        real_remove(path)
+
+    monkeypatch.setattr(tb.os, "remove", remove)
+    _run_audio(
+        monkeypatch, _RemoteModel(), _ok_transcribe, file_name="file_3.m4a",
+        tmp_path=tmp_path, local_path="music/file_3.m4a",
+    )
+    warnings = [r.getMessage() for r in bot_log.records if r.levelno == logging.WARNING]
+    assert any("<token>/" in w for w in warnings), warnings
+    assert "TESTTOKENxyz" not in bot_log.text
