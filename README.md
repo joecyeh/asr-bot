@@ -146,8 +146,10 @@ uv pip install --python .venv/bin/python -r requirements.txt
 ```
 
 The image holds the MOSS environment (Python 3.12, torch 2.8.0, transformers
-5.16.1, prebuilt flash-attn 2.8.3) and the Demucs environment (Python 3.11,
-torch 2.8.0, Demucs 4.1.0).
+5.16.1, prebuilt flash-attn 2.8.3), the Demucs environment (Python 3.11,
+torch 2.8.0, Demucs 4.1.0), and a static FFmpeg 8.1 build (BtbN) for
+converting audio; the apt FFmpeg 5.1 package stays only for the libraries
+torchaudio loads.
 
 ### 3. Configuration
 
