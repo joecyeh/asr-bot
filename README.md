@@ -7,8 +7,9 @@ quiet voices, noisy backgrounds, and long recordings. Every file is transcribed
 on a [Modal](https://modal.com) cloud GPU by **MOSS-Transcribe-Diarize**,
 which writes the text and labels the speakers in a single pass. Optional
 **Demucs-based vocal enhancement** and **Silero VAD** run in the same GPU
-container. The host only runs the Telegram Bot or the command line: it uploads
-the audio, follows the progress and formats the transcript, so it needs no GPU.
+container. The host only runs the Telegram Bot or the command line: it takes
+audio or video files (extracting a video's audio track locally), uploads the
+audio, follows the progress and formats the transcript, so it needs no GPU.
 
 > The earlier multi-engine implementation (several local engines, separate
 > speaker labelling, `/model` switching) is available at git tag
@@ -27,7 +28,7 @@ the audio, follows the progress and formats the transcript, so it needs no GPU.
 - **Vocal enhancement (optional)**: Demucs estimates the vocal stem, then mixes it with the original signal (80% vocals + 20% original by default) to reduce separation artifacts
 - **VAD pre-processing**: Silero VAD finds speech once, and MOSS windows the file at its silences
 - **Robustness**: repetitive-hallucination filtering, falling back to the original audio when vocal enhancement removes most of the speech, retrying a window that runs out of GPU memory at half the size, and lifecycle-based temporary-file cleanup
-- **Telegram Bot**: optional self-hosted Bot API, user whitelist, FIFO processing queue, a progress list of the steps, `/status` with the current step and the GPU container, and transcript delivery as `.txt` files with duration and processing-time statistics
+- **Telegram Bot**: audio and video input (including iPhone .mov), optional self-hosted Bot API, user whitelist, FIFO processing queue, a progress list of the steps, `/status` with the current step and the GPU container, and transcript delivery as `.txt` files with duration and processing-time statistics
 
 ---
 
@@ -65,12 +66,13 @@ The measuring tool, `scripts/benchmark_engines.py`, is in the same tag.
 
 ## 🔄 Processing Pipeline
 
-Everything below runs in the GPU container; the bot only uploads the original
-file and polls for progress.
+Everything below runs in the GPU container; the bot only uploads the file and
+polls for progress. A video first has one audio track extracted locally (stream
+copy, no re-encoding), and only that track is uploaded.
 
 ```mermaid
 flowchart TD
-    Audio(["Audio file (m4a/mp3/ogg/...)"]) --> Wav["Convert to WAV"]
+    Audio(["Audio or video file (m4a/mp3/ogg/mov/mp4/...)"]) --> Wav["Convert to WAV"]
     Wav --> CheckSep{"Vocal enhancement enabled?"}
     CheckSep -- "yes" --> Demucs["Demucs: 80% vocals + 20% original (default)"]
     CheckSep -- "no" --> Vad
@@ -96,7 +98,8 @@ drops its caches but keeps its weights on the GPU.
 ## 📋 Requirements
 
 - A Linux or WSL2 host with `uv`, Git, and FFmpeg (the bot uses `ffprobe` to
-  read audio length); no GPU is needed
+  read audio length, and the bot and the CLI use `ffmpeg` to extract a video's
+  audio track); no GPU is needed
 - **Main environment**: Python 3.10 (torch is installed for the unit tests of
   the container-side modules)
 - A [Modal](https://modal.com) account with a payment method on file, for GPUs
@@ -166,6 +169,9 @@ Edit `.env` as needed:
 # CLI: transcribe an audio file (on the Modal GPU)
 .venv/bin/python main.py -i meeting.m4a -o transcript.txt
 
+# CLI: transcribe a video (its audio track is extracted locally and uploaded)
+.venv/bin/python main.py -i recording.mov
+
 # Telegram Bot on the host
 .venv/bin/python main.py --bot
 ```
@@ -189,7 +195,7 @@ time: their polling loops will compete for updates.
 
 | Option | Short | Description |
 |--------|-------|-------------|
-| `--input` | `-i` | Input audio file path |
+| `--input` | `-i` | Input audio or video file path |
 | `--output` | `-o` | Output transcript path; omit to print to the terminal |
 | `--bot` | `-b` | Start Telegram Bot mode |
 
@@ -221,10 +227,17 @@ Before switching from the cloud API to a local server, call `logOut` as
 described in the official documentation. After switching back, the cloud API
 has a 10-minute login wait.
 
+Videos (sent as a video or as a file) have their audio track extracted on the
+bot host before upload, so only a few MB go up (a 58-second, 30 MB iPhone video
+uploads 1.29 MB). In self-hosted mode the track is read straight from the
+original in the shared directory, without copying the whole video first; the
+original is deleted when the job ends.
+
 ### Running on Modal
 
-The bot receives files as usual, uploads the original audio to the GPU container
-and polls for the result; the steps above run there.
+The bot receives files as usual, uploads the original audio (for a video, the
+extracted audio track) to the GPU container and polls for the result; the steps
+above run there.
 
 - **GPU**: falls back in order L40S → A100-40GB → A10 when the preferred type
   is unavailable; at most 5 containers at once. The GPU actually used is logged.
@@ -257,7 +270,11 @@ and polls for the result; the steps above run there.
   "off (not billed)" depending on whether a container is still
   up; none of these states shows a RAM line.
 - **Cleanup**: uploads are deleted when a job ends; leftovers from a killed bot
-  are swept at startup and by the daily cleanup once older than 24 hours.
+  are swept at startup and by the daily cleanup once older than 24 hours. In
+  self-hosted mode the bot also sweeps the media subfolders (`voice`, `music`,
+  `documents`, `videos`) of its own folder in the shared directory: everything
+  at startup, and files older than 24 hours in the daily cleanup. Other bots'
+  folders, the server's in-progress `temp/` and the binlogs are left alone.
 
 ---
 
@@ -296,7 +313,7 @@ docstrings and logs are in English.
 │   ├── remote_pipeline.py      # Transcription body run inside the Modal container
 │   ├── remote_contract.py      # Names and data format shared by bot and cloud
 │   ├── vad.py                  # Silero VAD
-│   ├── audio_utils.py          # Conversion, enhancement, and cleanup
+│   ├── audio_utils.py          # Conversion, video audio extraction, enhancement, and cleanup
 │   ├── transcriber.py          # Unified transcription flow
 │   ├── config.py               # Configuration loading and validation
 │   ├── logger.py               # Logging

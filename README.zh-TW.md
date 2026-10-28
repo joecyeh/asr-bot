@@ -2,7 +2,7 @@
 
 [![lang-en](https://img.shields.io/badge/lang-en-lightgrey.svg)](README.md) [![lang-zh--TW](https://img.shields.io/badge/lang-zh--TW-red.svg)](README.zh-TW.md)
 
-針對台灣國語日常對話自架的語音轉文字工具，特別處理人聲偏小、背景吵雜與長錄音情境。每個檔案都在 [Modal](https://modal.com) 的雲端 GPU 上由 **MOSS-Transcribe-Diarize** 轉錄，一次同時產生文字與說話者。可選的 **Demucs 人聲增強**與 **Silero VAD** 也在同一個 GPU 容器內執行。本機只跑 Telegram Bot 或命令列：上傳音檔、追蹤進度、整理逐字稿，不需要 GPU。
+針對台灣國語日常對話自架的語音轉文字工具，特別處理人聲偏小、背景吵雜與長錄音情境。每個檔案都在 [Modal](https://modal.com) 的雲端 GPU 上由 **MOSS-Transcribe-Diarize** 轉錄，一次同時產生文字與說話者。可選的 **Demucs 人聲增強**與 **Silero VAD** 也在同一個 GPU 容器內執行。本機只跑 Telegram Bot 或命令列：收音檔或影片（影片先在本機抽出音軌）、上傳、追蹤進度、整理逐字稿，不需要 GPU。
 
 > 先前的多引擎版本（多個本機引擎、另外的語者標籤、`/model` 切換）保留於 git tag **`multi-engine-final`**。
 >
@@ -17,7 +17,7 @@
 - **人聲增強（可選）**：Demucs 估計 vocal stem，再與原音混合，以降低人聲分離造成的失真；預設為 80% vocals + 20% original
 - **VAD 前處理**：Silero VAD 只跑一次，MOSS 依其中的靜音切窗
 - **穩健性**：重複幻覺過濾、人聲增強把大部分語音濾掉時改用原音、視窗 GPU 記憶體不足時減半重試，以及依生命週期清除暫存檔
-- **Telegram Bot**：可選自架 Bot API、使用者白名單、FIFO 轉錄佇列、逐步顯示的進度清單、`/status` 顯示目前步驟與 GPU 容器狀態，以及附音檔時長與處理時間的 `.txt` 逐字稿
+- **Telegram Bot**：收音檔或影片（含 iPhone .mov）、可選自架 Bot API、使用者白名單、FIFO 轉錄佇列、逐步顯示的進度清單、`/status` 顯示目前步驟與 GPU 容器狀態，以及附音檔時長與處理時間的 `.txt` 逐字稿
 
 ---
 
@@ -47,11 +47,11 @@ pyannote 語者標籤的效果不好，Breeze-ASR-26 則慢、也沒有公開的
 
 ## 🔄 處理流程
 
-以下全部在 GPU 容器內執行；bot 只上傳原始檔並輪詢進度。
+以下全部在 GPU 容器內執行；bot 只上傳檔案並輪詢進度。影片先在本機抽出一條音軌（串流複製、不重新編碼），只上傳那條音軌。
 
 ```mermaid
 flowchart TD
-    Audio(["音訊檔案（m4a/mp3/ogg/...）"]) --> Wav["轉換為 WAV"]
+    Audio(["音訊或影片檔案（m4a/mp3/ogg/mov/mp4/...）"]) --> Wav["轉換為 WAV"]
     Wav --> CheckSep{"啟用人聲增強？"}
     CheckSep -- "是" --> Demucs["Demucs：預設 80% vocals + 20% original"]
     CheckSep -- "否" --> Vad
@@ -72,7 +72,7 @@ MOSS 把整檔切成不超過 `MOSS_WINDOW_SEC`（預設 600 秒）的視窗。�
 
 ## 📋 系統需求
 
-- Linux 或 WSL2 主機，裝有 `uv`、Git 與 FFmpeg（bot 用 `ffprobe` 讀音檔長度）；不需要 GPU
+- Linux 或 WSL2 主機，裝有 `uv`、Git 與 FFmpeg（bot 用 `ffprobe` 讀音檔長度，bot 與 CLI 用 `ffmpeg` 抽出影片的音軌）；不需要 GPU
 - **主環境**：Python 3.10（torch 是給容器側模組的單元測試用的）
 - 綁好付款方式的 [Modal](https://modal.com) 帳號，才能用 GPU
 
@@ -138,6 +138,9 @@ cp .env.example .env
 # CLI：轉錄音檔（在 Modal 的 GPU 上跑）
 .venv/bin/python main.py -i 會議錄音.m4a -o 逐字稿.txt
 
+# CLI：轉錄影片（先在本機抽出音軌，只上傳音軌）
+.venv/bin/python main.py -i 錄影.mov
+
 # 在主機執行 Telegram Bot
 .venv/bin/python main.py --bot
 ```
@@ -157,7 +160,7 @@ docker compose logs -f asr-bot
 
 | 參數 | 縮寫 | 說明 |
 |------|------|------|
-| `--input` | `-i` | 輸入音訊檔案路徑 |
+| `--input` | `-i` | 輸入音訊或影片檔案路徑 |
 | `--output` | `-o` | 輸出逐字稿路徑；省略則輸出至終端 |
 | `--bot` | `-b` | 啟動 Telegram Bot 模式 |
 
@@ -182,9 +185,11 @@ docker compose up -d telegram-bot-api
 
 從雲端 API 切換至 local server 前，需依官方文件呼叫 `logOut`。切回雲端 API 後，需等待 10 分鐘才能重新登入。
 
+影片（以「影片」或「檔案」傳都可以）在 bot 主機先抽出音軌再上傳，只上傳幾 MB（58 秒、30 MB 的 iPhone 影片只上傳 1.29 MB）。自架模式直接從共用目錄的原檔抽取，不先整支複製一份；原檔在工作結束時刪除。
+
 ### 在 Modal 上執行
 
-bot 照常收檔，把原始音檔上傳到 GPU 容器並輪詢結果；上面的步驟都在那裡執行。
+bot 照常收檔，把原始音檔（影片則是抽出的音軌）上傳到 GPU 容器並輪詢結果；上面的步驟都在那裡執行。
 
 - **GPU**：依序備援 L40S → A100-40GB → A10，前一種排不到就自動用下一種；同時最多
   5 個容器。實際拿到的型號記在 bot 日誌。
@@ -208,7 +213,9 @@ bot 照常收檔，把原始音檔上傳到 GPU 容器並輪詢結果；上面�
   容器每 15 秒更新一次，附「N 秒前更新」）。剛送出還沒開好顯示「啟動中」；閒置時依容器是否還在，
   顯示「閒置中（滿 2 分鐘自動關機）」或「未開機（不計費）」；這些狀態都不顯示 RAM。
 - **清理**：上傳檔在工作結束時刪除；bot 中途被殺留下的殘檔，由啟動時與每日清理掃掉
-  超過 24 小時的。
+  超過 24 小時的。自架模式下，bot 在共用目錄裡自己那個資料夾的媒體子目錄（`voice`、`music`、
+  `documents`、`videos`）也會掃：啟動時全部清掉，每日清理只刪超過 24 小時的檔；不碰其他 bot
+  的資料夾、伺服器下載中的 `temp/` 與 binlog。
 
 ---
 
@@ -245,7 +252,7 @@ Telegram 介面刻意使用繁體中文；程式的註解、docstring 與日誌�
 │   ├── remote_pipeline.py      # Modal 容器內執行的轉錄本體
 │   ├── remote_contract.py      # 本機與雲端共用的名稱與資料格式
 │   ├── vad.py                  # Silero VAD
-│   ├── audio_utils.py          # 轉檔、人聲增強與暫存清理
+│   ├── audio_utils.py          # 轉檔、影片音軌抽取、人聲增強與暫存清理
 │   ├── transcriber.py          # 統一轉錄流程
 │   ├── config.py               # 設定載入與驗證
 │   ├── logger.py               # 日誌
