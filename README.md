@@ -328,8 +328,8 @@ docstrings and logs are in English.
 
 Not in the repository: `envs/` (local environments and weights, used only by
 the MOSS benchmark tools), `data/` (your recordings, transcripts and benchmark
-output) and `.env`. `.gitignore` also excludes every audio format and `transcript*.txt`
-so a private recording cannot be committed by accident.
+output) and `.env`. `.gitignore` also excludes every audio and video format and `transcript*.txt`
+so a private recording or video cannot be committed by accident.
 
 ---
 
