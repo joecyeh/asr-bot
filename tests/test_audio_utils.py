@@ -8,7 +8,13 @@ import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from src.audio_utils import cleanup_temp_files, convert_to_wav, convert_to_wav_hq
+from src.audio_utils import (
+    cleanup_temp_files,
+    convert_to_wav,
+    convert_to_wav_hq,
+    is_supported_audio,
+    is_video_file,
+)
 
 
 @pytest.fixture
@@ -120,3 +126,530 @@ def test_convert_cleans_partial_output_on_keyboard_interrupt(monkeypatch, tmp_pa
     with pytest.raises(KeyboardInterrupt):
         au.convert_to_wav(str(src_file))
     assert not os.path.exists(created["dir"])  # both the partial output and the empty directory are removed
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "IMG_9269.MOV", "clip.mp4", "/a/b/錄影.m4v", "talk.3gp", "x.webm", "x.mkv", "00001.MTS",
+        "x.m2ts", "x.avi", "x.wmv", "x.mpg", "x.mpeg",
+    ],
+)
+def test_is_video_file_matches_video_extensions_case_insensitively(path):
+    assert is_video_file(path)
+
+
+def test_is_video_file_rejects_audio_and_other_files():
+    for path in ("voice.ogg", "會議.m4a", "notes.pdf", "noext", "app.ts", "old.flv"):
+        assert not is_video_file(path), path
+    assert not is_supported_audio("IMG_9269.mov")
+
+
+# Captured `ffmpeg -hide_banner -codecs` excerpt (ffmpeg 6.1.1)
+CODECS_OUTPUT = """Codecs:
+ D..... = Decoding supported
+ .E.... = Encoding supported
+ ..V... = Video codec
+ ..A... = Audio codec
+ ..S... = Subtitle codec
+ ..D... = Data codec
+ ..T... = Attachment codec
+ ...I.. = Intra frame-only codec
+ ....L. = Lossy compression
+ .....S = Lossless compression
+ -------
+ DEV.LS h264                 H.264 / AVC / MPEG-4 AVC / MPEG-4 part 10 (decoders: h264 h264_v4l2m2m)
+ DEAIL. aac                  AAC (Advanced Audio Coding) (decoders: aac aac_fixed)
+ D.AIL. amr_nb               AMR-NB (Adaptive Multi-Rate NarrowBand) (decoders: amrnb)
+ DEAILS dts                  DCA (DTS Coherent Acoustics) (decoders: dca) (encoders: dca)
+ DEAI.S pcm_bluray           PCM signed 16|20|24-bit big-endian for Blu-ray media
+ DEAIL. adpcm_ima_qt         ADPCM IMA QuickTime
+ ..A.L. ac4                  AC-4
+ .EAI.. sonicls              Sonic lossless
+ DES... subrip               SubRip subtitle
+"""
+
+
+@pytest.fixture
+def reset_codecs_cache(monkeypatch):
+    """Start from an empty cache; monkeypatch restores the previous value afterwards."""
+    import src.audio_utils as au
+
+    monkeypatch.setattr(au, "_DECODABLE_AUDIO_CODECS", None)
+
+
+def test_ffmpeg_decodable_audio_codecs_parses_codecs_lines_and_caches(monkeypatch, reset_codecs_cache):
+    import src.audio_utils as au
+
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append((cmd, kw))
+        return subprocess.CompletedProcess(cmd, 0, stdout=CODECS_OUTPUT, stderr="")
+
+    monkeypatch.setattr(au.subprocess, "run", fake_run)
+    first = au.ffmpeg_decodable_audio_codecs()
+    second = au.ffmpeg_decodable_audio_codecs()
+    for codecs in (first, second):
+        assert {"aac", "amr_nb", "dts", "pcm_bluray", "adpcm_ima_qt"} <= codecs
+        assert not codecs & {"h264", "subrip", "ac4", "sonicls"}
+    assert len(calls) == 1
+    assert calls[0][0] == ["ffmpeg", "-hide_banner", "-codecs"]
+    assert calls[0][1]["timeout"] == au._FFMPEG_TIMEOUT_SEC
+
+
+CODECS = frozenset({"aac", "pcm_s16le", "opus"})
+
+# ffprobe -show_streams -of json of data/IMG_9269.mov (iPhone; stream 2 is spatial audio
+# with no codec_name)
+IPHONE_STREAMS = [
+    {"index": 0, "codec_name": "h264", "codec_type": "video"},
+    {"index": 1, "codec_name": "aac", "codec_type": "audio", "channels": 2},
+    {"index": 2, "codec_type": "audio", "codec_tag_string": "apac", "channels": 4},
+]
+
+
+def test_pick_audio_stream_takes_the_aac_track_of_the_iphone_sample():
+    from src.audio_utils import pick_audio_stream
+
+    assert pick_audio_stream(IPHONE_STREAMS, CODECS) == (1, "aac")
+
+
+def test_pick_audio_stream_accepts_amr_and_dts_by_codec_name(monkeypatch, reset_codecs_cache):
+    import src.audio_utils as au
+
+    monkeypatch.setattr(
+        au.subprocess, "run",
+        lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout=CODECS_OUTPUT, stderr=""),
+    )
+    codecs = au.ffmpeg_decodable_audio_codecs()
+    amr = [
+        {"index": 0, "codec_name": "h263", "codec_type": "video"},
+        {"index": 1, "codec_name": "amr_nb", "codec_type": "audio", "channels": 1},
+    ]
+    dts = [
+        {"index": 0, "codec_name": "h264", "codec_type": "video"},
+        {"index": 1, "codec_name": "dts", "codec_type": "audio", "channels": 6},
+    ]
+    assert au.pick_audio_stream(amr, codecs) == (1, "amr_nb")
+    assert au.pick_audio_stream(dts, codecs) == (1, "dts")
+
+
+def test_pick_audio_stream_skips_codecs_the_local_ffmpeg_cannot_decode():
+    from src.audio_utils import pick_audio_stream
+
+    streams = [
+        {"index": 1, "codec_name": "ac4", "codec_type": "audio", "channels": 6},
+        {"index": 2, "codec_name": "aac", "codec_type": "audio", "channels": 2},
+    ]
+    assert pick_audio_stream(streams, CODECS) == (2, "aac")
+
+
+@pytest.mark.parametrize("bad_name", ["unknown", "none"])
+def test_pick_audio_stream_skips_unknown_and_none_codecs(bad_name):
+    from src.audio_utils import pick_audio_stream
+
+    streams = [
+        {"index": 1, "codec_name": bad_name, "codec_type": "audio", "channels": 6},
+        {"index": 2, "codec_name": "aac", "codec_type": "audio", "channels": 2},
+    ]
+    assert pick_audio_stream(streams, CODECS) == (2, "aac")
+
+
+def test_pick_audio_stream_prefers_lowest_index_not_most_channels():
+    from src.audio_utils import pick_audio_stream
+
+    streams = [
+        {"index": 1, "codec_name": "aac", "codec_type": "audio", "channels": 1},
+        {"index": 2, "codec_name": "pcm_s16le", "codec_type": "audio", "channels": 6},
+    ]
+    assert pick_audio_stream(streams, CODECS) == (1, "aac")
+
+
+def test_pick_audio_stream_single_audio_only_stream():
+    from src.audio_utils import pick_audio_stream
+
+    assert pick_audio_stream([{"index": 0, "codec_name": "aac", "codec_type": "audio"}], CODECS) == (0, "aac")
+
+
+def test_pick_audio_stream_raises_without_audio_streams():
+    from src.audio_utils import NoAudioTrackError, pick_audio_stream
+
+    with pytest.raises(NoAudioTrackError):
+        pick_audio_stream([{"index": 0, "codec_name": "h264", "codec_type": "video"}], CODECS)
+
+
+def test_pick_audio_stream_raises_when_no_track_is_decodable():
+    from src.audio_utils import NoAudioTrackError, pick_audio_stream
+
+    streams = [
+        {"index": 0, "codec_name": "h264", "codec_type": "video"},
+        {"index": 1, "codec_type": "audio", "codec_tag_string": "apac", "channels": 4},
+        {"index": 2, "codec_name": "ac4", "codec_type": "audio", "channels": 6},
+    ]
+    with pytest.raises(NoAudioTrackError) as exc:
+        pick_audio_stream(streams, CODECS)
+    assert "apac" in str(exc.value) and "ac4" in str(exc.value)
+
+
+def _synth_video(tmp_path, name, acodec=None, vcodec="libx264", extra=()):
+    """Synthesize a 1-second test video with ffmpeg lavfi; acodec=None makes it silent."""
+    out = tmp_path / name
+    cmd = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=10"]
+    if acodec:
+        cmd += ["-f", "lavfi", "-i", "sine=frequency=440:duration=1:sample_rate=48000", "-c:a", acodec]
+    cmd += ["-c:v", vcodec, "-pix_fmt", "yuv420p", *extra, str(out)]
+    subprocess.run(cmd, check=True)
+    return str(out)
+
+
+def _probe(path):
+    import json
+
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", path],
+        capture_output=True, text=True, check=True,
+    )
+    return json.loads(proc.stdout)
+
+
+def _only_stream(path):
+    streams = _probe(path)["streams"]
+    assert len(streams) == 1, streams
+    return streams[0]
+
+
+def _track_dirs():
+    import glob
+    import tempfile
+
+    return set(glob.glob(os.path.join(tempfile.gettempdir(), "asr_track_*")))
+
+
+def test_extract_audio_track_copies_the_aac_track_into_the_same_container(tmp_path):
+    from src.audio_utils import extract_audio_track
+
+    src_file = _synth_video(tmp_path, "clip.mp4", acodec="aac")
+    out = extract_audio_track(src_file)
+    try:
+        assert out.endswith("/clip.mp4")
+        assert os.path.basename(os.path.dirname(out)).startswith("asr_track_")
+        assert not os.path.samefile(out, src_file)
+        stream = _only_stream(out)
+        assert stream["codec_type"] == "audio" and stream["codec_name"] == "aac"
+        src_duration = float(_probe(src_file)["format"]["duration"])
+        assert abs(float(_probe(out)["format"]["duration"]) - src_duration) <= 0.1
+    finally:
+        cleanup_temp_files(out)
+
+
+def test_extract_audio_track_keeps_the_source_container_for_non_aac(tmp_path):
+    from src.audio_utils import extract_audio_track
+
+    out = extract_audio_track(_synth_video(tmp_path, "clip.mkv", acodec="libopus"))
+    try:
+        assert out.endswith("/clip.mkv")
+        assert _only_stream(out)["codec_name"] == "opus"
+        wav = convert_to_wav(out, output_dir=str(tmp_path))
+        props = _wav_props(wav)
+        assert props["rate"] == 16000 and props["channels"] == 1
+    finally:
+        cleanup_temp_files(out)
+
+
+def test_extract_audio_track_handles_codecs_matroska_cannot_hold(tmp_path):
+    from src.audio_utils import extract_audio_track
+
+    out = extract_audio_track(_synth_video(tmp_path, "qt.mov", acodec="adpcm_ima_qt", vcodec="mpeg4"))
+    try:
+        assert out.endswith("/qt.mov")
+        assert _only_stream(out)["codec_name"] == "adpcm_ima_qt"
+        assert os.path.isfile(convert_to_wav(out, output_dir=str(tmp_path)))
+    finally:
+        cleanup_temp_files(out)
+
+
+def test_extract_audio_track_keeps_only_the_picked_track(tmp_path):
+    from src.audio_utils import extract_audio_track
+
+    src_file = tmp_path / "two.mov"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=10",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+            "-f", "lavfi", "-i", "sine=frequency=880:duration=1",
+            "-map", "0", "-map", "1", "-map", "2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            "-c:a:0", "aac", "-c:a:1", "pcm_s16le", "-ac", "1",
+            str(src_file),
+        ],
+        check=True,
+    )
+    out = extract_audio_track(str(src_file))
+    try:
+        assert out.endswith(".mov")
+        assert _only_stream(out)["codec_name"] == "aac"
+    finally:
+        cleanup_temp_files(out)
+
+
+def test_extract_audio_track_keeps_lpcm_in_an_mts_container(tmp_path):
+    from src.audio_utils import extract_audio_track
+
+    src_file = _synth_video(
+        tmp_path, "lpcm.mts", acodec="pcm_bluray", extra=("-ac", "2", "-mpegts_m2ts_mode", "1"),
+    )
+    out = extract_audio_track(src_file)
+    try:
+        assert out.endswith("/lpcm.mts")
+        stream = _only_stream(out)
+        assert stream["codec_type"] == "audio" and stream["codec_name"] == "pcm_bluray"
+        assert os.path.isfile(convert_to_wav(out, output_dir=str(tmp_path)))
+    finally:
+        cleanup_temp_files(out)
+
+
+def test_extract_audio_track_uses_the_given_output_dir(tmp_path):
+    from src.audio_utils import extract_audio_track
+
+    src_file = _synth_video(tmp_path, "clip.mp4", acodec="aac")
+    mine = tmp_path / "mine"
+    mine.mkdir()
+    before = _track_dirs()
+    out = extract_audio_track(src_file, output_dir=str(mine))
+    assert out == str(mine / "clip.mp4") and os.path.isfile(out)
+    assert _track_dirs() == before
+
+
+def test_extract_audio_track_raises_for_a_video_without_sound(tmp_path):
+    from src.audio_utils import NoAudioTrackError, extract_audio_track
+
+    src_file = _synth_video(tmp_path, "silent.mp4")
+    before = _track_dirs()
+    with pytest.raises(NoAudioTrackError):
+        extract_audio_track(src_file)
+    assert _track_dirs() == before
+
+
+def test_extract_rejects_an_ffconcat_list_disguised_as_mp4(tmp_path):
+    from src.audio_utils import extract_audio_track
+
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+            "-c:a", "aac", str(tmp_path / "file_7.m4a"),
+        ],
+        check=True,
+    )
+    src_file = tmp_path / "x.mp4"
+    src_file.write_text("ffconcat version 1.0\nfile file_7.m4a\n")
+    before = _track_dirs()
+    with pytest.raises(subprocess.CalledProcessError):
+        extract_audio_track(str(src_file))
+    assert _track_dirs() == before
+
+
+@pytest.mark.parametrize(
+    "name, acodec, codec_name",
+    [
+        ("a.mp4", "aac", "aac"),
+        ("a.mkv", "libopus", "opus"),
+        ("a.webm", "libopus", "opus"),
+        ("a.mts", "ac3", "ac3"),
+        ("a.avi", "libmp3lame", "mp3"),
+        ("a.wmv", "wmav2", "wmav2"),
+        ("a.mpg", "mp2", "mp2"),
+    ],
+)
+def test_extract_works_for_every_whitelisted_demuxer(tmp_path, name, acodec, codec_name):
+    from src.audio_utils import extract_audio_track
+
+    src_file = tmp_path / name
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1:sample_rate=48000",
+            "-c:a", acodec, str(src_file),
+        ],
+        check=True,
+    )
+    out = extract_audio_track(str(src_file))
+    try:
+        stream = _only_stream(out)
+        assert stream["codec_type"] == "audio" and stream["codec_name"] == codec_name
+    finally:
+        cleanup_temp_files(out)
+
+
+SINGLE_AAC_JSON = '{"streams": [{"index": 0, "codec_name": "aac", "codec_type": "audio"}]}'
+
+
+def _fake_extract_run(monkeypatch, *steps):
+    """Replace subprocess.run with one step per call; each step gets (cmd, kw). Returns the call list."""
+    import src.audio_utils as au
+
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append((cmd, kw))
+        return steps[len(calls) - 1](cmd, kw)
+
+    monkeypatch.setattr(au, "ffmpeg_decodable_audio_codecs", lambda: frozenset({"aac"}))
+    monkeypatch.setattr(au.subprocess, "run", fake_run)
+    return calls
+
+
+def _probe_ok(cmd, kw):
+    return subprocess.CompletedProcess(cmd, 0, stdout=SINGLE_AAC_JSON, stderr="")
+
+
+def _write_output(cmd):
+    with open(cmd[-1], "wb") as f:
+        f.write(b"partial track")
+
+
+def test_extract_audio_track_cleans_partial_output_on_keyboard_interrupt(monkeypatch, tmp_path):
+    import src.audio_utils as au
+
+    def ffmpeg_interrupted(cmd, kw):
+        _write_output(cmd)
+        raise KeyboardInterrupt
+
+    calls = _fake_extract_run(monkeypatch, _probe_ok, ffmpeg_interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        au.extract_audio_track(str(tmp_path / "clip.mov"))
+    out = calls[1][0][-1]
+    assert not os.path.exists(out)
+    assert not os.path.exists(os.path.dirname(out))
+
+
+def test_extract_audio_track_ffmpeg_failure_is_runtime_error_with_timeout(monkeypatch, tmp_path):
+    import src.audio_utils as au
+
+    calls = _fake_extract_run(
+        monkeypatch, _probe_ok, lambda cmd, kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr="boom"),
+    )
+    with pytest.raises(RuntimeError) as exc:
+        au.extract_audio_track(str(tmp_path / "clip.mov"))
+    assert not isinstance(exc.value, au.NoAudioTrackError)
+    assert "boom" in str(exc.value)
+    assert [kw["timeout"] for _, kw in calls] == [au._FFMPEG_TIMEOUT_SEC] * 2
+    assert not os.path.exists(os.path.dirname(calls[1][0][-1]))
+
+
+def test_extract_error_tail_keeps_whole_lines(monkeypatch, tmp_path):
+    import src.audio_utils as au
+
+    path_line = "/srv/123456:TESTTOKENxyz/videos/a.mov: error"
+    stderr = "x" * 400 + "\n" + path_line + "\n" + "y" * 280
+    _fake_extract_run(
+        monkeypatch, _probe_ok, lambda cmd, kw: subprocess.CompletedProcess(cmd, 1, stdout="", stderr=stderr),
+    )
+    with pytest.raises(RuntimeError) as exc:
+        au.extract_audio_track(str(tmp_path / "clip.mov"))
+    assert path_line in str(exc.value)
+    # "extraction" and "TESTTOKENxyz" hold single x's; none of the 400-x line may remain
+    assert "xx" not in str(exc.value)
+
+
+def test_extract_audio_track_rejects_output_without_the_picked_audio_stream(monkeypatch, tmp_path):
+    import src.audio_utils as au
+
+    def ffmpeg_ok(cmd, kw):
+        _write_output(cmd)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    def probe_bin_data(cmd, kw):
+        out = '{"streams": [{"index": 0, "codec_type": "data", "codec_name": "bin_data"}]}'
+        return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+    calls = _fake_extract_run(monkeypatch, _probe_ok, ffmpeg_ok, probe_bin_data)
+    with pytest.raises(RuntimeError) as exc:
+        au.extract_audio_track(str(tmp_path / "clip.mov"))
+    assert not isinstance(exc.value, au.NoAudioTrackError)
+    assert "bin_data" in str(exc.value)
+    assert [kw["timeout"] for _, kw in calls] == [au._FFMPEG_TIMEOUT_SEC] * 3
+    out = calls[1][0][-1]
+    assert not os.path.exists(out)
+    assert not os.path.exists(os.path.dirname(out))
+
+
+def test_extract_audio_track_lets_a_probe_timeout_propagate(monkeypatch):
+    import src.audio_utils as au
+
+    timeout = subprocess.TimeoutExpired(cmd=["ffprobe", "-v", "error", "/x/clip.mov"], timeout=1)
+
+    def probe_timeout(cmd, kw):
+        raise timeout
+
+    _fake_extract_run(monkeypatch, probe_timeout)
+    before = _track_dirs()
+    with pytest.raises(subprocess.TimeoutExpired) as exc:
+        au.extract_audio_track("/x/clip.mov")
+    assert exc.value is timeout
+    assert _track_dirs() == before
+
+
+def test_extract_audio_track_drops_mp4_chapters(tmp_path):
+    from src.audio_utils import extract_audio_track
+
+    base = _synth_video(tmp_path, "base.mp4", acodec="aac")
+    chapters = tmp_path / "chapters.txt"
+    chapters.write_text(";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=1000\ntitle=Intro\n")
+    src_file = tmp_path / "chapters.mp4"
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-y", "-i", base, "-i", str(chapters),
+            "-map", "0", "-map_chapters", "1", "-c", "copy", str(src_file),
+        ],
+        check=True,
+    )
+    out = extract_audio_track(str(src_file))
+    try:
+        assert out.endswith("/chapters.mp4")
+        stream = _only_stream(out)
+        assert stream["codec_type"] == "audio" and stream["codec_name"] == "aac"
+    finally:
+        cleanup_temp_files(out)
+
+
+def test_cleanup_temp_files_removes_extracted_track_and_its_directory(tmp_path):
+    from src.audio_utils import extract_audio_track
+
+    out = extract_audio_track(_synth_video(tmp_path, "clip.mp4", acodec="aac"))
+    cleanup_temp_files(out)
+    assert not os.path.exists(out)
+    assert not os.path.exists(os.path.dirname(out))
+
+
+def _aged_dir(tmp_path, name, file_name, hours_ago):
+    """A directory holding one file, with the directory's mtime set after the file is written."""
+    import time
+
+    d = tmp_path / name
+    d.mkdir()
+    (d / file_name).write_bytes(b"x")
+    t = time.time() - hours_ago * 3600
+    os.utime(d, (t, t))
+    return d
+
+
+def test_cleanup_stale_temp_files_sweeps_leftover_track_directories_by_directory_mtime(monkeypatch, tmp_path):
+    import src.audio_utils as au
+
+    monkeypatch.setattr(au.tempfile, "gettempdir", lambda: str(tmp_path))
+    dead = _aged_dir(tmp_path, "asr_track_dead", "x.mov", 25)
+    live = _aged_dir(tmp_path, "asr_track_live", "y.mov", 1)
+    au.cleanup_stale_temp_files(24.0)
+    assert not dead.exists() and live.exists()
+    au.cleanup_stale_temp_files(0.0)
+    assert not live.exists()
+
+
+def test_cleanup_stale_temp_files_leaves_cli_track_directories_alone(monkeypatch, tmp_path):
+    import src.audio_utils as au
+
+    monkeypatch.setattr(au.tempfile, "gettempdir", lambda: str(tmp_path))
+    cli = _aged_dir(tmp_path, "asrcli_old", "z.mov", 25)
+    au.cleanup_stale_temp_files(0.0)
+    assert (cli / "z.mov").exists()

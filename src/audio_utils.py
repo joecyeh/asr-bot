@@ -2,10 +2,11 @@
 Audio utilities.
 
 Handles audio format conversion (m4a/ogg/mp3 → wav, plus the 44.1kHz stereo
-intermediate file for Demucs), runs the vocal separation subprocess, and cleans up
-temp files and leftovers.
+intermediate file for Demucs), extracts the audio track of a video by stream copy,
+runs the vocal separation subprocess, and cleans up temp files and leftovers.
 """
 
+import json
 import os
 import subprocess
 import tempfile
@@ -31,6 +32,26 @@ def is_supported_audio(file_path: str) -> bool:
     """
     ext = Path(file_path).suffix.lower()
     return ext in SUPPORTED_EXTENSIONS
+
+
+# Video containers whose audio track is extracted locally before upload
+VIDEO_EXTENSIONS = {
+    ".mov", ".mp4", ".m4v", ".3gp", ".webm", ".mkv", ".mts", ".m2ts", ".avi", ".wmv", ".mpg", ".mpeg",
+}
+
+
+def is_video_file(file_path: str) -> bool:
+    """
+    Check whether the file is a video, by its extension.
+
+    Args:
+        file_path: Path of the file.
+
+    Returns:
+        bool: Whether it is a supported video container.
+    """
+    ext = Path(file_path).suffix.lower()
+    return ext in VIDEO_EXTENSIONS
 
 
 def convert_to_wav(input_path: str, output_dir: str | None = None) -> str:
@@ -127,6 +148,161 @@ def _ffmpeg_convert(input_path: str, output_path: str, channels: int, rate: int)
             f"ffmpeg conversion failed (exit {proc.returncode}): "
             f"{proc.stderr.strip()[-300:]}"
         )
+
+
+# Audio codec names the local ffmpeg can decode; None until the first query
+_DECODABLE_AUDIO_CODECS: frozenset[str] | None = None
+
+
+def ffmpeg_decodable_audio_codecs() -> frozenset[str]:
+    """
+    Audio codec names the local ffmpeg can decode (queried once per process).
+
+    Uses `ffmpeg -codecs`, whose names match ffprobe's codec_name; the decoder list
+    names implementations instead (dca, amrnb), which do not match (dts, amr_nb).
+    """
+    global _DECODABLE_AUDIO_CODECS
+    if _DECODABLE_AUDIO_CODECS is None:
+        proc = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-codecs"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=_FFMPEG_TIMEOUT_SEC,
+        )
+        names = set()
+        after_separator = False
+        for line in proc.stdout.splitlines():
+            if not after_separator:
+                after_separator = line.strip() == "-------"
+                continue
+            parts = line.split()
+            if len(parts) < 2:
+                continue
+            flags, name = parts[:2]
+            # Flag 1 is D (decoding supported), flag 3 is A (audio codec)
+            if len(flags) == 6 and flags[0] == "D" and flags[2] == "A":
+                names.add(name)
+        _DECODABLE_AUDIO_CODECS = frozenset(names)
+    return _DECODABLE_AUDIO_CODECS
+
+
+class NoAudioTrackError(Exception):
+    """The video has no audio stream the local ffmpeg can decode (the message names no path)."""
+
+
+def pick_audio_stream(streams: list[dict], codecs: frozenset[str]) -> tuple[int, str]:
+    """
+    Pick the audio stream to extract: the lowest index whose codec_name is decodable.
+
+    The channel count is ignored on purpose: ffmpeg's default (most channels) picks the
+    iPhone spatial audio track, which it cannot decode.
+
+    Args:
+        streams: The "streams" list of `ffprobe -show_streams -of json`.
+        codecs: Audio codec names the local ffmpeg can decode.
+
+    Returns:
+        (index, codec_name) of the picked stream.
+    """
+    audio = [s for s in streams if s.get("codec_type") == "audio"]
+    if not audio:
+        raise NoAudioTrackError("no audio stream")
+    candidates = [s for s in audio if s.get("codec_name") in codecs]
+    if not candidates:
+        names = ", ".join(s.get("codec_name") or s.get("codec_tag_string") or "?" for s in audio)
+        raise NoAudioTrackError(f"{len(audio)} audio stream(s), none decodable: {names}")
+    picked = min(candidates, key=lambda s: s["index"])
+    return picked["index"], picked["codec_name"]
+
+
+def _stderr_tail(text: str, limit: int = 300) -> str:
+    """
+    The last `limit` characters of stderr, widened back to the start of their first line.
+
+    A cut in mid-line can leave only half of a path that holds the bot token, and the
+    redaction would then miss it.
+    """
+    text = text.strip()
+    start = text.rfind("\n", 0, max(len(text) - limit, 0)) + 1
+    return text[start:]
+
+
+# Demuxers of the video extensions; ffmpeg picks a demuxer by content, so without this an
+# ffconcat list named x.mp4 would make it open other files next to the source
+_SOURCE_FORMATS = "mov,matroska,mpegts,avi,asf,mpeg"
+
+
+def _probe_streams(path: str) -> list[dict]:
+    """ffprobe's stream list; CalledProcessError and TimeoutExpired propagate unchanged."""
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-format_whitelist", _SOURCE_FORMATS, "-show_streams", "-of", "json", path],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=_FFMPEG_TIMEOUT_SEC,
+    )
+    return json.loads(proc.stdout).get("streams", [])
+
+
+def extract_audio_track(src: str, output_dir: str | None = None) -> str:
+    """
+    Stream-copy one audio track of a video into a new file (no decoding, no re-encoding).
+
+    The output keeps the source file name and container: the source container can
+    always hold its own track, so no codec-to-container table is needed.
+
+    Args:
+        src: Path of the video.
+        output_dir: Output directory; None creates an asr_track_ temp directory. It must
+            not be the source's directory: the output has the source's name, so cleaning
+            up a failed run would delete the source (both callers pass a new temp directory).
+
+    Returns:
+        str: Path of the extracted audio file.
+
+    Raises:
+        NoAudioTrackError: No decodable audio stream (raised before any directory is created).
+        RuntimeError: ffmpeg failed, or its output is not the picked audio stream.
+    """
+    index, codec = pick_audio_stream(_probe_streams(src), ffmpeg_decodable_audio_codecs())
+    if output_dir is None:
+        output_dir = tempfile.mkdtemp(prefix="asr_track_")
+    output_path = os.path.join(output_dir, os.path.basename(src))
+    # -map_chapters -1: chapters are copied by default, and MP4 writes them as a bin_data stream.
+    # -nostdin: ffmpeg otherwise touches the terminal, and a CLI run in the background is stopped
+    cmd = [
+        "ffmpeg", "-nostdin", "-v", "error", "-y", "-format_whitelist", _SOURCE_FORMATS, "-i", src,
+        "-map", f"0:{index}", "-c:a", "copy", "-map_chapters", "-1",
+    ]
+    if os.path.splitext(src)[1].lower() == ".mts":
+        # Plain MPEG-TS mode writes AVCHD LPCM (pcm_bluray) as a bin_data stream, with exit code 0
+        cmd += ["-mpegts_m2ts_mode", "1"]
+    cmd.append(output_path)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=_FFMPEG_TIMEOUT_SEC)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"ffmpeg audio track extraction failed (exit {proc.returncode}): "
+                f"{_stderr_tail(proc.stderr)}"
+            )
+        # ffmpeg can exit 0 with a wrong output; catch it here rather than in the GPU conversion
+        streams = _probe_streams(output_path)
+        if (
+            len(streams) != 1
+            or streams[0].get("codec_type") != "audio"
+            or streams[0].get("codec_name") != codec
+        ):
+            found = [f"{s.get('codec_type')}/{s.get('codec_name')}" for s in streams]
+            raise RuntimeError(f"extracted track is not the picked audio stream: {found}")
+    except BaseException:  # KeyboardInterrupt too: Ctrl-C leaves no partly written file
+        if os.path.exists(output_path):
+            os.remove(output_path)
+        if os.path.basename(output_dir).startswith("asr_") and not os.listdir(output_dir):
+            os.rmdir(output_dir)
+        raise
+    logger.info(f"Extracted audio stream {index} ({codec}): {output_path}")
+    return output_path
 
 
 def _validate_wav_output(path: str, expect_duration_sec: float) -> None:
