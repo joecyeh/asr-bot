@@ -1,8 +1,8 @@
 """
 Telegram Bot module.
 
-Receives the audio files users upload, runs speech recognition and sends back the
-transcript.
+Receives the audio files and videos users upload (a video's audio track is extracted
+locally first), runs speech recognition and sends back the transcript.
 """
 
 import asyncio
@@ -31,7 +31,15 @@ from telegram.ext import (
     filters,
 )
 
-from .audio_utils import cleanup_stale_temp_files, cleanup_temp_files, is_supported_audio
+from .audio_utils import (
+    NoAudioTrackError,
+    _stderr_tail,
+    cleanup_stale_temp_files,
+    cleanup_temp_files,
+    extract_audio_track,
+    is_supported_audio,
+    is_video_file,
+)
 from .config import AppConfig
 from .gpu_status import format_gpu_rows, format_ram_line
 from .logger import get_logger
@@ -621,6 +629,7 @@ async def _process_audio(
     file_id: str,
     file_name: str | None = None,
     file_size: int | None = None,
+    video: bool = False,
 ) -> None:
     """
     Download and process an audio file.
@@ -631,6 +640,7 @@ async def _process_audio(
         file_id: Telegram file ID.
         file_name: Original file name.
         file_size: File size (bytes), used to check the Bot API download limit up front.
+        video: The file is a video (decided by the handler).
     """
     logger = _get_logger()
     global _model, _config
@@ -663,6 +673,7 @@ async def _process_audio(
     temp_input = None
     temp_output = None
     shared_src = None  # original the server wrote to the shared directory (self-hosted local mode)
+    downloaded = None  # a video downloaded over HTTP, before its audio track is extracted
     display_name = _display_file_name(file_name)
     queue_entry, ahead = _enqueue_transcription(display_name)
     logger.info(f"Queued for transcription: {display_name} ({ahead} ahead)")
@@ -683,19 +694,53 @@ async def _process_audio(
             if ext:
                 suffix = ext
 
-        temp_fd, temp_input = tempfile.mkstemp(suffix=suffix, prefix="tg_audio_")
-        os.close(temp_fd)
-
         local_path = _resolve_local_file_path(file.file_path)
         if local_path:
             # Self-hosted local mode: the server already wrote the file to the shared
-            # directory, so copy it (on a worker thread, so copying a large file does not
-            # block the event loop); the original is always deleted in finally, so a
-            # failed copy or transcription leaves no 2GB file behind
+            # directory. The original is registered before any await and always deleted
+            # in finally, so a failed copy, extraction or transcription leaves no 2GB
+            # file behind
             shared_src = local_path
-            await asyncio.to_thread(shutil.copyfile, local_path, temp_input)
+        if video:
+            if local_path:
+                # Read the video straight from the shared directory, without a full copy
+                src = local_path
+            else:
+                # Registered before the download starts, so finally removes a partial one
+                temp_fd, downloaded = tempfile.mkstemp(suffix=suffix, prefix="tg_audio_")
+                os.close(temp_fd)
+                await file.download_to_drive(downloaded)
+                src = downloaded
+            # Only the extracted audio track goes on (extracted on a worker thread)
+            logger.info(f"Extracting audio track from {_redact_token(src)}")
+            try:
+                temp_input = await asyncio.to_thread(extract_audio_track, src)
+            except NoAudioTrackError:
+                raise
+            except Exception as e:
+                # ffmpeg's stderr, TimeoutExpired, CalledProcessError and OSError all carry
+                # the shared path; from None drops the chain, or the traceback prints it
+                # again. Cancellation is a BaseException and passes through
+                text = str(e)
+                stderr = getattr(e, "stderr", None)
+                if isinstance(stderr, str) and stderr:
+                    # The reason ffprobe failed (e.g. moov atom not found) is only in its stderr
+                    text += f"\n{_stderr_tail(stderr)}"
+                raise RuntimeError(_redact_token(text)) from None
+            if downloaded:
+                # The bot's own download is not shared, so it goes as soon as the track is out
+                os.remove(downloaded)
         else:
-            await file.download_to_drive(temp_input)
+            temp_fd, temp_input = tempfile.mkstemp(suffix=suffix, prefix="tg_audio_")
+            os.close(temp_fd)
+            if local_path:
+                # Copy on a worker thread, so copying a large file does not block the event loop
+                try:
+                    await asyncio.to_thread(shutil.copyfile, local_path, temp_input)
+                except Exception as e:
+                    raise RuntimeError(_redact_token(str(e))) from None  # OSError carries the shared path
+            else:
+                await file.download_to_drive(temp_input)
         logger.info(f"Downloaded audio file: {temp_input} ({file_name or 'voice'})")
 
         # Get the audio length (None on failure, which only affects the stats shown and
@@ -801,6 +846,15 @@ async def _process_audio(
             )
         logger.info(f"Sent the transcript file ({char_count} characters)")
 
+    except NoAudioTrackError as e:
+        # Raised only by the extraction, before the transcription slot; finally frees the queue entry
+        logger.warning(f"No usable audio track in the video ({e}): {_redact_token(src)}")
+        try:
+            # The user may have deleted the status message, as in the general error ending
+            await status.finish(tt.no_audio_track(display_name))
+        except Exception:
+            pass
+
     except Exception as e:
         logger.error(f"Error while processing audio: {e}", exc_info=True)
         try:
@@ -832,7 +886,7 @@ async def _process_audio(
                     f"({_redact_token(str(e))})"
                 )
         # Delete the temp files
-        paths_to_clean = [p for p in [temp_input, temp_output] if p]
+        paths_to_clean = [p for p in [temp_input, temp_output, downloaded] if p]
         if paths_to_clean:
             cleanup_temp_files(*paths_to_clean)
 
@@ -871,7 +925,7 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Handle a document upload (in an audio format)."""
+    """Handle a document upload (an audio or video file, told apart by its extension)."""
     if update.message is None or update.effective_user is None:
         return  # channel_post and other non-private updates: no user to authorize, so ignore
     logger = _get_logger()
@@ -881,7 +935,13 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await update.message.reply_text(tt.UNKNOWN_FILE_TYPE)
         return
 
-    if not is_supported_audio(doc.file_name):
+    # An animation (GIF) also sets document, often as .mp4; it keeps the old reply, not the video path
+    if update.message.animation:
+        await update.message.reply_text(tt.UNSUPPORTED_FILE)
+        return
+
+    video = is_video_file(doc.file_name)
+    if not video and not is_supported_audio(doc.file_name):
         await update.message.reply_text(tt.UNSUPPORTED_FILE)
         return
 
@@ -890,7 +950,21 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     )
     await _process_audio(
         update, context, doc.file_id,
-        file_name=doc.file_name, file_size=doc.file_size,
+        file_name=doc.file_name, file_size=doc.file_size, video=video,
+    )
+
+
+async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle a video message: Telegram guarantees it is a video, so it is never rejected by name or type."""
+    if update.message is None or update.effective_user is None:
+        return  # channel_post and other non-private updates: no user to authorize, so ignore
+    logger = _get_logger()
+    video = update.message.video
+    name = video.file_name or ("video.mov" if video.mime_type == "video/quicktime" else "video.mp4")
+    logger.info(f"Video received: {name}, from user {update.effective_user.id}")
+    await _process_audio(
+        update, context, video.file_id,
+        file_name=name, file_size=video.file_size, video=True,
     )
 
 
@@ -1045,6 +1119,7 @@ def create_bot(model, config: AppConfig) -> Application:
     # Register the message handlers
     app.add_handler(MessageHandler(filters.VOICE, handle_voice))
     app.add_handler(MessageHandler(filters.AUDIO, handle_audio))
+    app.add_handler(MessageHandler(filters.VIDEO, handle_video))
     app.add_handler(
         MessageHandler(filters.Document.ALL, handle_document)
     )
