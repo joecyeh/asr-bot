@@ -36,6 +36,16 @@ FLASH_ATTN_WHEEL = (
     "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3.post1/"
     "flash_attn-2.8.3.post1%2Bcu12torch2.8cxx11abiTRUE-cp312-cp312-linux_x86_64.whl"
 )
+# apt's ffmpeg 5.1 misreads ISO/IEC 23003-5 PCM tracks in MP4 (ipcm / fpcm), so
+# conversions run a static 8.1 build placed ahead of it on PATH; the apt package
+# stays for the libav libraries that torchaudio loads. BtbN keeps month-end builds
+# for two years
+FFMPEG_URL = (
+    "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-09-30-13-08/"
+    "ffmpeg-n8.1.3-9-g29e619e767-linux64-lgpl-8.1.tar.xz"
+)
+FFMPEG_SHA256 = "dfa863a00ca81f1bdf58a372b18cff4820f0017e55de32778de8ecd8ed92a02e"
+FFMPEG_DIR = "ffmpeg-n8.1.3-9-g29e619e767-linux64-lgpl-8.1"
 
 image = (
     modal.Image.debian_slim(python_version="3.10")
@@ -79,6 +89,15 @@ image = (
         f"uv pip install --python {DIAR_PY} torch==2.8.0 torchaudio==2.8.0 --index-url {TORCH_CU126}",
         # demucs 4.1.0 imports numpy on Linux without declaring it as a dependency
         f"uv pip install --python {DIAR_PY} demucs==4.1.0 numpy==2.4.6 'certifi>=2026.10.19'",
+    )
+    # Last in the chain so a new ffmpeg version rebuilds only these two layers
+    .apt_install("curl", "xz-utils")
+    .run_commands(
+        f"curl -fsSL -o /tmp/ffmpeg.tar.xz {FFMPEG_URL}"
+        f" && echo '{FFMPEG_SHA256}  /tmp/ffmpeg.tar.xz' | sha256sum -c -"
+        " && tar -xJf /tmp/ffmpeg.tar.xz -C /tmp"
+        f" && install -m 755 /tmp/{FFMPEG_DIR}/bin/ffmpeg /usr/local/bin/"
+        f" && rm -rf /tmp/ffmpeg.tar.xz /tmp/{FFMPEG_DIR}"
     )
     .env({
         "PYTHONPATH": REPO,

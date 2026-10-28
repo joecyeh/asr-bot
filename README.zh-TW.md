@@ -116,7 +116,8 @@ uv pip install --python .venv/bin/python -r requirements.txt
 ```
 
 映像內含 MOSS 環境（Python 3.12、torch 2.8.0、transformers 5.16.1、預編譯的 flash-attn
-2.8.3）與 Demucs 環境（Python 3.11、torch 2.8.0、Demucs 4.1.0）。
+2.8.3）、Demucs 環境（Python 3.11、torch 2.8.0、Demucs 4.1.0）與 FFmpeg 8.1 的靜態建置（BtbN）
+供轉檔；apt 的 FFmpeg 5.1 只留給 torchaudio 的函式庫。
 
 ### 3. 設定
 
