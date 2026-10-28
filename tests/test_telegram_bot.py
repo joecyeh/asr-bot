@@ -3,6 +3,7 @@ import errno
 import logging
 import re
 import os
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -12,6 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import src.telegram_bot as tb
 import src.telegram_text as tt
+from src.audio_utils import NoAudioTrackError
 from src.config import AppConfig
 
 
@@ -203,6 +205,7 @@ class _FakeSentMessage:
 
 class _FakeMessage:
     def __init__(self):
+        self.animation = None
         self.replies = []
         self.reply_markups = []
         self.sent = []
@@ -1040,7 +1043,7 @@ def test_handlers_ignore_updates_without_message_or_user():
         message = None
         effective_user = None
 
-    for handler in (tb.handle_voice, tb.handle_audio, tb.handle_document):
+    for handler in (tb.handle_voice, tb.handle_audio, tb.handle_document, tb.handle_video):
         asyncio.run(handler(_Upd(), None))  # must not raise AttributeError
 
 
@@ -1127,16 +1130,36 @@ def _local_config(tmp_path, **kwargs):
     )
 
 
+def _fake_extract(tmp_path, seen=None):
+    """A fake extract_audio_track: writes tmp_path/asr_track_x/<source name> and records the source."""
+
+    def extract(src):
+        if seen is not None:
+            seen.append(src)
+        out_dir = tmp_path / "asr_track_x"
+        out_dir.mkdir(exist_ok=True)
+        out = out_dir / os.path.basename(src)
+        out.write_bytes(b"track")
+        return str(out)
+
+    return extract
+
+
 def _run_audio(
     monkeypatch, model, fake_transcribe, after=None, message=None, config=None,
-    file_name="a.m4a", probe=True, tmp_path=None, local_path=None,
+    file_name="a.m4a", probe=True, tmp_path=None, local_path=None, video=False, extract=None,
+    download=None,
 ):
     """
     Run _process_audio once on a real worker thread and return the stand-in user message.
 
     local_path (e.g. "music/file_3.m4a", needs tmp_path): self-hosted local mode, the
     file is written to tmp_path/<token>/<local_path> and getFile returns its container path.
+    video: process it as a video; extract replaces extract_audio_track (default
+    _fake_extract, needs tmp_path). download replaces the HTTP download (async, gets the path).
     """
+    if video and extract is None:
+        extract = _fake_extract(tmp_path)
     container_path = None
     if local_path:
         config = config or _local_config(tmp_path)
@@ -1149,6 +1172,8 @@ def _run_audio(
         file_path = container_path
 
         async def download_to_drive(self, path):
+            if download is not None:
+                return await download(path)
             with open(path, "wb") as f:
                 f.write(b"audio")
 
@@ -1165,12 +1190,15 @@ def _run_audio(
         if probe:
             monkeypatch.setattr(tb, "_probe_duration_sec", lambda path: 5.0)
         monkeypatch.setattr(tb, "transcribe_file", fake_transcribe)
+        if extract is not None:
+            monkeypatch.setattr(tb, "extract_audio_track", extract)
         update = SimpleNamespace(
             message=message or _DocMessage(),
             effective_user=SimpleNamespace(id=42),
         )
         await tb._process_audio(
-            update, SimpleNamespace(bot=_Bot()), file_id="f", file_name=file_name, file_size=5
+            update, SimpleNamespace(bot=_Bot()), file_id="f", file_name=file_name, file_size=5,
+            video=video,
         )
         if after is not None:
             await after()
@@ -2124,3 +2152,453 @@ def test_shared_file_cleanup_warning_does_not_leak_the_token(monkeypatch, tmp_pa
     warnings = [r.getMessage() for r in bot_log.records if r.levelno == logging.WARNING]
     assert any("<token>/" in w for w in warnings), warnings
     assert "TESTTOKENxyz" not in bot_log.text
+
+
+# --- video-input: video handler and document routing ---
+
+
+def test_create_bot_registers_a_video_handler(monkeypatch):
+    from telegram.ext import MessageHandler, filters
+
+    monkeypatch.setattr(tb, "cleanup_stale_temp_files", lambda **k: None)
+    app = tb.create_bot(model=object(), config=AppConfig(telegram_bot_token="123:abc"))
+    pairs = {
+        (h.filters, h.callback)
+        for group in app.handlers.values() for h in group if isinstance(h, MessageHandler)
+    }
+    assert (filters.VIDEO, tb.handle_video) in pairs
+    assert (filters.VOICE, tb.handle_voice) in pairs
+    assert (filters.AUDIO, tb.handle_audio) in pairs
+    assert (filters.Document.ALL, tb.handle_document) in pairs
+
+
+def _record_process_audio(monkeypatch):
+    calls = []
+
+    async def fake_process_audio(update, context, file_id, **kwargs):
+        calls.append(kwargs)
+
+    monkeypatch.setattr(tb, "_process_audio", fake_process_audio)
+    return calls
+
+
+def _video_update(**video):
+    update = _fake_update()
+    defaults = {"file_id": "v", "file_name": None, "mime_type": None, "file_size": 1}
+    update.message.video = SimpleNamespace(**{**defaults, **video})
+    return update
+
+
+def test_handle_video_default_names_follow_mime_type(monkeypatch):
+    calls = _record_process_audio(monkeypatch)
+    for mime in ("video/quicktime", "video/mp4", None):
+        asyncio.run(tb.handle_video(_video_update(mime_type=mime), _fake_context()))
+    assert [c["file_name"] for c in calls] == ["video.mov", "video.mp4", "video.mp4"]
+    assert all(c["video"] is True for c in calls)
+
+
+def test_handle_video_keeps_the_given_file_name_and_size(monkeypatch):
+    calls = _record_process_audio(monkeypatch)
+    update = _video_update(file_name="IMG_9269.MOV", mime_type="video/quicktime", file_size=30425164)
+    asyncio.run(tb.handle_video(update, _fake_context()))
+    assert calls == [{"file_name": "IMG_9269.MOV", "file_size": 30425164, "video": True}]
+
+
+def test_handle_document_routes_video_extensions_to_the_video_path(monkeypatch):
+    monkeypatch.setattr(tb, "_config", AppConfig())
+    calls = _record_process_audio(monkeypatch)
+    updates = []
+    for name in ("IMG_9269.MOV", "錄音.m4a"):
+        update = _fake_update()
+        update.message.document = SimpleNamespace(file_name=name, file_id="f", file_size=1)
+        asyncio.run(tb.handle_document(update, _fake_context()))
+        updates.append(update)
+    assert [c["video"] for c in calls] == [True, False]
+    assert all(not u.message.replies for u in updates)
+
+
+def test_animation_keeps_the_unsupported_reply(monkeypatch):
+    monkeypatch.setattr(tb, "_config", AppConfig())
+    calls = _record_process_audio(monkeypatch)
+    update = _fake_update()
+    update.message.animation = SimpleNamespace(file_name="giphy.mp4", file_id="g", file_size=1)
+    update.message.document = SimpleNamespace(file_name="giphy.mp4", file_id="g", file_size=1)
+    asyncio.run(tb.handle_document(update, _fake_context()))
+    assert update.message.replies == [tt.UNSUPPORTED_FILE]
+    assert calls == []
+
+
+def test_handle_video_rejects_oversized_before_download(monkeypatch, tmp_path):
+    monkeypatch.setattr(tb, "_config", _local_config(tmp_path))
+
+    class _Bot:
+        async def get_file(self, file_id, **kwargs):
+            raise AssertionError("get_file must not be called")
+
+    update = _video_update(file_name="big.mov", file_size=2100 * 1024 * 1024)
+    asyncio.run(tb.handle_video(update, SimpleNamespace(bot=_Bot())))
+    assert update.message.replies[0].startswith("⚠️ <b>檔案太大</b>（約 2100 MB）")
+
+
+# --- video-input: extraction in the bot ---
+
+
+def _shared_video(tmp_path):
+    return tmp_path / _TOKEN / "videos" / "file_7.mov"
+
+
+def _run_local_video(monkeypatch, tmp_path, fake_transcribe, **kwargs):
+    """A self-hosted video: getFile returns <token>/videos/file_7.mov, shown as IMG_9269.mov."""
+    return _run_audio(
+        monkeypatch, _RemoteModel(), fake_transcribe, file_name="IMG_9269.mov",
+        tmp_path=tmp_path, local_path="videos/file_7.mov", video=True, **kwargs,
+    )
+
+
+def test_video_in_local_mode_is_extracted_from_the_shared_file_without_copying(monkeypatch, tmp_path):
+    copies, seen, observed = [], [], {}
+    monkeypatch.setattr(tb.shutil, "copyfile", lambda *a, **k: copies.append(a))
+
+    def fake_transcribe(model, path, config, cancel_event=None, on_progress=None):
+        observed["path"] = path
+        observed["shared_exists"] = _shared_video(tmp_path).exists()
+        return _ok_transcribe(model, path, config)
+
+    message = _run_local_video(
+        monkeypatch, tmp_path, fake_transcribe, extract=_fake_extract(tmp_path, seen),
+    )
+    assert seen == [str(_shared_video(tmp_path))]
+    assert copies == []
+    assert observed == {"path": str(tmp_path / "asr_track_x" / "file_7.mov"), "shared_exists": True}
+    assert message.documents == ["IMG_9269_逐字稿.txt"]
+    assert not _shared_video(tmp_path).exists()
+    assert not (tmp_path / "asr_track_x").exists()
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        NoAudioTrackError("no audio stream"),
+        subprocess.CalledProcessError(1, ["ffprobe", "x"]),
+        RuntimeError("boom"),
+    ],
+    ids=["no-audio", "ffprobe-failed", "ffmpeg-failed"],
+)
+def test_local_mode_extraction_failures_leave_no_source(monkeypatch, tmp_path, error):
+    def failing_extract(src):
+        raise error
+
+    _run_local_video(
+        monkeypatch, tmp_path, lambda *a, **k: pytest.fail("must not transcribe"), extract=failing_extract,
+    )
+    assert not _shared_video(tmp_path).exists()
+    assert not tb._transcription_queue
+
+
+def test_video_duration_limit_uses_the_extracted_track(monkeypatch, tmp_path):
+    probed = []
+
+    def fake_probe(path):
+        probed.append(path)
+        return 18120.0
+
+    monkeypatch.setattr(tb, "_probe_duration_sec", fake_probe)
+    message = _run_local_video(
+        monkeypatch, tmp_path, lambda *a, **k: pytest.fail("must not transcribe"), probe=False,
+    )
+    track = tmp_path / "asr_track_x" / "file_7.mov"
+    assert probed == [str(track)]
+    assert message.sent[0].edits[-1].startswith("⚠️ <b>音檔太長</b>　IMG_9269.mov")
+    assert not track.exists() and not _shared_video(tmp_path).exists()
+
+
+@pytest.mark.parametrize(
+    "ending, expected",
+    [
+        ("result", "<b>轉錄完成</b>"),
+        ("error", "<b>轉錄失敗</b>"),
+        ("cancelled", "<b>已取消</b>"),
+        ("empty", "<b>沒有偵測到語音</b>"),
+    ],
+)
+def test_video_track_is_removed_after_every_ending(monkeypatch, tmp_path, ending, expected):
+    from src.transcriber import TranscriptionCancelled, TranscriptResult
+
+    def fake_transcribe(model, path, config, cancel_event=None, on_progress=None):
+        if ending == "error":
+            raise RuntimeError("遠端轉錄失敗：boom")
+        if ending == "cancelled":
+            raise TranscriptionCancelled("stop")
+        if ending == "empty":
+            return TranscriptResult()
+        return _ok_transcribe(model, path, config)
+
+    message = _run_local_video(monkeypatch, tmp_path, fake_transcribe)
+    assert expected in message.sent[0].edits[-1]
+    assert not (tmp_path / "asr_track_x" / "file_7.mov").exists()
+    assert not (tmp_path / "asr_track_x").exists()
+    assert not _shared_video(tmp_path).exists()
+
+
+def test_video_cancelled_during_download_removes_the_track(monkeypatch, tmp_path):
+    def probe_then_stop(path):
+        tb._transcription_queue[0].cancel_event.set()  # /stop right after the extraction
+        return 5.0
+
+    monkeypatch.setattr(tb, "_probe_duration_sec", probe_then_stop)
+    message = _run_local_video(
+        monkeypatch, tmp_path, lambda *a, **k: pytest.fail("must not transcribe"), probe=False,
+    )
+    assert message.sent[0].edits[-1] == "⏹️ <b>已取消</b>　IMG_9269.mov"
+    assert not (tmp_path / "asr_track_x").exists()
+
+
+def test_audio_path_never_calls_extraction(monkeypatch):
+    def must_not_extract(src):
+        raise AssertionError("audio must not be extracted")
+
+    message = _run_audio(monkeypatch, _RemoteModel(), _ok_transcribe, extract=must_not_extract)
+    assert "<b>轉錄完成</b>" in message.sent[0].edits[-1]
+    assert message.documents == ["a_逐字稿.txt"]
+
+
+def test_video_over_http_is_extracted_from_the_download_which_is_removed_at_once(monkeypatch, tmp_path):
+    seen, observed = [], {}
+
+    def fake_transcribe(model, path, config, cancel_event=None, on_progress=None):
+        observed["path"] = path
+        observed["download_exists"] = os.path.exists(seen[0])
+        return _ok_transcribe(model, path, config)
+
+    message = _run_audio(
+        monkeypatch, _RemoteModel(), fake_transcribe, file_name="clip.mp4", tmp_path=tmp_path,
+        video=True, extract=_fake_extract(tmp_path, seen),
+    )
+    [src] = seen
+    assert os.path.basename(src).startswith("tg_audio_") and src.endswith(".mp4")
+    assert observed == {
+        "path": str(tmp_path / "asr_track_x" / os.path.basename(src)), "download_exists": False,
+    }
+    assert message.sent[0].edits[-1].startswith("✅ <b>轉錄完成</b>　clip.mp4")
+    assert message.documents == ["clip_逐字稿.txt"]
+
+
+def test_video_extraction_failure_cleans_the_download(monkeypatch, tmp_path):
+    seen = []
+
+    def failing_extract(src):
+        seen.append(src)
+        raise RuntimeError("boom")
+
+    message = _run_audio(
+        monkeypatch, _RemoteModel(), lambda *a, **k: pytest.fail("must not transcribe"),
+        file_name="clip.mp4", video=True, extract=failing_extract,
+    )
+    assert message.sent[0].edits[-1] == tt.failed("clip.mp4")
+    assert len(tt.failed("clip.mp4").splitlines()) == 3
+    assert seen and not os.path.exists(seen[0])
+    assert not tb._transcription_queue
+
+
+def test_http_download_failure_removes_the_partial_download(monkeypatch, tmp_path):
+    downloads = []
+
+    async def partial_download(path):
+        downloads.append(path)
+        with open(path, "wb") as f:
+            f.write(b"part")
+        raise OSError("connection reset")
+
+    def must_not_extract(src):
+        raise AssertionError("must not extract after a failed download")
+
+    message = _run_audio(
+        monkeypatch, _RemoteModel(), lambda *a, **k: pytest.fail("must not transcribe"),
+        file_name="clip.mp4", video=True, extract=must_not_extract, download=partial_download,
+    )
+    assert "<b>轉錄失敗</b>" in message.sent[0].edits[-1]
+    [path] = downloads
+    assert os.path.basename(path).startswith("tg_audio_") and not os.path.exists(path)
+
+
+def _leaky_errors(path):
+    """Errors whose text carries the shared path (and so the token), as the subprocess layer raises them."""
+    return {
+        "ffmpeg-stderr": RuntimeError(f"ffmpeg audio track extraction failed (exit 1): {path}: No such file or directory"),
+        "timeout": subprocess.TimeoutExpired(cmd=["ffprobe", "-v", "error", "-i", path], timeout=1),
+        "ffprobe-failed": subprocess.CalledProcessError(1, ["ffprobe", "-v", "error", path]),
+        "oserror": OSError(errno.EACCES, "Permission denied", path),
+    }
+
+
+@pytest.mark.parametrize("kind", ["ffmpeg-stderr", "timeout", "ffprobe-failed", "oserror"])
+def test_extraction_errors_do_not_leak_the_token(monkeypatch, tmp_path, bot_log, kind):
+    def failing_extract(src):
+        raise _leaky_errors(src)[kind]
+
+    message = _run_local_video(
+        monkeypatch, tmp_path, lambda *a, **k: pytest.fail("must not transcribe"), extract=failing_extract,
+    )
+    assert message.sent[0].edits[-1] == tt.failed("IMG_9269.mov")
+    assert "<token>/videos/file_7.mov" in bot_log.text
+    assert "TESTTOKENxyz" not in bot_log.text
+    [error] = [r for r in bot_log.records if r.levelno == logging.ERROR]
+    logged = error.exc_info[1]
+    assert type(logged) is RuntimeError
+    assert "<token>/videos/file_7.mov" in str(logged)
+    assert logged.__cause__ is None and logged.__suppress_context__
+
+
+def test_probe_failure_reason_reaches_the_log(monkeypatch, tmp_path, bot_log):
+    def failing_extract(src):
+        raise subprocess.CalledProcessError(
+            1, ["ffprobe", src],
+            stderr=f"[mov,mp4,m4a,3gp,3g2,mj2 @ 0x1] moov atom not found\n{src}: Invalid data found when processing input\n",
+        )
+
+    message = _run_local_video(
+        monkeypatch, tmp_path, lambda *a, **k: pytest.fail("must not transcribe"), extract=failing_extract,
+    )
+    assert message.sent[0].edits[-1] == tt.failed("IMG_9269.mov")
+    assert "moov atom not found" in bot_log.text
+    assert "<token>/videos/file_7.mov" in bot_log.text
+    assert "TESTTOKENxyz" not in bot_log.text
+
+
+def test_audio_copy_error_does_not_leak_the_token(monkeypatch, tmp_path, bot_log):
+    def failing_copy(src, dst):
+        raise FileNotFoundError(errno.ENOENT, "No such file or directory", src)
+
+    monkeypatch.setattr(tb.shutil, "copyfile", failing_copy)
+    message = _run_audio(
+        monkeypatch, _RemoteModel(), lambda *a, **k: pytest.fail("must not transcribe"),
+        file_name="file_3.m4a", tmp_path=tmp_path, local_path="music/file_3.m4a",
+    )
+    assert message.sent[0].edits[-1] == tt.failed("file_3.m4a")
+    assert "<token>/music/file_3.m4a" in bot_log.text
+    assert "TESTTOKENxyz" not in bot_log.text
+
+
+def test_cancelling_the_handler_during_extraction_is_not_swallowed(monkeypatch, tmp_path):
+    import threading
+
+    started, release = threading.Event(), threading.Event()
+
+    def blocking_extract(src):
+        started.set()
+        release.wait(5)
+        raise RuntimeError("released after the handler was cancelled")
+
+    shared = _shared_video(tmp_path)
+    shared.parent.mkdir(parents=True)
+    shared.write_bytes(b"media")
+
+    class _File:
+        file_path = f"/var/lib/telegram-bot-api/{_TOKEN}/videos/file_7.mov"
+
+    class _Bot:
+        async def get_file(self, file_id, **kwargs):
+            return _File()
+
+    async def scenario():
+        monkeypatch.setattr(tb, "_model", _RemoteModel())
+        monkeypatch.setattr(tb, "_config", _local_config(tmp_path))
+        monkeypatch.setattr(tb, "_queue_notice_lock", asyncio.Lock())
+        monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
+        monkeypatch.setattr(tb, "extract_audio_track", blocking_extract)
+        update = SimpleNamespace(message=_DocMessage(), effective_user=SimpleNamespace(id=42))
+        task = asyncio.create_task(tb._process_audio(
+            update, SimpleNamespace(bot=_Bot()), file_id="f", file_name="IMG_9269.mov",
+            file_size=5, video=True,
+        ))
+        try:
+            await asyncio.to_thread(started.wait, 5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            release.set()
+
+    asyncio.run(scenario())
+
+
+def _no_audio_extract(src):
+    raise NoAudioTrackError("1 audio stream(s), none decodable: apac")
+
+
+def test_video_without_audio_track_gets_its_own_message_and_skips_the_slot(monkeypatch, tmp_path):
+    message = _run_local_video(
+        monkeypatch, tmp_path, lambda *a, **k: pytest.fail("must not transcribe"), extract=_no_audio_extract,
+    )
+    # The only edit is the ending: taking the slot would first draw the step list
+    assert message.sent[0].edits == [
+        "⚠️ <b>影片沒有可用的音軌</b>　IMG_9269.mov\n找不到能處理的聲音，請確認影片有錄到聲音。"
+    ]
+
+
+def test_no_audio_warning_does_not_leak_the_token(monkeypatch, tmp_path, bot_log):
+    _run_local_video(
+        monkeypatch, tmp_path, lambda *a, **k: pytest.fail("must not transcribe"), extract=_no_audio_extract,
+    )
+    assert "<token>/videos/file_7.mov" in bot_log.text
+    assert "TESTTOKENxyz" not in bot_log.text
+
+
+def test_no_audio_reply_edit_failure_is_swallowed(monkeypatch, tmp_path):
+    from telegram.error import BadRequest
+
+    class _DeletedStatus(_FakeSentMessage):
+        async def edit_text(self, text):
+            raise BadRequest("Message to edit not found")
+
+    class _Message(_DocMessage):
+        async def reply_text(self, text, reply_markup=None):
+            await super().reply_text(text, reply_markup)
+            self.sent[-1] = _DeletedStatus()
+            return self.sent[-1]
+
+    _run_local_video(
+        monkeypatch, tmp_path, lambda *a, **k: pytest.fail("must not transcribe"),
+        extract=_no_audio_extract, message=_Message(),
+    )
+    assert not tb._transcription_queue
+    assert not _shared_video(tmp_path).exists()
+
+
+def test_video_without_audio_track_lets_the_next_file_run(monkeypatch, tmp_path):
+    class _File:
+        file_path = None
+
+        async def download_to_drive(self, path):
+            with open(path, "wb") as f:
+                f.write(b"media")
+
+    class _Bot:
+        async def get_file(self, file_id, **kwargs):
+            return _File()
+
+    async def scenario():
+        monkeypatch.setattr(tb, "_model", _RemoteModel())
+        monkeypatch.setattr(tb, "_config", AppConfig())
+        monkeypatch.setattr(tb, "_transcribe_lock", asyncio.Lock())
+        monkeypatch.setattr(tb, "_queue_notice_lock", asyncio.Lock())
+        monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
+        monkeypatch.setattr(tb, "_probe_duration_sec", lambda path: 5.0)
+        monkeypatch.setattr(tb, "transcribe_file", _ok_transcribe)
+        monkeypatch.setattr(tb, "extract_audio_track", _no_audio_extract)
+        video_update, audio_update = (
+            SimpleNamespace(message=_DocMessage(), effective_user=SimpleNamespace(id=42)) for _ in range(2)
+        )
+        context = SimpleNamespace(bot=_Bot())
+        await asyncio.gather(
+            tb._process_audio(video_update, context, "v", file_name="silent.mp4", file_size=5, video=True),
+            tb._process_audio(audio_update, context, "a", file_name="b.m4a", file_size=5),
+        )
+        assert video_update.message.sent[0].edits[-1] == tt.no_audio_track("silent.mp4")
+        assert "前面還有 1 件" in audio_update.message.replies[0]
+        assert "<b>轉錄完成</b>" in audio_update.message.sent[0].edits[-1]
+        assert audio_update.message.documents == ["b_逐字稿.txt"]
+        assert not tb._transcription_queue
+
+    asyncio.run(scenario())
+
