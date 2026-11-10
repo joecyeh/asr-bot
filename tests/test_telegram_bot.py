@@ -2691,3 +2691,64 @@ def test_cleanup_stale_shared_files_tolerates_missing_dirs_and_remove_errors(mon
     assert any(r.levelno == logging.WARNING for r in bot_log.records)
     assert "<token>/videos/" in bot_log.text
     assert "TESTTOKENxyz" not in bot_log.text
+
+
+# --- check-whitelist-first: the receive handlers check the whitelist first ---
+
+
+# (handler, message attribute, file name); a voice message is always handled as voice.ogg
+_RECEIVE_KINDS = [
+    (tb.handle_voice, "voice", "voice.ogg"),
+    (tb.handle_audio, "audio", "secret-a.m4a"),
+    (tb.handle_document, "document", "secret-d.m4a"),
+    (tb.handle_video, "video", "secret-v.MOV"),
+]
+
+
+def _receive_update(attr, file_name, user_id):
+    update = _fake_update(user_id)
+    setattr(update.message, attr, SimpleNamespace(
+        file_id="f", file_name=file_name, file_size=1, mime_type=None,
+    ))
+    return update
+
+
+def _whitelist_only_1(monkeypatch):
+    config = AppConfig()
+    config.telegram_allowed_user_ids = frozenset({1})
+    monkeypatch.setattr(tb, "_config", config)
+
+
+def test_outsider_sending_an_unsupported_file_only_gets_unauthorized(monkeypatch):
+    _whitelist_only_1(monkeypatch)
+    for handler, attr, _ in _RECEIVE_KINDS:
+        if attr not in ("audio", "document"):
+            continue
+        update = _receive_update(attr, "evil.exe", user_id=999)
+        asyncio.run(handler(update, _fake_context()))
+        assert update.message.replies == [tt.UNAUTHORIZED], attr
+
+
+def test_outsider_is_rejected_for_every_kind_without_logging_the_file_name(monkeypatch, bot_log):
+    _whitelist_only_1(monkeypatch)
+    monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
+    for handler, attr, name in _RECEIVE_KINDS:
+        bot_log.clear()
+        update = _receive_update(attr, name, user_id=999)
+        asyncio.run(handler(update, _fake_context()))
+        assert update.message.replies == [tt.UNAUTHORIZED], attr
+        assert not tb._transcription_queue, attr
+        records = [(r.levelno, r.getMessage()) for r in bot_log.records]
+        assert len(records) == 1 and records[0][0] == logging.WARNING, records
+        assert "999" in records[0][1], records
+        assert name not in bot_log.text, attr
+
+
+def test_whitelisted_user_files_reach_the_receive_flow(monkeypatch):
+    _whitelist_only_1(monkeypatch)
+    calls = _record_process_audio(monkeypatch)
+    for handler, attr, name in _RECEIVE_KINDS:
+        update = _receive_update(attr, name, user_id=1)
+        asyncio.run(handler(update, _fake_context()))
+        assert update.message.replies == [], attr
+    assert [c["file_name"] for c in calls] == [name for _, _, name in _RECEIVE_KINDS]
