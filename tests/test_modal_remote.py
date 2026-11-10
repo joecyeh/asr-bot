@@ -746,6 +746,17 @@ def test_failed_cancel_on_timeout_logs_call_id(modal_credentials, audio):
     assert "fc-123" in engine._logger.text("ERROR")
 
 
+def test_submitted_job_logs_call_id(modal_credentials, audio):
+    """A killed process cannot cancel its job; the logged call id lets the owner cancel it by hand."""
+    backend = _FakeBackend()
+    backend.poll_script = [_two_segments()]
+    engine = _spied(_engine(backend))
+
+    engine.transcribe_remote(audio)
+
+    assert "fc-123" in engine._logger.text("INFO")
+
+
 # --- 4.9 Sweeping leftover uploads ---
 
 _NOW = 1_800_000_000.0
