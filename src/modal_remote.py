@@ -421,6 +421,8 @@ class RemoteTranscriber(ASRModelBase):
                 # as the thread starts
                 spawn_call.start()
                 handle = spawn_call.result(self._sdk_timeout_sec)
+                # A killed process cannot cancel its job; this id lets it be cancelled by hand
+                self._logger.info(f"Remote job submitted (call id: {handle.call_id})")
             except KeyboardInterrupt:
                 # Ctrl-C during submission: the cloud may have accepted the job, so wait
                 # for the handle and cancel it
