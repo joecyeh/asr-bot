@@ -895,6 +895,8 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     """Handle a voice message."""
     if update.message is None or update.effective_user is None:
         return  # channel_post and other non-private updates: no user to authorize, so ignore
+    if await _reject_if_unauthorized(update):
+        return
     logger = _get_logger()
     logger.info(f"Voice message received from user {update.effective_user.id}")
     voice = update.message.voice
@@ -908,6 +910,8 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     """Handle an audio file."""
     if update.message is None or update.effective_user is None:
         return  # channel_post and other non-private updates: no user to authorize, so ignore
+    if await _reject_if_unauthorized(update):
+        return
     logger = _get_logger()
     audio = update.message.audio
 
@@ -928,6 +932,8 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     """Handle a document upload (an audio or video file, told apart by its extension)."""
     if update.message is None or update.effective_user is None:
         return  # channel_post and other non-private updates: no user to authorize, so ignore
+    if await _reject_if_unauthorized(update):
+        return
     logger = _get_logger()
     doc = update.message.document
 
@@ -958,6 +964,8 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     """Handle a video message: Telegram guarantees it is a video, so it is never rejected by name or type."""
     if update.message is None or update.effective_user is None:
         return  # channel_post and other non-private updates: no user to authorize, so ignore
+    if await _reject_if_unauthorized(update):
+        return
     logger = _get_logger()
     video = update.message.video
     name = video.file_name or ("video.mov" if video.mime_type == "video/quicktime" else "video.mp4")
