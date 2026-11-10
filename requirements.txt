@@ -14,6 +14,9 @@
 # separate test requirements list is left for later.
 torch
 torchaudio
+# soundfile: a torchaudio backend that does not depend on the system FFmpeg (torchaudio
+# 2.6 only loads FFmpeg 4-6); the GPU image's main environment installs it too
+soundfile
 silero-vad
 numpy
 
