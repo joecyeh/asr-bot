@@ -142,18 +142,24 @@ def test_validate_wav_output_accepts_a_16k_file_of_the_expected_length(tmp_path)
 
 
 @pytest.mark.parametrize(
-    "rate, seconds, reason",
-    [(8_000, 10.0, "sample rate"), (16_000, 5.0, "length"), (16_000, 0, "missing or empty")],
+    "rate, seconds, expected, reason",
+    [
+        (8_000, 10.0, 10.0, "sample rate"),
+        (16_000, 5.0, 10.0, "length"),
+        (16_000, None, 10.0, "missing or empty"),  # a zero-byte file
+        # Only a WAV header: 0 seconds is within the 2-second tolerance of a short input
+        (16_000, 0.0, 1.5, "no samples"),
+    ],
 )
-def test_validate_wav_output_rejects_a_wrong_rate_length_or_empty_file(tmp_path, rate, seconds, reason):
+def test_validate_wav_output_rejects_a_wrong_rate_length_or_empty_file(tmp_path, rate, seconds, expected, reason):
     import src.audio_utils as au
 
-    path = _silent_wav(tmp_path / "bad.wav", rate, seconds)
-    if not seconds:
+    path = _silent_wav(tmp_path / "bad.wav", rate, seconds or 0)
+    if seconds is None:
         open(path, "wb").close()
 
     with pytest.raises(RuntimeError, match=reason):
-        au._validate_wav_output(path, expect_duration_sec=10.0)
+        au._validate_wav_output(path, expect_duration_sec=expected)
 
 
 def test_separate_vocals_logs_the_model_the_runner_loaded(monkeypatch, tmp_path, caplog):
