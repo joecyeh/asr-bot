@@ -62,6 +62,7 @@ def main() -> None:
     parser.add_argument("--mix-ratio", type=float, default=0.8)
     args = parser.parse_args()
 
+    import soundfile as sf
     import torch
     import torchaudio
     from demucs.apply import apply_model
@@ -76,9 +77,9 @@ def main() -> None:
     sources = getattr(model, "sources", None) or model.models[0].sources
     vocals_idx = sources.index("vocals")
 
-    info = torchaudio.info(args.wav)
-    total_frames = info.num_frames
-    in_sr = info.sample_rate
+    info = sf.info(args.wav)
+    total_frames = info.frames
+    in_sr = info.samplerate
     chunk_frames = int(CHUNK_SEC * in_sr)
     ctx_frames = int(CONTEXT_SEC * in_sr)
 
@@ -96,9 +97,11 @@ def main() -> None:
         # Read with context (the full waveform never goes to the GPU, nor whole into RAM)
         read_start = max(0, pos - ctx_frames)
         read_end = min(total_frames, pos + chunk_frames + ctx_frames)
-        wave, sr = torchaudio.load(
-            args.wav, frame_offset=read_start, num_frames=read_end - read_start
+        data, sr = sf.read(
+            args.wav, start=read_start, frames=read_end - read_start, dtype="float32", always_2d=True
         )
+        # soundfile returns [frames, channels]; Demucs takes [channels, frames]
+        wave = torch.from_numpy(data).T.contiguous()
         wave = convert_audio(wave, sr, model_sr, model.audio_channels)
 
         ref = wave.mean(0)
@@ -148,9 +151,8 @@ def main() -> None:
     mix_full = torch.cat(mix_parts, dim=1).clamp(-1.0, 1.0)
     orig_full = torch.cat(orig_parts, dim=1).clamp(-1.0, 1.0)
     n = min(mix_full.shape[1], orig_full.shape[1])
-    save_kwargs = {"encoding": "PCM_S", "bits_per_sample": 16}
-    torchaudio.save(args.out_mix, mix_full[:, :n], OUT_SR, **save_kwargs)
-    torchaudio.save(args.out_original, orig_full[:, :n], OUT_SR, **save_kwargs)
+    sf.write(args.out_mix, mix_full[:, :n].T.numpy(), OUT_SR, subtype="PCM_16")
+    sf.write(args.out_original, orig_full[:, :n].T.numpy(), OUT_SR, subtype="PCM_16")
 
     print(json.dumps({"ok": True}))
 

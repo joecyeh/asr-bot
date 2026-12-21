@@ -309,14 +309,14 @@ def extract_audio_track(src: str, output_dir: str | None = None) -> str:
 
 def _validate_wav_output(path: str, expect_duration_sec: float) -> None:
     """Validate the runner's WAV output: it exists, decodes, is 16kHz and has a sensible length."""
-    import torchaudio
+    import soundfile as sf
 
     if not os.path.isfile(path) or os.path.getsize(path) == 0:
         raise RuntimeError(f"Vocal separation output is missing or empty: {path}")
-    info = torchaudio.info(path)
-    if info.sample_rate != 16_000:
-        raise RuntimeError(f"Vocal separation output has an unexpected sample rate: {info.sample_rate}")
-    duration = info.num_frames / info.sample_rate
+    info = sf.info(path)
+    if info.samplerate != 16_000:
+        raise RuntimeError(f"Vocal separation output has an unexpected sample rate: {info.samplerate}")
+    duration = info.frames / info.samplerate
     if abs(duration - expect_duration_sec) > max(2.0, expect_duration_sec * 0.02):
         raise RuntimeError(
             f"Vocal separation output has an unexpected length: {duration:.1f}s (expected {expect_duration_sec:.1f}s)"
@@ -347,7 +347,7 @@ def separate_vocals(
     import json
     import subprocess
 
-    import torchaudio
+    import soundfile as sf
 
     runner = os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -355,7 +355,7 @@ def separate_vocals(
         "vocal_separate.py",
     )
     # Both output paths start as None and are created inside the try, so when the
-    # second mkstemp or torchaudio.info fails, the empty file already created does not
+    # second mkstemp or sf.info fails, the empty file already created does not
     # leak in /tmp
     mix_path = None
     orig_path = None
@@ -365,8 +365,8 @@ def separate_vocals(
         fd, orig_path = tempfile.mkstemp(suffix=".wav", prefix="vocorig_")
         os.close(fd)
 
-        info = torchaudio.info(hq_wav_path)
-        duration_sec = info.num_frames / info.sample_rate
+        info = sf.info(hq_wav_path)
+        duration_sec = info.frames / info.samplerate
         # Timeout from the audio length (the GPU RTF is far below 2x; this is a safe
         # value that also covers a CPU fallback)
         timeout_sec = max(3600, int(duration_sec * 2))
