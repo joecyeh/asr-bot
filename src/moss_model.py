@@ -58,7 +58,7 @@ _EDGE_PAD_SEC = 1.0
 # of the content
 _MIN_WINDOW_SEC = 60.0
 # The output token limit must cover the timestamps and speaker labels of short replies:
-# 5 minutes of a coaching session's original audio needed 3760 tokens, and the old
+# 5 minutes of original audio from a dense conversation needed 3760 tokens, and the old
 # 10/sec + 512 cut off at about 4:45. A finite limit still stops looping output, while
 # dense conversation can reach EOS normally.
 _MAX_NEW_TOKENS_PER_SEC = 16
