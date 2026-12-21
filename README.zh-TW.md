@@ -106,7 +106,8 @@ uv pip install --python .venv/bin/python \
 uv pip install --python .venv/bin/python -r requirements.txt
 ```
 
-torch 從 CPU 版的索引安裝，因為這台主機不執行模型；其餘套件的版本都釘在 `requirements.txt`。
+torch 從 CPU 版的索引安裝，因為這台主機不執行模型；其餘套件在 `requirements.txt`
+都釘確切版本，只有 certifi 設最低版本。
 
 ### 2. 在 Modal 部署 GPU 端
 
@@ -119,9 +120,12 @@ torch 從 CPU 版的索引安裝，因為這台主機不執行模型；其餘套
 .venv/bin/modal run modal_weights.py
 ```
 
+Modal 1.7 起不再用 2024.10 或更早的 Image Builder 版本建映像；本專案用 2026.10（Debian 13）建置。
+部署前先確認工作區或環境的建置版本：`modal workspace settings list`、`modal environment list`。
+
 映像裡的三個環境都用 Python 3.13.18：主環境（torch 2.6.0、Silero VAD 6.2.1）、MOSS 環境
-（torch 2.8.0、transformers 5.16.1、預編譯的 flash-attn 2.8.3）與 Demucs 環境（torch 2.8.0、
-Demucs 4.1.0）。轉檔用 FFmpeg 9.1 的靜態建置（BtbN）；映像不裝 apt 的 FFmpeg，WAV 的讀寫用
+（torch 2.8.0、transformers 5.16.1、預編譯的 flash-attn 2.8.3.post1）與 Demucs 環境（torch 2.8.0、
+Demucs 4.1.0）。轉檔用 FFmpeg 9.1 的靜態建置（FFmpeg-Builds）；映像不裝 apt 的 FFmpeg，WAV 的讀寫用
 soundfile。
 
 ### 3. 設定
