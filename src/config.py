@@ -58,8 +58,8 @@ class AppConfig:
     # queue; CLI mode has no such limit (a deliberate run)
     max_audio_duration_sec: float = 14400.0
 
-    # MOSS-Transcribe-Diarize sidecar (Python 3.12 + transformers 5); it labels
-    # speakers and times by itself
+    # MOSS-Transcribe-Diarize sidecar (its own environment: torch 2.8 +
+    # transformers 5); it labels speakers and times by itself
     moss_python: str = f"{_ENVS_BASE}/venv_moss/bin/python"
     moss_model_dir: str = f"{_ENVS_BASE}/pretrained_models/MOSS-Transcribe-Diarize"
     moss_port: int = 8083

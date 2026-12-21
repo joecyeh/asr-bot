@@ -75,7 +75,7 @@ MOSS 把整檔切成不超過 `MOSS_WINDOW_SEC`（預設 600 秒）的視窗。�
 ## 系統需求
 
 - Linux 或 WSL2 主機，裝有 `uv`、Git 與 FFmpeg（bot 用 `ffprobe` 讀音檔長度，bot 與 CLI 用 `ffmpeg` 抽出影片的音軌）；不需要 GPU
-- **主環境**：Python 3.10（torch 是給容器側模組的單元測試用的）
+- **主環境**：Python 3.13（torch 是給容器側模組的單元測試用的）
 - 綁好付款方式的 [Modal](https://modal.com) 帳號，才能用 GPU
 
 在 WSL2 中，請將 repository 與 Telegram API 資料放在 ext4 檔案系統，不要放在 `/mnt/*`。
@@ -91,20 +91,22 @@ MOSS 把整檔切成不超過 `MOSS_WINDOW_SEC`（預設 600 秒）的視窗。�
 ```bash
 sudo apt update
 sudo apt install -y ca-certificates curl ffmpeg git
-curl -LsSf https://astral.sh/uv/install.sh | sh
+curl -LsSf https://astral.sh/uv/0.14.0/install.sh | sh
 ```
 
-若安裝後找不到 `uv`，請重新開啟 shell。
+若安裝後找不到 `uv`，請重新開啟 shell。後面的步驟需要 uv 0.14.0 以上，從這一版才有 Python 3.13.18。
 
 ### 1. 主環境
 
 ```bash
-uv venv --python 3.10 .venv
+uv venv --python 3.13.18 .venv
 uv pip install --python .venv/bin/python \
     torch==2.6.0 torchaudio==2.6.0 \
-    --index-url https://download.pytorch.org/whl/cu124
+    --index-url https://download.pytorch.org/whl/cpu
 uv pip install --python .venv/bin/python -r requirements.txt
 ```
+
+torch 從 CPU 版的索引安裝，因為這台主機不執行模型；其餘套件的版本都釘在 `requirements.txt`。
 
 ### 2. 在 Modal 部署 GPU 端
 
@@ -117,9 +119,10 @@ uv pip install --python .venv/bin/python -r requirements.txt
 .venv/bin/modal run modal_weights.py
 ```
 
-映像內含 MOSS 環境（Python 3.12、torch 2.8.0、transformers 5.16.1、預編譯的 flash-attn
-2.8.3）、Demucs 環境（Python 3.11、torch 2.8.0、Demucs 4.1.0）與 FFmpeg 8.1 的靜態建置（BtbN）
-供轉檔；apt 的 FFmpeg 5.1 只留給 torchaudio 的函式庫。
+映像裡的三個環境都用 Python 3.13.18：主環境（torch 2.6.0、Silero VAD 6.2.1）、MOSS 環境
+（torch 2.8.0、transformers 5.16.1、預編譯的 flash-attn 2.8.3）與 Demucs 環境（torch 2.8.0、
+Demucs 4.1.0）。轉檔用 FFmpeg 9.1 的靜態建置（BtbN）；映像不裝 apt 的 FFmpeg，WAV 的讀寫用
+soundfile。
 
 ### 3. 設定
 
@@ -227,7 +230,7 @@ bot 照常收檔，把原始音檔（影片則是抽出的音軌）上傳到 GPU
 ## 開發
 
 ```bash
-uv pip install --python .venv/bin/python pytest
+uv pip install --python .venv/bin/python pytest==9.2.0
 .venv/bin/python -m pytest -q      # 單元測試；純 CPU，不需 GPU 或權重
 ```
 

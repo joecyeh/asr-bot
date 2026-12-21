@@ -1,7 +1,7 @@
 """
 MOSS-Transcribe-Diarize sidecar server.
 
-Runs resident in its own Python 3.12 environment (venv_moss: torch 2.8 + transformers 5),
+Runs resident in its own Python 3.13 environment (venv_moss: torch 2.8 + transformers 5),
 and the bot's main process calls it over localhost HTTP. Uses only the standard library
 + transformers remote code (the modeling / processing files shipped in the weights
 directory); the upstream package is not installed.

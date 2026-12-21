@@ -3,6 +3,10 @@
 #
 # MOSS-Transcribe-Diarize and Demucs run in their own environments inside the GPU
 # container (modal_app.py), not from this list.
+#
+# Every package has an exact version; certifi keeps a minimum instead. The packages
+# the GPU image's main environment also installs carry the same versions as
+# modal_app.py (tests/test_dependency_pins.py compares the two).
 # ==========================================
 
 # --- Audio processing ---
@@ -11,26 +15,27 @@
 # torch / torchaudio / silero-vad / numpy: the bot and CLI no longer import them, but the
 # container-side modules (src/vad.py, src/transcriber.py, src/moss_model.py) do, and
 # their unit tests run in this environment (locally and in CI). Moving them to a
-# separate test requirements list is left for later.
-torch
-torchaudio
-# soundfile: a torchaudio backend that does not depend on the system FFmpeg (torchaudio
-# 2.6 only loads FFmpeg 4-6); the GPU image's main environment installs it too
-soundfile
-silero-vad
-numpy
+# separate test requirements list is left for later. Install the CPU build of torch
+# and torchaudio first (see the README); the bot host uses no GPU.
+torch==2.6.0
+torchaudio==2.6.0
+# soundfile: reads and writes WAV files for the container-side modules without the
+# system FFmpeg libraries; the GPU image's main environment installs it too
+soundfile==0.14.0
+silero-vad==6.2.1
+numpy==2.5.5
 
 # --- Text processing ---
 # opencc-python-reimplemented: pure-Python OpenCC (s2twp); MOSS outputs Simplified
 # Chinese, and src/moss_model.py converts it in the GPU container
-opencc-python-reimplemented
+opencc-python-reimplemented==0.1.7
 
 # --- Telegram Bot ---
-python-telegram-bot>=21.0
+python-telegram-bot==22.8
 
 # --- Tools ---
-python-dotenv
-modal~=1.6.0
+python-dotenv==1.2.4
+modal==1.7.1
 # CA bundle the Modal client and the Telegram HTTPS calls trust; the 2026-10-20
 # advisory on the eMudhra/emSign certificates asks for at least 2026.10.19
 certifi>=2026.10.19

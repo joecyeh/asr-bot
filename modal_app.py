@@ -30,65 +30,73 @@ MOSS_PY = f"{REPO}/envs/venv_moss/bin/python"
 DIAR_PY = f"{REPO}/envs/venv_diar/bin/python"
 MOSS_WEIGHTS = f"{MODELS_MOUNT}/MOSS-Transcribe-Diarize"
 TORCH_CU126 = "https://download.pytorch.org/whl/cu126"
+# One Python version for the image's three environments, written out in full so a
+# rebuild does not pick up a newer patch release
+PYTHON_VERSION = "3.13.18"
+# The main environment's packages. Those that requirements.txt also lists carry the
+# same versions there (tests/test_dependency_pins.py compares the two)
+MAIN_ENV_TORCH = ["torch==2.6.0", "torchaudio==2.6.0"]
+MAIN_ENV_PACKAGES = [
+    "silero-vad==6.2.1",
+    "numpy==2.5.5",
+    "soundfile==0.14.0",
+    "opencc-python-reimplemented==0.1.7",
+    "python-dotenv==1.2.4",
+    "huggingface_hub==2.8.0",
+    "certifi>=2026.10.19",
+]
 # The kvcache kernel of fast decoding needs flash-attn; without it the sidecar silently
 # falls back to hf (twice as slow)
 FLASH_ATTN_WHEEL = (
     "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3.post1/"
-    "flash_attn-2.8.3.post1%2Bcu12torch2.8cxx11abiTRUE-cp312-cp312-linux_x86_64.whl"
+    "flash_attn-2.8.3.post1%2Bcu12torch2.8cxx11abiTRUE-cp313-cp313-linux_x86_64.whl"
 )
-# apt's ffmpeg 5.1 misreads ISO/IEC 23003-5 PCM tracks in MP4 (ipcm / fpcm), so
-# conversions run a static 8.1 build placed ahead of it on PATH; the apt package
-# stays for the libav libraries that torchaudio loads. BtbN keeps month-end builds
-# for two years
+# Conversions run this static FFmpeg build, checked against the SHA-256 below. The
+# image has no apt ffmpeg: nothing in the container calls ffprobe, and WAV files are
+# read and written with soundfile, which needs no FFmpeg libraries. BtbN keeps
+# month-end builds for two years
 FFMPEG_URL = (
-    "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-09-30-13-08/"
-    "ffmpeg-n8.1.3-9-g29e619e767-linux64-lgpl-8.1.tar.xz"
+    "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/"
+    "ffmpeg-n9.1-7-gb19b76de55-linux64-lgpl-9.1.tar.xz"
 )
-FFMPEG_SHA256 = "dfa863a00ca81f1bdf58a372b18cff4820f0017e55de32778de8ecd8ed92a02e"
-FFMPEG_DIR = "ffmpeg-n8.1.3-9-g29e619e767-linux64-lgpl-8.1"
+FFMPEG_SHA256 = "bf268ec74d429d326b1aabcce78012d463f383ada0a2d1c438f9343a753cb1d6"
+FFMPEG_DIR = "ffmpeg-n9.1-7-gb19b76de55-linux64-lgpl-9.1"
 
 image = (
-    modal.Image.debian_slim(python_version="3.10")
+    modal.Image.debian_slim(python_version=PYTHON_VERSION)
     # gcc / libc6-dev: Triton needs a C compiler to build the kernel launchers for
     # torch.compile
-    .apt_install("ffmpeg", "gcc", "libc6-dev", "libgomp1")
-    # Main environment: VAD, windowing and post-processing at the bot side's versions
+    .apt_install("gcc", "libc6-dev", "libgomp1")
+    # Main environment: VAD, windowing and post-processing
     # Pin the uv that Modal copies into the image to run these installs (/.uv/uv,
     # latest when unset); the uv installed below is a separate binary
     .uv_pip_install(
-        "torch==2.6.0", "torchaudio==2.6.0",
+        *MAIN_ENV_TORCH,
         index_url="https://download.pytorch.org/whl/cu124",
-        uv_version="0.13.5",
+        uv_version="0.14.0",
     )
-    .uv_pip_install(
-        "silero-vad==6.2.1",
-        "numpy==2.2.6",
-        "soundfile==0.13.1",
-        "opencc-python-reimplemented==0.1.7",
-        "python-dotenv==1.2.2",
-        "huggingface_hub==0.36.2",
-        "certifi>=2026.10.19",
-        uv_version="0.13.5",
-    )
-    # pip_install runs pip; the pip and uv versions follow the 2026-10-20
-    # eMudhra/emSign CA advisory
-    .run_commands("pip install --upgrade 'pip>=26.2.2'")
-    .pip_install("uv==0.13.5")
+    .uv_pip_install(*MAIN_ENV_PACKAGES, uv_version="0.14.0")
+    # pip_install runs pip, so its version is pinned as well; pip and uv are both
+    # newer than the versions picked for the 2026-10-20 eMudhra/emSign CA advisory
+    .run_commands("pip install 'pip==26.3.1'")
+    .pip_install("uv==0.14.0")
     .run_commands(
         # MOSS sidecar environment, with a prebuilt flash-attn
-        f"uv venv --python 3.12 {REPO}/envs/venv_moss",
+        f"uv venv --python {PYTHON_VERSION} {REPO}/envs/venv_moss",
         f"uv pip install --python {MOSS_PY} torch==2.8.0 torchaudio==2.8.0 --index-url {TORCH_CU126}",
-        # Versions follow the local venv_moss that is known to run (transformers 5.16.1
-        # needs safetensors>=0.8)
+        # A set of versions known to run together (transformers 5.16.1 needs
+        # safetensors>=0.8)
         f"uv pip install --python {MOSS_PY} transformers==5.16.1 safetensors==0.8.0 "
         "tokenizers==0.23.1 huggingface-hub==1.29.0 numpy==2.5.2 soundfile==0.14.0 "
         "'certifi>=2026.10.19'",
         f"uv pip install --python {MOSS_PY} {FLASH_ATTN_WHEEL}",
         # Demucs environment: only what vocal separation needs
-        f"uv venv --python 3.11 {REPO}/envs/venv_diar",
+        f"uv venv --python {PYTHON_VERSION} {REPO}/envs/venv_diar",
         f"uv pip install --python {DIAR_PY} torch==2.8.0 torchaudio==2.8.0 --index-url {TORCH_CU126}",
-        # demucs 4.1.0 imports numpy on Linux without declaring it as a dependency
-        f"uv pip install --python {DIAR_PY} demucs==4.1.0 numpy==2.4.6 'certifi>=2026.10.19'",
+        # demucs 4.1.0 imports numpy on Linux without declaring it as a dependency;
+        # soundfile reads and writes the WAV files of sidecar/vocal_separate.py
+        f"uv pip install --python {DIAR_PY} demucs==4.1.0 numpy==2.4.6 soundfile==0.14.0 "
+        "'certifi>=2026.10.19'",
     )
     # Last in the chain so a new ffmpeg version rebuilds only these two layers
     .apt_install("curl", "xz-utils")
