@@ -300,6 +300,39 @@ behaviour (decode speed, VRAM, multi-file residency) is covered by the tools in
 The Telegram interface is in Traditional Chinese on purpose; code comments,
 docstrings and logs are in English.
 
+### Development process
+
+I developed my AI coding workflow while building this bot. AI coding agents
+write the code. I set the requirements, decide what to merge, and choose whether
+and when to deploy. The diagram shows a typical change.
+
+```mermaid
+flowchart TD
+    S["Claude drafts the spec"] --> A{{"I review the spec summary<br/>and decide whether to proceed"}}
+    A --> T["Claude writes a failing test,<br/>then makes it pass"]
+    T --> C["Claude reviews the change<br/>in a fresh session"]
+    T --> G["GPT reviews the change<br/>in a fresh session"]
+    C --> F["A bug reported in review must be<br/>reproduced before it can be fixed"]
+    G --> F
+    F --> M{{"I decide whether to merge"}}
+    M --> D{{"I decide whether and when to deploy"}}
+```
+
+For each scenario in the spec that can be tested automatically, Claude confirms
+that the test fails before implementing the behaviour. Each reviewer
+independently looks for bugs and gaps in test coverage without seeing the coding
+conversation.
+
+The highest risk level that applies to a change determines the process. For
+example, a one-line permissions fix is high risk even when the expected
+behaviour is clear.
+
+| Change | Spec | Independent code review (default) |
+|---|---|---|
+| Low risk (e.g. docs or a one- or two-line fix with clear expected behaviour) | None | None (Claude self-checks) |
+| Typical (see diagram above) | Written | One round |
+| High risk (e.g. billing, deployment settings, file deletion or potential data loss) | Written and independently reviewed | Two rounds |
+
 ---
 
 ## 📁 Project Layout
