@@ -75,9 +75,10 @@ def test_detect_speech_segments_passes_threshold(monkeypatch, tmp_path):
 
 def test_detect_speech_segments_gives_vad_one_16k_float32_channel(monkeypatch, tmp_path):
     """A 48kHz stereo file reaches the VAD model as one 16kHz float32 channel, the mean of left and right."""
-    stereo = np.empty((24_000, 2), dtype="float32")  # half a second
-    stereo[:, 0] = 0.5
-    stereo[:, 1] = -0.25
+    # Half a second; the channel mean is 0.125 in the first half and -0.2 in the second
+    stereo = np.empty((24_000, 2), dtype="float32")
+    stereo[:12_000] = (0.5, -0.25)
+    stereo[12_000:] = (-0.5, 0.1)
     wav_path = str(tmp_path / "stereo.wav")
     sf.write(wav_path, stereo, 48_000, subtype="PCM_16")
 
@@ -96,8 +97,10 @@ def test_detect_speech_segments_gives_vad_one_16k_float32_channel(monkeypatch, t
     waveform = received["waveform"]
     assert waveform.dtype == torch.float32
     assert waveform.shape == (8_000,)
-    # Constant channels: away from the resampling filter's edges their mean is 0.125
-    assert torch.allclose(waveform[1_000:-1_000], torch.tensor(0.125), atol=1e-3)
+    # Away from the resampling filter's edges each half holds its channel mean, at a
+    # third of its source position: cutting the waveform short would leave 0.125 throughout
+    assert torch.allclose(waveform[500:3_500], torch.tensor(0.125), atol=1e-3)
+    assert torch.allclose(waveform[4_500:7_500], torch.tensor(-0.2), atol=1e-3)
     assert received["threshold"] == 0.3
     assert received["sampling_rate"] == 16_000
 
@@ -106,11 +109,10 @@ def test_extract_segment_copies_exactly_the_padded_range(tmp_path):
     """The segment holds the padded range sample for sample, at the source's rate and channel count."""
     sr = 16_000
     frames = 3 * sr
-    # Two different ramps, nowhere zero: a wrong offset, swapped axes or a dropped
-    # channel all change the values
-    source = np.stack(
-        [np.linspace(0.1, 0.9, frames), np.linspace(-0.9, -0.1, frames)], axis=1
-    ).astype("float32")
+    # Two different 16-bit ramps that change at every sample and are nowhere zero: an
+    # offset of one sample, swapped axes or a dropped channel all change the values
+    ramp = np.arange(frames) % 30_000 + 1
+    source = np.stack([ramp, -ramp], axis=1).astype("int16")
     wav_path = str(tmp_path / "ramp.wav")
     sf.write(wav_path, source, sr, subtype="PCM_16")
 
@@ -119,11 +121,10 @@ def test_extract_segment_copies_exactly_the_padded_range(tmp_path):
     )
     try:
         info = sf.info(seg_path)
-        segment, _ = sf.read(seg_path, dtype="float32")
+        segment, _ = sf.read(seg_path, dtype="int16")
     finally:
         os.remove(seg_path)
 
     assert (info.samplerate, info.channels, info.subtype) == (sr, 2, "PCM_16")
     start, end = int(0.75 * sr), int(2.5 * sr)
-    assert segment.shape == (end - start, 2)
-    assert np.abs(segment - source[start:end]).max() < 1e-4  # 16-bit quantization
+    assert np.array_equal(segment, source[start:end])
