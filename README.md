@@ -1,4 +1,4 @@
-# 🎙️ ASR Bot — Speech-to-Text Tool
+# ASR Bot — Speech-to-Text Tool
 
 [![lang-en](https://img.shields.io/badge/lang-en-red.svg)](README.md) [![lang-zh--TW](https://img.shields.io/badge/lang-zh--TW-lightgrey.svg)](README.zh-TW.md)
 
@@ -24,7 +24,7 @@ I also use this project to try out new ideas for
 
 ---
 
-## ✨ Features
+## Features
 
 - **MOSS-Transcribe-Diarize**: [OpenMOSS's 0.9B model](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) produces the transcript, speaker labels and timestamps in a single pass; long recordings are windowed at silences with overlapping windows so speaker numbers stay consistent across the file, and the output is converted to Taiwan Traditional Chinese with OpenCC `s2twp`
 - **Cloud GPU, no local GPU**: the container tries L40S first and falls back to A100-40GB and then A10; jobs have a deadline, cancellation and upload cleanup, see [Running on Modal](#running-on-modal)
@@ -35,7 +35,7 @@ I also use this project to try out new ideas for
 
 ---
 
-## 📊 Engine comparison (history)
+## Engine comparison (history)
 
 Measured in September 2026 with the engines the repository shipped at the time
 (now tag `multi-engine-final`), on 3 hours 21 minutes of private Taiwan Mandarin
@@ -67,7 +67,7 @@ The measuring tool, `scripts/benchmark_engines.py`, is in the same tag.
 
 ---
 
-## 🔄 Processing Pipeline
+## Processing Pipeline
 
 Everything below runs in the GPU container; the bot only uploads the file and
 polls for progress. A video first has one audio track extracted locally (stream
@@ -98,7 +98,7 @@ drops its caches but keeps its weights on the GPU.
 
 ---
 
-## 📋 Requirements
+## Requirements
 
 - A Linux or WSL2 host with `uv`, Git, and FFmpeg (the bot uses `ffprobe` to
   read audio length, and the bot and the CLI use `ffmpeg` to extract a video's
@@ -112,7 +112,7 @@ rather than under `/mnt/*`.
 
 ---
 
-## 🚀 Quick Start
+## Quick Start
 
 Run all commands from the repository root.
 
@@ -287,7 +287,7 @@ above run there.
 
 ---
 
-## 🧪 Development
+## Development
 
 ```bash
 uv pip install --python .venv/bin/python pytest
@@ -338,7 +338,7 @@ behaviour is clear.
 
 ---
 
-## 📁 Project Layout
+## Project Layout
 
 ```text
 .
@@ -379,7 +379,7 @@ so a private recording or video cannot be committed by accident.
 
 ---
 
-## 📜 License
+## License
 
 - **This project's code**: MIT (see [LICENSE](LICENSE))
 - **MOSS-Transcribe-Diarize**: Apache 2.0 ([model card](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize))
