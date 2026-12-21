@@ -154,9 +154,11 @@ minimum version.
 ```
 
 Modal 1.7 no longer builds images with Image Builder version 2024.10 or older;
-this project is built with 2026.10 (Debian 13). Check the version your
-workspace or environment uses before deploying, with
-`modal workspace settings list` and `modal environment list`.
+this project is built with 2026.10 (Debian 13). Before deploying, check the
+`image_builder_version` of the target environment in the output of
+`.venv/bin/modal environment list --json`. If it is `null`, the environment
+falls back to the workspace default, listed by
+`.venv/bin/modal workspace settings list`.
 
 The image runs Python 3.13.18 in all three of its environments: the main one
 (torch 2.6.0, Silero VAD 6.2.1), the MOSS one (torch 2.8.0, transformers
