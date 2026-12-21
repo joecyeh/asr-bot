@@ -137,8 +137,9 @@ uv pip install --python .venv/bin/python \
 uv pip install --python .venv/bin/python -r requirements.txt
 ```
 
-torch comes from the CPU index because this host runs no model; every other
-package is pinned in `requirements.txt`.
+torch comes from the CPU index because this host runs no model. `requirements.txt`
+pins every other package to an exact version, except certifi, which has a
+minimum version.
 
 ### 2. Deploy the GPU side on Modal
 
@@ -152,11 +153,17 @@ package is pinned in `requirements.txt`.
 .venv/bin/modal run modal_weights.py
 ```
 
+Modal 1.7 no longer builds images with Image Builder version 2024.10 or older;
+this project is built with 2026.10 (Debian 13). Check the version your
+workspace or environment uses before deploying, with
+`modal workspace settings list` and `modal environment list`.
+
 The image runs Python 3.13.18 in all three of its environments: the main one
 (torch 2.6.0, Silero VAD 6.2.1), the MOSS one (torch 2.8.0, transformers
-5.16.1, prebuilt flash-attn 2.8.3) and the Demucs one (torch 2.8.0, Demucs
-4.1.0). A static FFmpeg 9.1 build (BtbN) converts the audio; the image has no
-apt FFmpeg package, and WAV files are read and written with soundfile.
+5.16.1, prebuilt flash-attn 2.8.3.post1) and the Demucs one (torch 2.8.0,
+Demucs 4.1.0). A static FFmpeg 9.1 build (FFmpeg-Builds) converts the audio;
+the image has no apt FFmpeg package, and WAV files are read and written with
+soundfile.
 
 ### 3. Configuration
 

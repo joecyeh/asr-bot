@@ -9,8 +9,9 @@ Runs as a subprocess in venv_diar (torch 2.8.0 cu126). Current design:
 - Two output files (paths chosen by the caller, both 16kHz mono PCM16):
   - mix: 0.8 * vocals + 0.2 * original (observation adding: enhancement artifacts
     hurt ASR more than leftover noise, and mixing the original back in makes up for it)
-  - original: the original audio resampled by the same pipeline, for the separation
-    quality check (exactly as long as mix)
+  - original: the original audio resampled by the same pipeline, exactly as long as
+    mix. The caller checks only its format and length and then deletes it; the
+    separation quality check runs on the caller's own 16kHz conversion instead
 - Long files are streamed: outer 300-second chunks (each read with 7.8 seconds of
   context on both sides, trimmed afterwards); the full waveform stays on the CPU and
   only the inner chunks go to the GPU, so 7GB RAM / 8GB VRAM can handle a 1-hour file.
