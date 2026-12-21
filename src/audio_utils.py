@@ -56,24 +56,23 @@ def is_video_file(file_path: str) -> bool:
 
 def convert_to_wav(input_path: str, output_dir: str | None = None) -> str:
     """
-    Convert an audio file to WAV.
+    Convert an audio file to a 16kHz mono 16-bit PCM WAV.
 
-    If the input is already WAV, return its path as is.
-    Otherwise stream it through ffmpeg into a temp directory.
+    Every input is streamed through ffmpeg into a new file, a .wav input included: an
+    uploaded file is parsed by ffmpeg only, and the WAV readers downstream see nothing
+    but files this project wrote.
 
     Args:
         input_path: Path of the input audio file.
-        output_dir: Output directory; None uses the system temp directory.
+        output_dir: Output directory; None uses a new temp directory.
 
     Returns:
-        str: Path of the WAV file.
+        str: Path of the converted WAV file.
+
+    Raises:
+        ValueError: The output path is the input file itself.
     """
     ext = Path(input_path).suffix.lower()
-
-    # Already wav: return it as is
-    if ext == ".wav":
-        logger.info(f"Audio is already WAV, no conversion needed: {input_path}")
-        return input_path
 
     logger.info(f"Converting audio to WAV: {input_path} ({ext})")
 
@@ -83,6 +82,9 @@ def convert_to_wav(input_path: str, output_dir: str | None = None) -> str:
 
     stem = Path(input_path).stem
     output_path = os.path.join(output_dir, f"{stem}.wav")
+    # Refused before ffmpeg runs: the failure cleanup below would delete the input
+    if os.path.realpath(output_path) == os.path.realpath(input_path):
+        raise ValueError(f"Conversion output would overwrite its input: {input_path}")
 
     # Stream the conversion through ffmpeg (a failure leaves no partly written file or
     # empty temp directory). Not through pydub: it holds the whole PCM in RAM, so the
@@ -339,8 +341,8 @@ def separate_vocals(
     Returns:
         (mix_path, original_path): both 16kHz mono with exactly aligned lengths; the
         caller cleans them up.
-        mix goes to VAD and ASR; the original goes to the separation quality
-        check's VAD when the input was not converted.
+        mix goes to VAD and ASR; transcribe_file does not read the original (its
+        quality-check VAD runs on the file convert_to_wav made).
     """
     import json
     import subprocess
