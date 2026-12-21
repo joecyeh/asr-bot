@@ -55,10 +55,10 @@ FLASH_ATTN_WHEEL = (
 )
 # Conversions run this static FFmpeg build, checked against the SHA-256 below. The
 # image has no apt ffmpeg: nothing in the container calls ffprobe, and WAV files are
-# read and written with soundfile, which needs no FFmpeg libraries. BtbN keeps
-# month-end builds for two years
+# read and written with soundfile, which needs no FFmpeg libraries. FFmpeg-Builds
+# keeps month-end builds for two years
 FFMPEG_URL = (
-    "https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/"
+    "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/"
     "ffmpeg-n9.1-7-gb19b76de55-linux64-lgpl-9.1.tar.xz"
 )
 FFMPEG_SHA256 = "bf268ec74d429d326b1aabcce78012d463f383ada0a2d1c438f9343a753cb1d6"
