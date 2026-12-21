@@ -185,6 +185,10 @@ self-contained, portable image. Complete steps 1–3 first, then set
 `TELEGRAM_API_ID`, `TELEGRAM_API_HASH`, and `TELEGRAM_LOCAL_DIR` in `.env`.
 Create `TELEGRAM_LOCAL_DIR` on the WSL ext4 filesystem before starting.
 
+Both containers run as uid/gid 1000 by default; set `HOST_UID` and `HOST_GID`
+if yours differ. The bot container also mounts `~/.local/share/uv` read-only,
+because the Python in `.venv` is a link to an interpreter that uv keeps there.
+
 ```bash
 docker compose up -d --build
 docker compose logs -f asr-bot
@@ -283,11 +287,13 @@ above run there.
 ## 🧪 Development
 
 ```bash
+uv pip install --python .venv/bin/python pytest
 .venv/bin/python -m pytest -q      # unit tests; CPU only, no GPU or weights required
 ```
 
 The tests stub the sidecars and the Telegram API, so they run in a few seconds
-and the same suite runs in GitHub Actions on every push and pull request. GPU
+and the same suite runs in GitHub Actions on every push to `main` and on every
+pull request. GPU
 behaviour (decode speed, VRAM, multi-file residency) is covered by the tools in
 [`scripts/`](scripts/README.md).
 
@@ -318,7 +324,9 @@ docstrings and logs are in English.
 │   ├── audio_utils.py          # Conversion, video audio extraction, enhancement, and cleanup
 │   ├── transcriber.py          # Unified transcription flow
 │   ├── config.py               # Configuration loading and validation
+│   ├── gpu_status.py           # nvidia-smi query and formatting for /status
 │   ├── logger.py               # Logging
+│   ├── telegram_text.py        # Text the bot sends to Telegram users
 │   └── telegram_bot.py         # Telegram Bot
 ├── tests/                      # pytest unit tests (CPU only, no model weights needed)
 ├── scripts/                    # Benchmark tools (see scripts/README.md)
@@ -340,3 +348,5 @@ so a private recording or video cannot be committed by accident.
 - **This project's code**: MIT (see [LICENSE](LICENSE))
 - **MOSS-Transcribe-Diarize**: Apache 2.0 ([model card](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize))
 - **Demucs**: MIT ([repository](https://github.com/facebookresearch/demucs))
+
+This is a personal project, shared as-is with no support commitment.
