@@ -1,4 +1,4 @@
-# 🎙️ ASR Bot — 語音轉文字工具
+# ASR Bot — 語音轉文字工具
 
 [![lang-en](https://img.shields.io/badge/lang-en-lightgrey.svg)](README.md) [![lang-zh--TW](https://img.shields.io/badge/lang-zh--TW-red.svg)](README.zh-TW.md)
 
@@ -12,7 +12,7 @@
 
 ---
 
-## ✨ 特色
+## 特色
 
 - **MOSS-Transcribe-Diarize**：[OpenMOSS 的 0.9B 模型](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize)一次產生逐字稿、語者標籤與時間戳；長錄音在靜音處切成互相重疊的視窗，整份檔案的語者編號保持一致，輸出以 OpenCC `s2twp` 轉成台灣正體
 - **雲端 GPU，本機免顯卡**：容器優先用 L40S，排不到依序改用 A100-40GB、A10；有總時限、取消與殘檔清理，見[在 Modal 上執行](#在-modal-上執行)
@@ -23,7 +23,7 @@
 
 ---
 
-## 📊 引擎比較（歷史）
+## 引擎比較（歷史）
 
 2026 年 9 月以當時 repository 內的引擎量測（現為 tag `multi-engine-final`）：3 小時 21 分的私人台灣國語錄音
 （三段、兩位語者）。FireRed 與 Breeze 透過 bot 自己的引擎程式吃同一批 2,041 個
@@ -47,7 +47,7 @@ pyannote 語者標籤的效果不好，Breeze-ASR-26 則慢、也沒有公開的
 
 ---
 
-## 🔄 處理流程
+## 處理流程
 
 以下全部在 GPU 容器內執行；bot 只上傳檔案並輪詢進度。影片先在本機抽出一條音軌（串流複製、不重新編碼），只上傳那條音軌。
 
@@ -72,7 +72,7 @@ MOSS 把整檔切成不超過 `MOSS_WINDOW_SEC`（預設 600 秒）的視窗。�
 
 ---
 
-## 📋 系統需求
+## 系統需求
 
 - Linux 或 WSL2 主機，裝有 `uv`、Git 與 FFmpeg（bot 用 `ffprobe` 讀音檔長度，bot 與 CLI 用 `ffmpeg` 抽出影片的音軌）；不需要 GPU
 - **主環境**：Python 3.10（torch 是給容器側模組的單元測試用的）
@@ -82,7 +82,7 @@ MOSS 把整檔切成不超過 `MOSS_WINDOW_SEC`（預設 600 秒）的視窗。�
 
 ---
 
-## 🚀 快速開始
+## 快速開始
 
 以下指令都從 repository 根目錄執行。
 
@@ -224,7 +224,7 @@ bot 照常收檔，把原始音檔（影片則是抽出的音軌）上傳到 GPU
 
 ---
 
-## 🧪 開發
+## 開發
 
 ```bash
 uv pip install --python .venv/bin/python pytest
@@ -268,7 +268,7 @@ flowchart TD
 
 ---
 
-## 📁 專案結構
+## 專案結構
 
 ```text
 .
@@ -308,7 +308,7 @@ flowchart TD
 
 ---
 
-## 📜 授權
+## 授權
 
 - **本專案程式碼**：MIT（見 [LICENSE](LICENSE)）
 - **MOSS-Transcribe-Diarize**：Apache 2.0（[模型頁面](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize)）
