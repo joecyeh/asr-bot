@@ -286,13 +286,8 @@ def transcribe_file(
                 temp_audio.append(hq_wav)
                 # The CPU is idle while Demucs (a GPU subprocess) runs: run the
                 # quality-check VAD on the original meanwhile. source_wav and the
-                # runner's orig16 are the same audio, only resampled along different paths.
-                # Only when source_wav is the 16k mono file we converted: a .wav the user
-                # uploaded comes back as is, and VAD would load it whole at its original
-                # rate (an hour of 48k stereo is about 1.4 GB RAM) next to Demucs and the
-                # resident sidecar, which is too risky; then VAD runs on orig16 after Demucs
-                if is_temp:
-                    orig_vad_future = pool.submit(_detect_speech, source_wav, config)
+                # runner's orig16 are the same audio, only resampled along different paths
+                orig_vad_future = pool.submit(_detect_speech, source_wav, config)
                 mix_path, orig16_path = separate_vocals(
                     hq_wav,
                     config.diar_python,
@@ -306,11 +301,7 @@ def transcribe_file(
                 # The Silero model has internal state and must not run on two threads at
                 # once: wait for the run on the original first
                 try:
-                    orig_speech = (
-                        orig_vad_future.result()
-                        if orig_vad_future is not None
-                        else _detect_speech(orig16_path, config)
-                    )
+                    orig_speech = orig_vad_future.result()
                     mix_speech = _detect_speech(mix_path, config)
                 except Exception as e:
                     logger.warning(f"Separation quality check failed; treating it as passed: {e}")
@@ -325,8 +316,8 @@ def transcribe_file(
 
                 if catastrophic:
                     logger.warning("Vocal separation hit the catastrophic-quality threshold; using the original audio for the whole file")
-                    # The background run was on source_wav; reuse it only when that is asr_wav
-                    speech = orig_speech if orig_vad_future is not None else None
+                    # The background run was on source_wav, which is asr_wav here
+                    speech = orig_speech
                 else:
                     asr_wav = mix_path
                     speech = mix_speech

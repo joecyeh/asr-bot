@@ -38,6 +38,7 @@ def _wav_props(path):
             "channels": w.getnchannels(),
             "rate": w.getframerate(),
             "duration": w.getnframes() / w.getframerate(),
+            "sample_width": w.getsampwidth(),
         }
 
 
@@ -63,15 +64,58 @@ def test_convert_to_wav_hq_44k_stereo(tone_m4a):
         cleanup_temp_files(out)
 
 
-def test_convert_to_wav_passthrough_for_wav(tmp_path):
-    """Input already wav → return the original path, with no temp file."""
-    p = tmp_path / "a.wav"
-    with wave.open(str(p), "wb") as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(16000)
-        w.writeframes(b"\x00\x00" * 1600)
-    assert convert_to_wav(str(p)) == str(p)
+def _tone_wav(path, rate, channels):
+    """Write a 2-second 440Hz 16-bit PCM WAV at the given rate and channel count."""
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-y",
+            "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate={rate}",
+            "-t", "2", "-ac", str(channels), "-c:a", "pcm_s16le", str(path),
+        ],
+        check=True,
+    )
+    return path
+
+
+def test_convert_to_wav_converts_wav_input_to_a_new_file(tmp_path):
+    """A .wav input is converted like any other format, and the original stays as it was."""
+    src = _tone_wav(tmp_path / "a.wav", rate=48000, channels=2)
+    before = src.read_bytes()
+
+    out = convert_to_wav(str(src))
+
+    assert out != str(src)
+    try:
+        assert _wav_props(out) == {
+            "channels": 1, "rate": 16000, "duration": pytest.approx(2.0, abs=0.01), "sample_width": 2,
+        }
+    finally:
+        cleanup_temp_files(out)
+    assert src.read_bytes() == before
+
+
+def test_convert_to_wav_refuses_to_write_over_its_input(tmp_path):
+    """An output path that is the input file is refused, leaving the input untouched."""
+    src = _tone_wav(tmp_path / "a.wav", rate=48000, channels=2)
+    before = src.read_bytes()
+
+    with pytest.raises(ValueError):
+        convert_to_wav(str(src), output_dir=str(tmp_path))
+
+    assert src.read_bytes() == before
+
+
+def test_convert_to_wav_raises_on_garbage_wav(tmp_path):
+    """A .wav that is not audio fails the conversion and leaves no output file."""
+    p = tmp_path / "junk.wav"
+    p.write_bytes(b"not audio at all")
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+
+    with pytest.raises(RuntimeError):
+        convert_to_wav(str(p), output_dir=str(out_dir))
+
+    assert list(out_dir.iterdir()) == []
 
 
 def test_convert_to_wav_raises_on_garbage(tmp_path):
