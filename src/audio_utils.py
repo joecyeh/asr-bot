@@ -8,6 +8,7 @@ runs the vocal separation subprocess, and cleans up temp files and leftovers.
 
 import json
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -392,7 +393,11 @@ def separate_vocals(
         # Trust only the output paths we chose, never a path the runner returns
         _validate_wav_output(mix_path, duration_sec)
         _validate_wav_output(orig_path, duration_sec)
-        logger.info(f"Vocal separation done: mix={mix_path}")
+        # The runner names the model it loaded on stderr; a fallback model shows up here
+        loaded = re.search(r"^\[vocal_separate\] model: (.+)$", proc.stderr, re.MULTILINE)
+        logger.info(
+            f"Vocal separation done: model={loaded.group(1) if loaded else 'not reported'}, mix={mix_path}"
+        )
         return mix_path, orig_path
     except Exception:
         cleanup_temp_files(*(p for p in (mix_path, orig_path) if p))

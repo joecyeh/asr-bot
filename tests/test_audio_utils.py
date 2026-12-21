@@ -156,6 +156,33 @@ def test_validate_wav_output_rejects_a_wrong_rate_length_or_empty_file(tmp_path,
         au._validate_wav_output(path, expect_duration_sec=10.0)
 
 
+def test_separate_vocals_logs_the_model_the_runner_loaded(monkeypatch, tmp_path, caplog):
+    """A successful separation logs the model the runner reports, so a fallback model shows in the log."""
+    import src.audio_utils as au
+
+    hq = _silent_wav(tmp_path / "hq.wav", 44_100, 3.0)
+
+    class _Done:
+        returncode = 0
+        stdout = '{"ok": true}\n'
+        stderr = "[vocal_separate] model: htdemucs_ft\n[vocal_separate] chunk 1 (0s / 3s)\n"
+
+    def fake_run(cmd, **kwargs):
+        for flag in ("--out-mix", "--out-original"):
+            _silent_wav(cmd[cmd.index(flag) + 1], 16_000, 3.0)
+        return _Done()
+
+    monkeypatch.setattr(au.subprocess, "run", fake_run)
+    au.logger.addHandler(caplog.handler)  # project loggers do not propagate
+    try:
+        outputs = au.separate_vocals(hq, "python")
+    finally:
+        au.logger.removeHandler(caplog.handler)
+    cleanup_temp_files(*outputs)
+
+    assert "htdemucs_ft" in caplog.text
+
+
 def test_ffmpeg_convert_has_timeout(monkeypatch, tmp_path):
     """The conversion subprocess must have a timeout, so a hung ffmpeg never holds the transcription lock forever."""
     import src.audio_utils as au
