@@ -16,9 +16,9 @@ One MOSS inference gives the transcript, speaker labels and timestamps together
 - The output is converted to Taiwan Traditional Chinese with OpenCC s2twp; the
   transcriber's hallucination loop filter applies
 
-The SidecarModel base handles the sidecar lifecycle and request error classes (Python
-3.12 + transformers 5 do not fit the main environment, so the model runs in its own
-environment, envs/venv_moss).
+The SidecarModel base handles the sidecar lifecycle and request error classes (torch
+2.8 with flash-attn and transformers 5 do not fit the main environment, so the model
+runs in its own environment, envs/venv_moss).
 """
 
 import math
