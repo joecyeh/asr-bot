@@ -141,6 +141,9 @@ def _ffmpeg_convert(input_path: str, output_path: str, channels: int, rate: int)
             "-i", input_path,
             "-ac", str(channels), "-ar", str(rate),
             "-c:a", "pcm_s16le",
+            # Past 4 GB the RIFF length fields overflow (44.1 kHz stereo gets there in
+            # about 6.7 hours) and readers lose the tail, so such output becomes RF64
+            "-rf64", "auto",
             output_path,
         ],
         capture_output=True,
