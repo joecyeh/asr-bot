@@ -1,5 +1,6 @@
 import os
 import sys
+import wave
 
 import pytest
 
@@ -105,6 +106,7 @@ def test_transcribe_file_routes_self_diarizing_engine(monkeypatch, tmp_path):
     """An engine with transcribe_long gets the whole file, no VAD here, and the output has speaker labels."""
     wav = tmp_path / "in.wav"
     wav.write_bytes(b"fake")
+    monkeypatch.setattr(transcriber, "convert_to_wav", lambda p: p)
     monkeypatch.setattr(
         vad_mod, "detect_speech_segments",
         lambda *a, **k: pytest.fail("不該呼叫 VAD 逐段路徑"),
@@ -131,6 +133,7 @@ def test_transcribe_file_routes_self_diarizing_engine(monkeypatch, tmp_path):
 def test_transcribe_file_self_diarizing_without_timestamps_keeps_speakers(monkeypatch, tmp_path):
     wav = tmp_path / "in.wav"
     wav.write_bytes(b"fake")
+    monkeypatch.setattr(transcriber, "convert_to_wav", lambda p: p)
     model = _SelfDiarizingModel([
         ASRSegment(text="你好", start_time=1.0, end_time=2.0, speaker="Speaker 1"),
     ])
@@ -141,11 +144,39 @@ def test_transcribe_file_self_diarizing_without_timestamps_keeps_speakers(monkey
     assert result.formatted_text == "[Speaker 1]  你好"
 
 
-def test_transcribe_file_self_diarizing_empty_result(tmp_path):
+def test_transcribe_file_self_diarizing_empty_result(monkeypatch, tmp_path):
     wav = tmp_path / "in.wav"
     wav.write_bytes(b"fake")
+    monkeypatch.setattr(transcriber, "convert_to_wav", lambda p: p)
     result = transcriber.transcribe_file(_SelfDiarizingModel([]), str(wav), AppConfig())
     assert result.text == "" and result.formatted_text == ""
+
+
+def test_wav_input_reaches_the_engine_as_a_temp_copy_that_is_removed_afterwards(tmp_path):
+    """A .wav upload is converted too: the engine gets the converted temp file, and only that file is removed."""
+    wav = tmp_path / "in.wav"
+    with wave.open(str(wav), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"\x00\x00" * 1600)
+    model = _SelfDiarizingModel([ASRSegment(text="x", start_time=0.0, end_time=0.1, speaker="Speaker 1")])
+    existed = []
+    transcribe_long = model.transcribe_long
+
+    def recording_transcribe_long(wav_path, **kwargs):
+        existed.append(os.path.exists(wav_path))
+        return transcribe_long(wav_path, **kwargs)
+
+    model.transcribe_long = recording_transcribe_long
+
+    transcriber.transcribe_file(model, str(wav), AppConfig(enable_vocal_separation=False))
+
+    given = model.calls[0][0]
+    assert given != str(wav)
+    assert existed == [True]
+    assert not os.path.exists(given)
+    assert wav.exists()
 
 
 # =====================================================
@@ -229,20 +260,18 @@ def test_result_from_segments_empty_is_empty_result():
 class _SeparationHarness:
     """Swap transcribe_file's vocal separation steps for fakes; record VAD calls and the segments the engine gets."""
 
-    def __init__(self, monkeypatch, tmp_path, coverage, converted=True):
+    def __init__(self, monkeypatch, tmp_path, coverage):
         import src.audio_utils as audio_mod
 
         self.vad_calls = []
         self.events = []
         self.coverage = coverage  # path → seconds of coverage
-        # converted=True: ffmpeg turned the input into 16k (is_temp), and the background
-        # VAD on the original runs on src16
-        self.src16 = None
-        if converted:
-            src16 = tmp_path / "src16.wav"
-            src16.write_bytes(b"s16")
-            self.src16 = str(src16)
-            monkeypatch.setattr(transcriber, "convert_to_wav", lambda p: self.src16)
+        # ffmpeg turned the input into 16k, and the background VAD on the original runs
+        # on src16
+        src16 = tmp_path / "src16.wav"
+        src16.write_bytes(b"s16")
+        self.src16 = str(src16)
+        monkeypatch.setattr(transcriber, "convert_to_wav", lambda p: self.src16)
         hq = tmp_path / "hq.wav"
         hq.write_bytes(b"hq")
         mix = tmp_path / "mix.wav"
@@ -323,9 +352,10 @@ def test_progress_reports_conversion_separation_and_recognition_in_order(monkeyp
     assert positions == sorted(positions)
 
 
-def test_progress_callback_reaches_self_diarizing_engine(tmp_path):
+def test_progress_callback_reaches_self_diarizing_engine(monkeypatch, tmp_path):
     wav = tmp_path / "in.wav"
     wav.write_bytes(b"fake")
+    monkeypatch.setattr(transcriber, "convert_to_wav", lambda p: p)
     model = _SelfDiarizingModel([ASRSegment(text="x", start_time=0.0, end_time=1.0, speaker="Speaker 1")])
     stages = []
 
@@ -393,22 +423,6 @@ def test_empty_mix_on_converted_input_reuses_background_vad(monkeypatch, tmp_pat
     assert model.calls[0][0] == h.src16
     assert model.speech == original_speech
     assert len(h.vad_calls) == 2
-    assert result.text == "原音"
-
-
-def test_empty_mix_on_raw_wav_input_falls_back_and_lets_engine_detect(monkeypatch, tmp_path):
-    """Mix VAD finds nothing on a raw .wav upload: the original file goes to the engine with speech=None."""
-    wav = tmp_path / "in.wav"
-    wav.write_bytes(b"fake")
-    h = _SeparationHarness(monkeypatch, tmp_path, coverage={}, converted=False)
-    h.coverage[h.orig] = 100.0
-    h.coverage[h.mix] = 0.0
-    model = h.make_model([ASRSegment(text="原音", start_time=1.0, end_time=2.0, speaker="Speaker 1")])
-
-    result = transcriber.transcribe_file(model, str(wav), AppConfig(enable_vocal_separation=True))
-
-    assert model.calls[0][0] == str(wav)
-    assert model.speech is None
     assert result.text == "原音"
 
 
@@ -536,18 +550,3 @@ def test_hq_temp_is_removed_on_early_cancel(monkeypatch, tmp_path):
     with pytest.raises(transcriber.TranscriptionCancelled):
         transcriber.transcribe_file(FakeModel(), str(tmp_path / "in.wav"), AppConfig(enable_vocal_separation=True), cancel_event=cancel)
     assert not hq.exists()
-
-
-def test_separation_with_raw_wav_input_runs_orig_vad_after_demucs(monkeypatch, tmp_path):
-    """The user uploads a .wav directly (no conversion): VAD runs on orig16 instead of loading the whole file at its original sample rate during Demucs."""
-    wav = tmp_path / "in.wav"
-    wav.write_bytes(b"fake")
-    h = _SeparationHarness(monkeypatch, tmp_path, coverage={}, converted=False)
-    h.coverage[h.orig] = 100.0
-    h.coverage[h.mix] = 95.0
-    model = h.make_model([ASRSegment(text="x", start_time=0.0, end_time=1.0, speaker="Speaker 1")])
-
-    transcriber.transcribe_file(model, str(wav), AppConfig(enable_vocal_separation=True))
-
-    assert sorted(h.vad_calls) == sorted([h.orig, h.mix])
-    assert model.speech == [SpeechSegment(0.0, 95.0)]
