@@ -2,6 +2,9 @@
 # Environment variables (secrets such as the Telegram token)
 # ============================================
 .env
+# Copies and variants of it (.env.local, .env.bak) hold the same secrets
+.env.*
+!.env.example
 
 # ============================================
 # Audio and video files (personal recordings)
@@ -13,11 +16,21 @@ data/
 *.m4a
 *.mp3
 *.ogg
+*.oga
 *.wav
 *.flac
 *.opus
 *.aac
 *.wma
+*.M4A
+*.MP3
+*.OGG
+*.OGA
+*.WAV
+*.FLAC
+*.OPUS
+*.AAC
+*.WMA
 # Phones and cameras often name videos in upper case (IMG_0001.MOV, 00001.MTS)
 *.mov
 *.mp4
@@ -48,7 +61,10 @@ data/
 # Transcript output
 # ============================================
 逐字稿*.txt
+*_逐字稿.txt
 transcript*.txt
+# Atomic-write temp files of the CLI, next to the output file
+.asr_bot_tmp/
 
 # ============================================
 # Python
