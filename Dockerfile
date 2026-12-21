@@ -8,7 +8,7 @@
 # The bot host runs no model (MOSS runs on Modal GPUs, see modal_app.py),
 # so the image needs no GPU support; ffmpeg stays for ffprobe, which reads the length
 # of uploaded audio.
-FROM ubuntu:24.04
+FROM ubuntu:26.04
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
