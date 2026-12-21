@@ -11,6 +11,9 @@ container. The host only runs the Telegram Bot or the command line: it takes
 audio or video files (extracting a video's audio track locally), uploads the
 audio, follows the progress and formats the transcript, so it needs no GPU.
 
+I also use this project to try out new ideas for
+[how I work with AI coding agents](#development-process).
+
 > The earlier multi-engine implementation (several local engines, separate
 > speaker labelling, `/model` switching) is available at git tag
 > **`multi-engine-final`**.
