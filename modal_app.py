@@ -46,10 +46,12 @@ MAIN_ENV_PACKAGES = [
     "certifi>=2026.10.19",
 ]
 # The kvcache kernel of fast decoding needs flash-attn; without it the sidecar silently
-# falls back to hf (twice as slow)
+# falls back to hf (twice as slow). uv checks the downloaded wheel against the
+# #sha256= fragment and fails the build when they differ
 FLASH_ATTN_WHEEL = (
     "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3.post1/"
     "flash_attn-2.8.3.post1%2Bcu12torch2.8cxx11abiTRUE-cp313-cp313-linux_x86_64.whl"
+    "#sha256=4e98777b43758707554bae4b29c611545a0456b64fe8b9dfe5ccc619e687a203"
 )
 # Conversions run this static FFmpeg build, checked against the SHA-256 below. The
 # image has no apt ffmpeg: nothing in the container calls ffprobe, and WAV files are
@@ -89,7 +91,8 @@ image = (
         f"uv pip install --python {MOSS_PY} transformers==5.16.1 safetensors==0.8.0 "
         "tokenizers==0.23.1 huggingface-hub==1.29.0 numpy==2.5.2 soundfile==0.14.0 "
         "'certifi>=2026.10.19'",
-        f"uv pip install --python {MOSS_PY} {FLASH_ATTN_WHEEL}",
+        # Quoted: the URL carries a #sha256= fragment
+        f"uv pip install --python {MOSS_PY} '{FLASH_ATTN_WHEEL}'",
         # Demucs environment: only what vocal separation needs
         f"uv venv --python {PYTHON_VERSION} {REPO}/envs/venv_diar",
         f"uv pip install --python {DIAR_PY} torch==2.8.0 torchaudio==2.8.0 --index-url {TORCH_CU126}",
