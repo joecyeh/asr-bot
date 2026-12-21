@@ -807,7 +807,7 @@ def test_sweep_failure_does_not_block_loading(modal_credentials):
 
 
 class _FakeModalSDK:
-    """A minimal subset mimicking modal 1.6.2; every call is recorded in events, in order."""
+    """A minimal subset mimicking modal 1.7.1; every call is recorded in events, in order."""
 
     def __init__(self):
         import types

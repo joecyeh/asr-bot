@@ -103,7 +103,7 @@ drops its caches but keeps its weights on the GPU.
 - A Linux or WSL2 host with `uv`, Git, and FFmpeg (the bot uses `ffprobe` to
   read audio length, and the bot and the CLI use `ffmpeg` to extract a video's
   audio track); no GPU is needed
-- **Main environment**: Python 3.10 (torch is installed for the unit tests of
+- **Main environment**: Python 3.13 (torch is installed for the unit tests of
   the container-side modules)
 - A [Modal](https://modal.com) account with a payment method on file, for GPUs
 
@@ -121,20 +121,24 @@ Run all commands from the repository root.
 ```bash
 sudo apt update
 sudo apt install -y ca-certificates curl ffmpeg git
-curl -LsSf https://astral.sh/uv/install.sh | sh
+curl -LsSf https://astral.sh/uv/0.14.0/install.sh | sh
 ```
 
-Restart the shell if `uv` is not immediately available.
+Restart the shell if `uv` is not immediately available. The steps below need
+uv 0.14.0 or later, the first release that offers Python 3.13.18.
 
 ### 1. Main environment
 
 ```bash
-uv venv --python 3.10 .venv
+uv venv --python 3.13.18 .venv
 uv pip install --python .venv/bin/python \
     torch==2.6.0 torchaudio==2.6.0 \
-    --index-url https://download.pytorch.org/whl/cu124
+    --index-url https://download.pytorch.org/whl/cpu
 uv pip install --python .venv/bin/python -r requirements.txt
 ```
+
+torch comes from the CPU index because this host runs no model; every other
+package is pinned in `requirements.txt`.
 
 ### 2. Deploy the GPU side on Modal
 
@@ -148,11 +152,11 @@ uv pip install --python .venv/bin/python -r requirements.txt
 .venv/bin/modal run modal_weights.py
 ```
 
-The image holds the MOSS environment (Python 3.12, torch 2.8.0, transformers
-5.16.1, prebuilt flash-attn 2.8.3), the Demucs environment (Python 3.11,
-torch 2.8.0, Demucs 4.1.0), and a static FFmpeg 8.1 build (BtbN) for
-converting audio; the apt FFmpeg 5.1 package stays only for the libraries
-torchaudio loads.
+The image runs Python 3.13.18 in all three of its environments: the main one
+(torch 2.6.0, Silero VAD 6.2.1), the MOSS one (torch 2.8.0, transformers
+5.16.1, prebuilt flash-attn 2.8.3) and the Demucs one (torch 2.8.0, Demucs
+4.1.0). A static FFmpeg 9.1 build (BtbN) converts the audio; the image has no
+apt FFmpeg package, and WAV files are read and written with soundfile.
 
 ### 3. Configuration
 
@@ -290,7 +294,7 @@ above run there.
 ## Development
 
 ```bash
-uv pip install --python .venv/bin/python pytest
+uv pip install --python .venv/bin/python pytest==9.2.0
 .venv/bin/python -m pytest -q      # unit tests; CPU only, no GPU or weights required
 ```
 
