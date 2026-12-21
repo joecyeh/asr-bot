@@ -360,13 +360,13 @@ class MossModel(SidecarModel):
         Returns segments sorted by time with global speaker labels (Speaker N); an
         empty list when there is no speech.
         """
-        import torchaudio
+        import soundfile as sf
 
         from .vad import detect_speech_segments
 
         cfg = self._config
-        info = torchaudio.info(wav_path)
-        total_sec = info.num_frames / info.sample_rate
+        info = sf.info(wav_path)
+        total_sec = info.frames / info.samplerate
         if speech is None:
             vad_started = time.perf_counter()
             speech = detect_speech_segments(
