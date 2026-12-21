@@ -5,6 +5,7 @@ import re
 import os
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -2581,6 +2582,22 @@ def test_video_without_audio_track_lets_the_next_file_run(monkeypatch, tmp_path)
         async def get_file(self, file_id, **kwargs):
             return _File()
 
+    # The video is still extracting when the second file arrives: the fake extraction
+    # holds until the second file has its receipt notice. Without this, an extraction
+    # that returns at once lets the video finish before the second file is queued.
+    second_notified = threading.Event()
+
+    class _SecondMessage(_DocMessage):
+        async def reply_text(self, text, reply_markup=None):
+            sent = await super().reply_text(text, reply_markup)
+            second_notified.set()
+            return sent
+
+    def held_extract(src):
+        # The timeout only keeps a broken test from hanging the run
+        second_notified.wait(timeout=30)
+        return _no_audio_extract(src)
+
     async def scenario():
         monkeypatch.setattr(tb, "_model", _RemoteModel())
         monkeypatch.setattr(tb, "_config", AppConfig())
@@ -2589,9 +2606,10 @@ def test_video_without_audio_track_lets_the_next_file_run(monkeypatch, tmp_path)
         monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
         monkeypatch.setattr(tb, "_probe_duration_sec", lambda path: 5.0)
         monkeypatch.setattr(tb, "transcribe_file", _ok_transcribe)
-        monkeypatch.setattr(tb, "extract_audio_track", _no_audio_extract)
+        monkeypatch.setattr(tb, "extract_audio_track", held_extract)
         video_update, audio_update = (
-            SimpleNamespace(message=_DocMessage(), effective_user=SimpleNamespace(id=42)) for _ in range(2)
+            SimpleNamespace(message=message, effective_user=SimpleNamespace(id=42))
+            for message in (_DocMessage(), _SecondMessage())
         )
         context = SimpleNamespace(bot=_Bot())
         await asyncio.gather(
