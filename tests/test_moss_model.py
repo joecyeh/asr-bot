@@ -3,6 +3,7 @@ import os
 import sys
 import threading
 import time
+import wave
 
 import pytest
 
@@ -185,8 +186,8 @@ def test_map_speakers_votes_by_overlap_in_overlap_region():
 
 # ---------- transcribe_long ----------
 
-def _make_long_model(monkeypatch, speech, total_sec, window_sec=100.0):
-    import src.moss_model as mm
+def _make_long_model(monkeypatch, tmp_path, speech, total_sec, window_sec=100.0):
+    """A model without a sidecar and a silent 16kHz WAV of total_sec seconds; VAD returns the given speech."""
     import src.vad as vad_mod
 
     config = AppConfig()
@@ -195,19 +196,18 @@ def _make_long_model(monkeypatch, speech, total_sec, window_sec=100.0):
 
     monkeypatch.setattr(vad_mod, "detect_speech_segments", lambda *a, **k: speech)
 
-    class _Info:
-        num_frames = int(total_sec * 16000)
-        sample_rate = 16000
+    wav_path = str(tmp_path / "long.wav")
+    with wave.open(wav_path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(bytes(2 * int(total_sec * 16000)))
+    return model, wav_path
 
-    import torchaudio
 
-    monkeypatch.setattr(torchaudio, "info", lambda path: _Info())
-    return model
-
-
-def test_transcribe_long_merges_windows_and_reconciles_speakers(monkeypatch):
+def test_transcribe_long_merges_windows_and_reconciles_speakers(monkeypatch, tmp_path):
     speech = [SpeechSegment(i * 22.0, i * 22.0 + 20.0) for i in range(6)]  # ~130s
-    model = _make_long_model(monkeypatch, speech, total_sec=135.0, window_sec=100.0)
+    model, wav = _make_long_model(monkeypatch, tmp_path, speech, total_sec=135.0, window_sec=100.0)
     calls = []
 
     def fake_window(wav_path, start, end, cancel_event):
@@ -232,7 +232,7 @@ def test_transcribe_long_merges_windows_and_reconciles_speakers(monkeypatch):
         ]
 
     model._transcribe_window = fake_window
-    result = model.transcribe_long("dummy.wav")
+    result = model.transcribe_long(wav)
 
     assert len(calls) == 2
     assert calls[1][0] == pytest.approx(calls[0][1] - 30.0)
@@ -250,20 +250,20 @@ def test_transcribe_long_merges_windows_and_reconciles_speakers(monkeypatch):
     assert [s.start_time for s in result] == sorted(s.start_time for s in result)
 
 
-def test_transcribe_long_reports_each_window_to_progress_callback(monkeypatch):
+def test_transcribe_long_reports_each_window_to_progress_callback(monkeypatch, tmp_path):
     speech = [SpeechSegment(i * 22.0, i * 22.0 + 20.0) for i in range(6)]  # ~130s
-    model = _make_long_model(monkeypatch, speech, total_sec=135.0, window_sec=100.0)
+    model, wav = _make_long_model(monkeypatch, tmp_path, speech, total_sec=135.0, window_sec=100.0)
     model._transcribe_window = lambda wav_path, start, end, cancel_event: []
     stages = []
 
-    model.transcribe_long("dummy.wav", on_progress=stages.append)
+    model.transcribe_long(wav, on_progress=stages.append)
 
     assert stages == ["語音辨識 第 1／2 段", "語音辨識 第 2／2 段"]
 
 
-def test_transcribe_long_halves_window_on_oom_and_continues(monkeypatch):
+def test_transcribe_long_halves_window_on_oom_and_continues(monkeypatch, tmp_path):
     speech = [SpeechSegment(i * 22.0, i * 22.0 + 20.0) for i in range(6)]
-    model = _make_long_model(monkeypatch, speech, total_sec=135.0, window_sec=200.0)
+    model, wav = _make_long_model(monkeypatch, tmp_path, speech, total_sec=135.0, window_sec=200.0)
     calls = []
 
     def fake_window(wav_path, start, end, cancel_event):
@@ -273,7 +273,7 @@ def test_transcribe_long_halves_window_on_oom_and_continues(monkeypatch):
         return [_LocalSegment(start + 1, start + 5, "S01", f"w{len(calls)}")]
 
     model._transcribe_window = fake_window
-    result = model.transcribe_long("dummy.wav")
+    result = model.transcribe_long(wav)
 
     assert calls[0] > 100  # the first try, with a 200-second window, hits OOM
     assert all(d <= 100 + 1e-6 for d in calls[1:])  # all later ones ≤ 100 seconds
@@ -281,27 +281,27 @@ def test_transcribe_long_halves_window_on_oom_and_continues(monkeypatch):
     assert any("shrinking to 100s" in w for w in model._logger.warnings)
 
 
-def test_transcribe_long_gives_up_at_minimum_window(monkeypatch):
+def test_transcribe_long_gives_up_at_minimum_window(monkeypatch, tmp_path):
     speech = [SpeechSegment(0.0, 50.0)]
-    model = _make_long_model(monkeypatch, speech, total_sec=60.0, window_sec=100.0)
+    model, wav = _make_long_model(monkeypatch, tmp_path, speech, total_sec=60.0, window_sec=100.0)
 
     def always_oom(*a, **k):
         raise MossWindowTooLarge("oom")
 
     model._transcribe_window = always_oom
     with pytest.raises(RuntimeError, match="minimum"):
-        model.transcribe_long("dummy.wav")
+        model.transcribe_long(wav)
 
 
-def test_transcribe_long_returns_empty_without_speech(monkeypatch):
-    model = _make_long_model(monkeypatch, [], total_sec=60.0)
+def test_transcribe_long_returns_empty_without_speech(monkeypatch, tmp_path):
+    model, wav = _make_long_model(monkeypatch, tmp_path, [], total_sec=60.0)
     model._transcribe_window = lambda *a, **k: pytest.fail("不該送任何視窗")
-    assert model.transcribe_long("dummy.wav") == []
+    assert model.transcribe_long(wav) == []
 
 
-def test_transcribe_long_checks_cancel_between_windows(monkeypatch):
+def test_transcribe_long_checks_cancel_between_windows(monkeypatch, tmp_path):
     speech = [SpeechSegment(i * 22.0, i * 22.0 + 20.0) for i in range(6)]
-    model = _make_long_model(monkeypatch, speech, total_sec=135.0, window_sec=100.0)
+    model, wav = _make_long_model(monkeypatch, tmp_path, speech, total_sec=135.0, window_sec=100.0)
     cancel = threading.Event()
     calls = []
 
@@ -312,8 +312,25 @@ def test_transcribe_long_checks_cancel_between_windows(monkeypatch):
 
     model._transcribe_window = fake_window
     with pytest.raises(TranscriptionCancelled):
-        model.transcribe_long("dummy.wav", cancel_event=cancel)
+        model.transcribe_long(wav, cancel_event=cancel)
     assert len(calls) == 1
+
+
+def test_transcribe_long_ends_the_last_window_at_the_real_file_length(monkeypatch, tmp_path):
+    """Speech ending just before the end of the file: the last window stops at the file's real length."""
+    speech = [SpeechSegment(0.0, 20.0), SpeechSegment(40.0, 60.2)]
+    model, wav = _make_long_model(monkeypatch, tmp_path, speech, total_sec=60.5)
+    calls = []
+
+    def fake_window(wav_path, start, end, cancel_event):
+        calls.append((start, end))
+        return []
+
+    model._transcribe_window = fake_window
+    model.transcribe_long(wav)
+
+    # The padding after the last speech would reach 61.2s; the file is 60.5s long
+    assert calls[-1][1] == pytest.approx(60.5)
 
 
 # ---------- Single window ----------
@@ -479,18 +496,18 @@ def test_close_waits_for_background_start(monkeypatch):
     assert events == ["start", "terminate"]
 
 
-def test_transcribe_long_skips_vad_when_speech_given(monkeypatch):
+def test_transcribe_long_skips_vad_when_speech_given(monkeypatch, tmp_path):
     import src.vad as vad_mod
     from src.vad import SpeechSegment
 
     speech = [SpeechSegment(0.0, 50.0)]
-    model = _make_long_model(monkeypatch, speech, total_sec=50.0)
+    model, wav = _make_long_model(monkeypatch, tmp_path, speech, total_sec=50.0)
     monkeypatch.setattr(
         vad_mod, "detect_speech_segments",
         lambda *a, **k: pytest.fail("已給段落就不該再跑 VAD"),
     )
     monkeypatch.setattr(model, "_transcribe_window", lambda *a, **k: [])
-    assert model.transcribe_long("dummy.wav", speech=speech) == []
+    assert model.transcribe_long(wav, speech=speech) == []
 
 
 # ---- release_gpu ----

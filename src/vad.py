@@ -8,6 +8,7 @@ import os
 import tempfile
 from dataclasses import dataclass
 
+import soundfile as sf
 import torch
 import torchaudio
 from silero_vad import load_silero_vad, get_speech_timestamps
@@ -28,6 +29,17 @@ def _get_vad_model():
     if _vad_model is None:
         _vad_model = load_silero_vad()
     return _vad_model
+
+
+def _read_wav(wav_path: str, start: int = 0, frames: int = -1) -> tuple[torch.Tensor, int]:
+    """
+    Read frames of a WAV file (all of it by default) as a float32 tensor shaped
+    [channels, frames], with its sample rate.
+
+    soundfile reads only the range asked for and needs no FFmpeg libraries.
+    """
+    data, sample_rate = sf.read(wav_path, start=start, frames=frames, dtype="float32", always_2d=True)
+    return torch.from_numpy(data).T.contiguous(), sample_rate
 
 
 @dataclass
@@ -68,7 +80,7 @@ def detect_speech_segments(
     logger.info(f"Running VAD speech detection: {wav_path}")
 
     # Load the audio
-    waveform, sample_rate = torchaudio.load(wav_path)
+    waveform, sample_rate = _read_wav(wav_path)
 
     # Make sure it is mono
     if waveform.shape[0] > 1:
@@ -222,9 +234,9 @@ def extract_segment(
     Returns:
         str: Path of the temporary WAV file.
     """
-    info = torchaudio.info(wav_path)
-    sample_rate = info.sample_rate
-    total_frames = info.num_frames
+    info = sf.info(wav_path)
+    sample_rate = info.samplerate
+    total_frames = info.frames
 
     if pre_pad_sec is None:
         pre_pad_sec = pad_sec
@@ -236,11 +248,7 @@ def extract_segment(
     end_frame = int(min(total_frames, (end_sec + post_pad_sec) * sample_rate))
 
     # Read only the needed range so a long file is not decoded in full for every segment
-    segment, _ = torchaudio.load(
-        wav_path,
-        frame_offset=start_frame,
-        num_frames=max(0, end_frame - start_frame),
-    )
+    segment, _ = _read_wav(wav_path, start=start_frame, frames=max(0, end_frame - start_frame))
 
     if normalize:
         # Peak gain: amplify very quiet segments on retry (a linear gain does not change
@@ -254,7 +262,7 @@ def extract_segment(
     temp_fd, temp_path = tempfile.mkstemp(suffix=".wav", prefix="vad_seg_")
     os.close(temp_fd)
     try:
-        torchaudio.save(temp_path, segment, sample_rate)
+        sf.write(temp_path, segment.T.numpy(), sample_rate, subtype="PCM_16")
     except Exception:
         if os.path.exists(temp_path):
             os.remove(temp_path)
