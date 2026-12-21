@@ -121,7 +121,8 @@ torch 從 CPU 版的索引安裝，因為這台主機不執行模型；其餘套
 ```
 
 Modal 1.7 起不再用 2024.10 或更早的 Image Builder 版本建映像；本專案用 2026.10（Debian 13）建置。
-部署前先確認工作區或環境的建置版本：`modal workspace settings list`、`modal environment list`。
+部署前先確認目標環境的建置版本：看 `.venv/bin/modal environment list --json` 裡的 `image_builder_version`；
+是 `null` 時沿用工作區的預設，用 `.venv/bin/modal workspace settings list` 看。
 
 映像裡的三個環境都用 Python 3.13.18：主環境（torch 2.6.0、Silero VAD 6.2.1）、MOSS 環境
 （torch 2.8.0、transformers 5.16.1、預編譯的 flash-attn 2.8.3.post1）與 Demucs 環境（torch 2.8.0、
