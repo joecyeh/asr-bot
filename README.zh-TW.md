@@ -150,6 +150,8 @@ cp .env.example .env
 
 這份 Compose 設定會掛載主機上的 `.venv`，不是完全自包含、可攜式的映像。請先完成步驟 1～3，再於 `.env` 設定 `TELEGRAM_API_ID`、`TELEGRAM_API_HASH` 與 `TELEGRAM_LOCAL_DIR`，並事先在 WSL ext4 檔案系統建立 `TELEGRAM_LOCAL_DIR`。
 
+兩個容器預設以 uid／gid 1000 執行，你的不同就設定 `HOST_UID` 與 `HOST_GID`。bot 容器另外以唯讀掛載 `~/.local/share/uv`，因為 `.venv` 裡的 Python 是連到 uv 放在那裡的直譯器。
+
 ```bash
 docker compose up -d --build
 docker compose logs -f asr-bot
@@ -223,11 +225,12 @@ bot 照常收檔，把原始音檔（影片則是抽出的音軌）上傳到 GPU
 ## 🧪 開發
 
 ```bash
+uv pip install --python .venv/bin/python pytest
 .venv/bin/python -m pytest -q      # 單元測試；純 CPU，不需 GPU 或權重
 ```
 
 測試以假件取代 sidecar 與 Telegram API，幾秒內跑完；同一套測試在 GitHub Actions
-上每次 push／PR 都會跑。GPU 相關行為（解碼速度、VRAM、多檔常駐）由
+上每次推送到 `main` 和每個 PR 都會跑。GPU 相關行為（解碼速度、VRAM、多檔常駐）由
 [`scripts/`](scripts/README.md) 的工具量測。
 
 Telegram 介面刻意使用繁體中文；程式的註解、docstring 與日誌則用英文。
@@ -256,7 +259,9 @@ Telegram 介面刻意使用繁體中文；程式的註解、docstring 與日誌�
 │   ├── audio_utils.py          # 轉檔、影片音軌抽取、人聲增強與暫存清理
 │   ├── transcriber.py          # 統一轉錄流程
 │   ├── config.py               # 設定載入與驗證
+│   ├── gpu_status.py           # /status 用的 nvidia-smi 查詢與格式化
 │   ├── logger.py               # 日誌
+│   ├── telegram_text.py        # bot 傳給 Telegram 使用者的文字
 │   └── telegram_bot.py         # Telegram Bot
 ├── tests/                      # pytest 單元測試（純 CPU，不需模型權重）
 ├── scripts/                    # 基準測試工具（見 scripts/README.md）
@@ -277,3 +282,5 @@ Telegram 介面刻意使用繁體中文；程式的註解、docstring 與日誌�
 - **本專案程式碼**：MIT（見 [LICENSE](LICENSE)）
 - **MOSS-Transcribe-Diarize**：Apache 2.0（[模型頁面](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize)）
 - **Demucs**：MIT（[專案頁面](https://github.com/facebookresearch/demucs)）
+
+這是個人專案，依現狀分享，不承諾提供支援。
