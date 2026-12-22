@@ -573,7 +573,7 @@ def separate_vocals(
             f"Vocal separation done: model={loaded.group(1) if loaded else 'not reported'}, mix={mix_path}"
         )
         return mix_path, orig_path
-    except Exception:
+    except BaseException:  # KeyboardInterrupt too: the caller has no paths to clean up yet
         cleanup_temp_files(*(p for p in (mix_path, orig_path) if p))
         raise
 
