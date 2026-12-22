@@ -32,6 +32,7 @@ from telegram.ext import (
 )
 
 from .audio_utils import (
+    AUDIO_INPUT_FORMATS,
     NoAudioTrackError,
     _stderr_tail,
     cleanup_stale_temp_files,
@@ -155,6 +156,7 @@ def _probe_duration_sec(path: str) -> float | None:
         proc = subprocess.run(
             [
                 "ffprobe", "-v", "error",
+                "-format_whitelist", AUDIO_INPUT_FORMATS,
                 "-show_entries", "format=duration",
                 "-of", "csv=p=0",
                 path,

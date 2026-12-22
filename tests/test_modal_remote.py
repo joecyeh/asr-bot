@@ -735,6 +735,16 @@ def test_unknown_duration_uses_half_the_duration_cap(modal_credentials, audio):
     assert "7200" in str(err.value)
 
 
+def test_probe_duration_does_not_fetch_the_url_in_a_playlist(playlist_probe_samples):
+    """A DASH manifest named .mp3 has no known length and its URL is not requested; real audio is measured by content."""
+    paths, requests = playlist_probe_samples
+
+    assert modal_remote._probe_duration_sec(paths["a.mp3"]) is None
+    assert requests == []
+    assert modal_remote._probe_duration_sec(paths["b.mp3"]) == pytest.approx(3.0, abs=0.1)
+    assert modal_remote._probe_duration_sec(paths["target.m4a"]) == pytest.approx(5.0, abs=0.1)
+
+
 def test_failed_cancel_on_timeout_logs_call_id(modal_credentials, audio):
     backend = _FakeBackend()
     backend.cancel_error = ConnectionError("cancel lost")

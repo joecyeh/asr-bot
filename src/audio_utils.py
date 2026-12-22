@@ -133,11 +133,18 @@ def convert_to_wav_hq(input_path: str) -> str:
 _FFMPEG_TIMEOUT_SEC = 3600
 
 
+# Demuxers an audio input may be read with: the audio formats, plus every container an
+# extracted video track can arrive in. ffmpeg picks a demuxer by content, so without this
+# a DASH, HLS or ffconcat list named x.mp3 would make it read the files or URLs it lists
+AUDIO_INPUT_FORMATS = "mov,mp3,ogg,flac,wav,aac,loas,asf,matroska,aiff,caf,amr,w64,mpegts,mpeg,avi"
+
+
 def _ffmpeg_convert(input_path: str, output_path: str, channels: int, rate: int) -> None:
     """Stream a PCM WAV out of an ffmpeg subprocess; RAM use is constant, whatever the file length."""
     proc = subprocess.run(
         [
             "ffmpeg", "-v", "error", "-y",
+            "-format_whitelist", AUDIO_INPUT_FORMATS,
             "-i", input_path,
             "-ac", str(channels), "-ar", str(rate),
             "-c:a", "pcm_s16le",
