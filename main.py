@@ -104,6 +104,15 @@ def run_cli(args):
         if track_dir:
             shutil.rmtree(track_dir, ignore_errors=True)
 
+    # Partial damage from the extraction or the transcription: one warning for both. The
+    # transcript marks the positions itself when they are known
+    extraction_damage = getattr(source, "damage", "")
+    if extraction_damage or result.audio_damaged:
+        logger.warning(
+            "The audio is partly damaged; the transcript may miss a part"
+            + (f" (audio track extraction: {extraction_damage})" if extraction_damage else "")
+        )
+
     if not result.text.strip() and not (result.formatted_text or "").strip():
         logger.warning("No speech detected")
         sys.exit(1)

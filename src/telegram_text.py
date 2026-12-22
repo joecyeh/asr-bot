@@ -12,6 +12,8 @@ import math
 import re
 from html import escape
 
+from .transcriber import format_gap
+
 
 def format_duration_zh(seconds: float) -> str:
     """59 秒／1 分 1 秒／1 小時 9 分: for the audio length and the processing time."""
@@ -60,6 +62,14 @@ def failed(name: str) -> str:
     return (
         f"{title_line('❌', '轉錄失敗', name)}\n處理時發生錯誤，請稍後再傳一次。\n"
         "💡 一直失敗的話，請確認檔案能正常播放。"
+    )
+
+
+def damaged_audio(name: str) -> str:
+    """The audio could not be read, or was partly damaged and gave no text: nothing was transcribed."""
+    return (
+        f"{title_line('❌', '音檔有損壞', name)}\n"
+        "為了避免逐字稿缺漏，這個檔案沒有轉錄。請換一個完整的檔案再傳。"
     )
 
 
@@ -247,12 +257,16 @@ def render_summary(
     language: str,
     engine: str,
     queue_sec: float | None = None,
+    audio_damaged: bool | list = False,
 ) -> str:
     """
     The completion message; a missing detail leaves out its whole line.
 
     Processing time starts when this file takes the slot; the wait before that is
     listed on its own line, and only from 10 seconds up.
+
+    audio_damaged (True, or the unreadable spans as (start, end) seconds) adds a notice
+    as the last line, after a blank line so it does not read as one more detail.
     """
     lines = [title_line("✅", "轉錄完成", name), ""]
     if duration_sec is not None:
@@ -268,7 +282,19 @@ def render_summary(
         lines.append(f"🌐 語言：{escape(language)}")
     if engine:
         lines.append(f"🤖 模型：{escape(engine)}")
+    if audio_damaged:
+        lines += ["", _damage_notice(audio_damaged)]
     return "\n".join(lines)
+
+
+def _damage_notice(audio_damaged: bool | list) -> str:
+    """The summary's last line for damaged audio: the first three spans when they are known."""
+    if audio_damaged is True:
+        return "⚠️ 這個音檔可能有損壞，逐字稿可能缺一段。"
+    count = len(audio_damaged)
+    spans = "、".join("{}～{}".format(*format_gap(gap)) for gap in audio_damaged[:3])
+    more = f" 等 {count} 處" if count > 3 else " "
+    return f"⚠️ 這個音檔有損壞，{spans}{more}的聲音讀不到，逐字稿可能缺這{'一段' if count == 1 else '幾段'}。"
 
 
 # --- /start, /help, command menu ---

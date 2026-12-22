@@ -33,6 +33,7 @@ from telegram.ext import (
 
 from .audio_utils import (
     AUDIO_INPUT_FORMATS,
+    DamagedAudioError,
     NoAudioTrackError,
     _stderr_tail,
     cleanup_stale_temp_files,
@@ -676,6 +677,7 @@ async def _process_audio(
     temp_output = None
     shared_src = None  # original the server wrote to the shared directory (self-hosted local mode)
     downloaded = None  # a video downloaded over HTTP, before its audio track is extracted
+    extraction_damaged = False  # the video's container was damaged; its track was still extracted
     display_name = _display_file_name(file_name)
     queue_entry, ahead = _enqueue_transcription(display_name)
     logger.info(f"Queued for transcription: {display_name} ({ahead} ahead)")
@@ -729,6 +731,13 @@ async def _process_audio(
                     # The reason ffprobe failed (e.g. moov atom not found) is only in its stderr
                     text += f"\n{_stderr_tail(stderr)}"
                 raise RuntimeError(_redact_token(text)) from None
+            extraction_damage = getattr(temp_input, "damage", "")
+            if extraction_damage:
+                # ffmpeg's text names the shared path, so it is logged here, redacted
+                extraction_damaged = True
+                logger.warning(
+                    f"The video is partly damaged (audio track extraction): {_redact_token(extraction_damage)}"
+                )
             if downloaded:
                 # The bot's own download is not shared, so it goes as soon as the track is out
                 os.remove(downloaded)
@@ -795,8 +804,15 @@ async def _process_audio(
                 await status.finish(tt.cancelled(display_name))
                 return
 
+        # Damage found at either step is noticed once; the transcription's value wins
+        # because it can carry the positions
+        audio_damaged = result.audio_damaged or extraction_damaged
+
         if not result.text.strip() and not (result.formatted_text or "").strip():
-            await status.finish(tt.no_speech(display_name))
+            # The damaged part may be the one that held the speech, so not "no speech"
+            await status.finish(
+                tt.damaged_audio(display_name) if audio_damaged else tt.no_speech(display_name)
+            )
             return
 
         # 3. Prepare the reply
@@ -838,6 +854,7 @@ async def _process_audio(
                 lang_display,
                 _engine_display(engine_used) if engine_used else "",
                 queue_sec=queue_sec,
+                audio_damaged=audio_damaged,
             )
         )
         with open(temp_output, "rb") as doc_file:
@@ -854,6 +871,17 @@ async def _process_audio(
         try:
             # The user may have deleted the status message, as in the general error ending
             await status.finish(tt.no_audio_track(display_name))
+        except Exception:
+            pass
+
+    except DamagedAudioError as e:
+        # Raised only by the transcription: ffmpeg gave up on the audio
+        logger.warning(f"The audio is too damaged; nothing was transcribed: {_redact_token(str(e))}")
+        try:
+            # A stop sent between two polls can be overtaken by this error; the stop
+            # reply promised a cancellation. The user may also have deleted the message
+            stopped = queue_entry.cancel_event.is_set()
+            await status.finish(tt.cancelled(display_name) if stopped else tt.damaged_audio(display_name))
         except Exception:
             pass
 

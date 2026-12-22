@@ -105,11 +105,19 @@ def test_run_cli_removes_the_track_when_transcription_fails_or_is_interrupted(mo
 
 @pytest.fixture
 def cli_log(caplog):
-    """The cli logger does not propagate, so hand it caplog's handler directly."""
+    """
+    The cli logger does not propagate, so hand it caplog's handler directly.
+
+    Propagation is switched off here too: when no earlier test has set the logger up, it
+    still propagates and caplog would get every record twice.
+    """
     logger = logging.getLogger("cli")
+    saved = logger.propagate
     logger.addHandler(caplog.handler)
+    logger.propagate = False
     yield caplog
     logger.removeHandler(caplog.handler)
+    logger.propagate = saved
 
 
 def _cli_dirs():
@@ -128,6 +136,53 @@ def test_run_cli_exits_1_without_contacting_the_remote_when_the_video_has_no_aud
     assert any(r.levelno == logging.ERROR and "clip.mov" in r.getMessage() for r in cli_log.records)
     assert "load_model" not in calls["order"]
     assert _cli_dirs() == before
+
+
+def _damage_warnings(cli_log):
+    return [
+        r.getMessage() for r in cli_log.records
+        if r.levelno == logging.WARNING and "damaged" in r.getMessage()
+    ]
+
+
+def test_run_cli_writes_the_transcript_and_warns_once_about_located_damage(monkeypatch, tmp_path, cli_log):
+    marked = "你好\n[00:31 - 00:37]（這段聲音損壞，無法辨識）"
+
+    def damaged_transcribe(model, path, config):
+        return TranscriptResult(text="你好", formatted_text=marked, audio_damaged=[(31.2, 36.5)])
+
+    _, args = _setup_cli(monkeypatch, tmp_path, "a.m4a", transcribe=damaged_transcribe)
+    args.output = str(tmp_path / "out.txt")
+
+    main_mod.run_cli(args)
+
+    assert (tmp_path / "out.txt").read_text(encoding="utf-8") == marked + "\n"
+    assert len(_damage_warnings(cli_log)) == 1
+
+
+def test_run_cli_warns_once_when_extraction_and_transcription_both_report_damage(monkeypatch, tmp_path, cli_log):
+    from src.audio_utils import _MediaPath
+
+    def damaged_extract(src, output_dir=None):
+        out = os.path.join(output_dir, os.path.basename(src))
+        with open(out, "wb") as f:
+            f.write(b"track")
+        return _MediaPath(out, "File ended prematurely")
+
+    def damaged_transcribe(model, path, config):
+        return TranscriptResult(text="你好", audio_damaged=True)
+
+    _, args = _setup_cli(
+        monkeypatch, tmp_path, "clip.mkv", transcribe=damaged_transcribe, extract=damaged_extract,
+    )
+    printed = []
+    monkeypatch.setattr(main_mod, "write_console_text", printed.append)
+
+    main_mod.run_cli(args)
+
+    assert printed == ["你好"]
+    [warning] = _damage_warnings(cli_log)
+    assert "File ended prematurely" in warning
 
 
 def test_run_cli_does_not_extract_audio_inputs(monkeypatch, tmp_path):

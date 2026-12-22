@@ -2780,3 +2780,195 @@ def test_whitelisted_user_files_reach_the_receive_flow(monkeypatch):
         asyncio.run(handler(update, _fake_context()))
         assert update.message.replies == [], attr
     assert [c["file_name"] for c in calls] == [name for _, _, name in _RECEIVE_KINDS]
+
+
+# --- Damaged audio: the endings and the notice in the completion summary ---
+
+
+class _ContentDocMessage(_DocMessage):
+    """Also keeps the text of each transcript file sent."""
+
+    async def reply_document(self, document, filename, caption=None):
+        await super().reply_document(document, filename, caption)
+        self.contents = getattr(self, "contents", []) + [document.read().decode("utf-8")]
+
+
+def _unreadable_transcribe(model, path, config, cancel_event=None, on_progress=None):
+    from src.audio_utils import DamagedAudioError
+
+    raise DamagedAudioError("moov atom not found")
+
+
+def test_unreadable_audio_gets_its_own_ending_and_no_transcript(monkeypatch, bot_log):
+    message = _run_audio(monkeypatch, _RemoteModel(), _unreadable_transcribe)
+
+    assert message.sent[0].edits[-1] == (
+        "❌ <b>音檔有損壞</b>　a.m4a\n為了避免逐字稿缺漏，這個檔案沒有轉錄。請換一個完整的檔案再傳。"
+    )
+    assert message.documents == []
+    assert not tb._transcription_queue
+    assert "moov atom not found" in bot_log.text
+
+
+@pytest.mark.parametrize("audio_damaged", [True, [(31.2, 36.5)]], ids=["unlocated", "located"])
+def test_damaged_audio_without_speech_is_not_reported_as_silence(monkeypatch, audio_damaged):
+    """The damaged part may be the one with the speech, so the message names the damage, without a position."""
+    from src.transcriber import TranscriptResult
+
+    message = _run_audio(
+        monkeypatch, _RemoteModel(), lambda *a, **k: TranscriptResult(audio_damaged=audio_damaged),
+    )
+
+    edits = message.sent[0].edits
+    assert edits[-1] == tt.damaged_audio("a.m4a")
+    assert not any("沒有偵測到語音" in e for e in edits)
+    assert message.documents == []
+    assert not tb._transcription_queue
+
+
+def _damaged_extract(tmp_path, reason="{src}: File ended prematurely"):
+    """A fake extract_audio_track whose path reports damage; the reason may quote the source path."""
+    from src.audio_utils import _MediaPath
+
+    plain = _fake_extract(tmp_path)
+    return lambda src: _MediaPath(plain(src), reason.format(src=src))
+
+
+def test_video_damaged_at_extraction_without_speech_is_not_reported_as_silence(monkeypatch, tmp_path):
+    from src.transcriber import TranscriptResult
+
+    message = _run_audio(
+        monkeypatch, _RemoteModel(), lambda *a, **k: TranscriptResult(), file_name="clip.mkv",
+        tmp_path=tmp_path, video=True, extract=_damaged_extract(tmp_path),
+    )
+
+    edits = message.sent[0].edits
+    assert edits[-1] == tt.damaged_audio("clip.mkv")
+    assert not any("沒有偵測到語音" in e for e in edits)
+    assert message.documents == []
+    assert not tb._transcription_queue
+
+
+def test_stopped_job_with_unreadable_audio_ends_as_cancelled(monkeypatch, bot_log):
+    """A stop sent between two polls can be overtaken by the error; the user still asked to stop."""
+
+    def stop_then_fail(model, path, config, cancel_event=None, on_progress=None):
+        tb._cancel_entries("all")
+        _unreadable_transcribe(model, path, config)
+
+    message = _run_audio(monkeypatch, _RemoteModel(), stop_then_fail)
+
+    edits = message.sent[0].edits
+    assert edits[-1] == "⏹️ <b>已取消</b>　a.m4a"
+    assert not any("音檔有損壞" in e or "轉錄失敗" in e for e in edits)
+    assert message.documents == []
+    assert not tb._transcription_queue
+    assert "moov atom not found" in bot_log.text
+
+
+def test_unreadable_audio_ending_swallows_a_failed_edit_and_sends_nothing_else(monkeypatch):
+    from telegram.error import BadRequest
+
+    attempts = []
+
+    class _EndEditFails(_FakeSentMessage):
+        async def edit_text(self, text):
+            attempts.append(text)
+            if text.startswith("❌"):  # only the ending: the damaged one, or the failure one by mistake
+                raise BadRequest("Message to edit not found")
+            return await super().edit_text(text)
+
+    class _Message(_DocMessage):
+        async def reply_text(self, text, reply_markup=None):
+            await super().reply_text(text, reply_markup)
+            self.sent[-1] = _EndEditFails()
+            return self.sent[-1]
+
+    _run_audio(monkeypatch, _RemoteModel(), _unreadable_transcribe, message=_Message())
+
+    assert attempts[-1] == tt.damaged_audio("a.m4a")
+    assert not any("轉錄失敗" in text for text in attempts)
+    assert not tb._transcription_queue
+
+
+def test_summary_ends_with_a_notice_when_the_damage_is_not_located(monkeypatch):
+    from src.transcriber import TranscriptResult
+
+    def run(audio_damaged):
+        return _run_audio(
+            monkeypatch, _RemoteModel(),
+            lambda *a, **k: TranscriptResult(
+                text="你好", formatted_text="你好", language="zh", audio_damaged=audio_damaged
+            ),
+            message=_ContentDocMessage(),
+        )
+
+    damaged, intact = run(True), run(False)
+
+    lines = damaged.sent[0].edits[-1].split("\n")
+    assert lines[0] == "✅ <b>轉錄完成</b>　a.m4a"
+    assert lines[-2:] == ["", "⚠️ 這個音檔可能有損壞，逐字稿可能缺一段。"]
+    assert lines[1] == "" and all("：" in line for line in lines[2:-2])
+    assert "損壞" not in intact.sent[0].edits[-1]
+    for attribute in ("contents", "documents", "captions"):
+        assert getattr(damaged, attribute) == getattr(intact, attribute)
+    assert "損壞" not in damaged.contents[0]
+
+
+def test_summary_names_the_damaged_spans_and_the_transcript_marks_them(monkeypatch):
+    from src.asr_base import ASRSegment
+    from src.transcriber import TranscriptResult
+
+    marked = "[Speaker 1] [00:00 - 00:30]  你好\n[00:31 - 00:37]（這段聲音損壞，無法辨識）"
+    result = TranscriptResult(
+        text="你好",
+        formatted_text=marked,
+        language="zh",
+        time_stamps=[ASRSegment(text="你好", start_time=0.0, end_time=30.0, speaker="Speaker 1")],
+        audio_damaged=[(31.2, 36.5)],
+    )
+
+    message = _run_audio(
+        monkeypatch, _RemoteModel(), lambda *a, **k: result, message=_ContentDocMessage(),
+    )
+
+    summary = message.sent[0].edits[-1]
+    assert summary.split("\n")[-2:] == [
+        "", "⚠️ 這個音檔有損壞，00:31～00:37 的聲音讀不到，逐字稿可能缺這一段。",
+    ]
+    assert "可能有損壞" not in summary
+    assert "📝 字數：2 字" in summary and "👥 語者：1 位" in summary
+    assert message.contents == [marked + "\n"]
+    assert message.documents == ["a_逐字稿.txt"]
+
+
+@pytest.mark.parametrize(
+    "audio_damaged, notice",
+    [
+        (True, "⚠️ 這個音檔可能有損壞，逐字稿可能缺一段。"),
+        ([(31.2, 36.5)], "⚠️ 這個音檔有損壞，00:31～00:37 的聲音讀不到，逐字稿可能缺這一段。"),
+    ],
+    ids=["unlocated", "located"],
+)
+def test_video_damaged_at_extraction_and_transcription_is_noticed_once(
+    monkeypatch, tmp_path, bot_log, audio_damaged, notice
+):
+    from src.transcriber import TranscriptResult
+
+    message = _run_audio(
+        monkeypatch, _RemoteModel(),
+        lambda *a, **k: TranscriptResult(
+            text="你好", formatted_text="你好", language="zh", audio_damaged=audio_damaged
+        ),
+        file_name="clip.mkv", tmp_path=tmp_path, local_path="videos/file_7.mkv", video=True,
+        extract=_damaged_extract(tmp_path),
+    )
+
+    summary = message.sent[0].edits[-1]
+    assert summary.startswith("✅ <b>轉錄完成</b>　clip.mkv")
+    assert summary.split("\n")[-1] == notice and summary.count("損壞") == 1
+    warnings = [r.getMessage() for r in bot_log.records if r.levelno == logging.WARNING]
+    assert any(
+        "File ended prematurely" in w and "<token>/videos/file_7.mkv" in w for w in warnings
+    ), warnings
+    assert "TESTTOKENxyz" not in bot_log.text
