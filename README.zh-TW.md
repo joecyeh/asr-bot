@@ -95,7 +95,8 @@ MOSS 把整檔切成不超過 `MOSS_WINDOW_SEC`（預設 600 秒）的視窗。�
 - `nvidia-smi` 看得到的 NVIDIA 顯示卡，驅動程式 580 以上：Demucs 環境裝的是 CUDA 13 的 torch。WSL2 用的是 Windows 的
   驅動程式，不要在 WSL 裡另外安裝。實際跑過的只有 WSL2 上的 RTX 4060 8 GB
 - `gcc` 與 `libc6-dev`：快速解碼需要 C 編譯器（Triton 用它編譯 kernel 的啟動程式）
-- 這個模式的轉檔也用主機的 FFmpeg（Modal 的映像自帶 FFmpeg 9.1）。實際跑過的是 FFmpeg 6.1.1
+- 不用 Docker 時，這個模式的轉檔也用主機的 FFmpeg。建議 FFmpeg 9.1 以上：Modal 的映像與本機 GPU 的 Docker 映像
+  固定用的都是 9.1，而不同版本的 FFmpeg 解損壞音檔的結果不一樣。實際跑過的是 FFmpeg 6.1.1
 
 在 WSL2 中，請將 repository 與 Telegram API 資料放在 ext4 檔案系統，不要放在 `/mnt/*`。
 
@@ -213,7 +214,7 @@ Docker 裡的 bot 要用本機 GPU 時，先在主機完成步驟 2B，之後每
 docker compose -f docker-compose.yml -f docker-compose.local-gpu.yml up -d --build
 ```
 
-疊加檔把 GPU 交給容器、改建一個帶 C 編譯器的映像，並且自己設定 `ASR_ENGINE=local`：用了它就是本機模式，不管 `.env` 怎麼寫。Docker 要能把 GPU 交給容器（NVIDIA Container Toolkit，或 WSL2 上 Docker Desktop 內建的 GPU 支援）。MOSS 與 Demucs 在容器裡從掛載進來的專案的 `envs/` 執行，所以三個環境都必須用 uv 管理的 Python 建立：步驟 1 加了 `--managed-python`，安裝腳本建那兩個環境時也一樣。
+疊加檔把 GPU 交給容器，改建一個多了 C 編譯器、FFmpeg 換成和 Modal 映像同一份 9.1 的映像，並且自己設定 `ASR_ENGINE=local`：用了它就是本機模式，不管 `.env` 怎麼寫。Docker 要能把 GPU 交給容器（NVIDIA Container Toolkit，或 WSL2 上 Docker Desktop 內建的 GPU 支援）。MOSS 與 Demucs 在容器裡從掛載進來的專案的 `envs/` 執行，所以三個環境都必須用 uv 管理的 Python 建立：步驟 1 加了 `--managed-python`，安裝腳本建那兩個環境時也一樣。
 
 請勿使用同一個 token 同時執行 Docker Bot 與主機 Bot，否則兩個 polling loop 會互搶更新。
 
@@ -297,7 +298,8 @@ docker compose up -d telegram-bot-api
   先停掉 bot。Demucs 執行前 MOSS 會丟掉 cache，視窗記憶體不足時減半重試。在 WSL2 的 RTX 4060 8 GB 上，
   開人聲增強轉 76 分鐘的錄音花了 11 分鐘，顯示記憶體峰值 5.4 GB（2026 年 12 月量測）；關閉人聲增強轉 30 分鐘的
   錄音，峰值也一樣。
-- **FFmpeg**：轉檔用主機的 FFmpeg（Docker 部署則是映像裡的），不是 Modal 映像裡固定版本的 FFmpeg 9.1。
+- **FFmpeg**：Docker 部署的轉檔用和 Modal 映像相同、固定版本的 FFmpeg 9.1 建置。不用 Docker 時用主機的 FFmpeg
+  （建議 9.1 以上，見[系統需求](#系統需求)）。
 - **檔案**：環境、權重，以及模型行程的快取（Demucs 模型、Transformers 的快取、編譯好的 kernel）都放在
   `envs/` 底下；已經設定 `TORCH_HOME`、`HF_HOME`、`TRITON_CACHE_DIR` 或 `TORCHINDUCTOR_CACHE_DIR` 的就照你的
   設定。暫存檔在工作結束時刪除，殘檔由啟動時與每日清理掃掉。

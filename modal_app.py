@@ -49,7 +49,9 @@ MAIN_ENV_PACKAGES = [
 # Conversions run this static FFmpeg build, checked against the SHA-256 below. The
 # image has no apt ffmpeg: nothing in the container calls ffprobe, and WAV files are
 # read and written with soundfile, which needs no FFmpeg libraries. FFmpeg-Builds
-# keeps month-end builds for two years
+# keeps month-end builds for two years. The local-gpu stage of the Dockerfile installs
+# the same build: change the URL and the SHA-256 there too
+# (tests/test_dependency_pins.py compares them)
 FFMPEG_URL = (
     "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/"
     "ffmpeg-n9.1-7-gb19b76de55-linux64-lgpl-9.1.tar.xz"

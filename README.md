@@ -145,8 +145,10 @@ Local GPU (`local`):
   an RTX 4060 8 GB under WSL2
 - `gcc` and `libc6-dev`: the fast decode path needs a C compiler (Triton
   builds its kernel launchers with it)
-- The host's FFmpeg also converts the audio in this mode (the Modal image
-  brings its own FFmpeg 9.1). It has been run with FFmpeg 6.1.1
+- Without Docker, the host's FFmpeg also converts the audio in this mode.
+  FFmpeg 9.1 or later is recommended: the Modal image and the local-GPU Docker
+  image both pin 9.1, and FFmpeg versions differ in how they decode damaged
+  audio. It has been run with FFmpeg 6.1.1
 
 On WSL2, keep the repository and the Telegram API data on the ext4 filesystem
 rather than under `/mnt/*`.
@@ -287,13 +289,13 @@ docker compose -f docker-compose.yml -f docker-compose.local-gpu.yml up -d --bui
 ```
 
 The overlay gives the container the GPU, builds an image that has the C
-compiler, and sets `ASR_ENGINE=local` itself: using it means local mode,
-whatever `.env` says. Docker must be able to hand the GPU to containers (the
-NVIDIA Container Toolkit, or Docker Desktop's GPU support on WSL2). MOSS and
-Demucs run inside the container from the `envs/` folder of the mounted
-project, which is why all three environments have to be built with
-uv-managed Pythons: step 1 passes `--managed-python`, and the setup script
-does the same for its two.
+compiler and the same FFmpeg 9.1 build as the Modal image, and sets
+`ASR_ENGINE=local` itself: using it means local mode, whatever `.env` says.
+Docker must be able to hand the GPU to containers (the NVIDIA Container
+Toolkit, or Docker Desktop's GPU support on WSL2). MOSS and Demucs run inside
+the container from the `envs/` folder of the mounted project, which is why all
+three environments have to be built with uv-managed Pythons: step 1 passes
+`--managed-python`, and the setup script does the same for its two.
 
 Do not run the Docker bot and a host-run bot with the same token at the same
 time: their polling loops will compete for updates.
@@ -414,8 +416,9 @@ stays loaded between files. Nothing is sent to Modal.
   76-minute recording with vocal enhancement on took 11 minutes and the card
   peaked at 5.4 GB (December 2026); with vocal enhancement off, a 30-minute
   one reached the same peak.
-- **FFmpeg**: conversion uses the host's FFmpeg, or the Docker image's, rather
-  than the pinned FFmpeg 9.1 of the Modal image.
+- **FFmpeg**: the Docker deployment converts with the same pinned FFmpeg 9.1
+  build as the Modal image. Without Docker, conversion uses the host's FFmpeg
+  (9.1 or later recommended, see [Requirements](#requirements)).
 - **Files**: the environments, the weights and the caches of the model
   processes (the Demucs model, the Transformers cache, compiled kernels) all
   live under `envs/`, unless `TORCH_HOME`, `HF_HOME`, `TRITON_CACHE_DIR` or
