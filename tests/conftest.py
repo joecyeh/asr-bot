@@ -1,3 +1,7 @@
+import os
+import threading
+import time
+
 import pytest
 
 
@@ -69,3 +73,107 @@ def playlist_probe_samples(tmp_path, dash_manifest):
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+class _StandIns:
+    """
+    Fake executables that note their PID, then sleep until they are killed, for tests
+    of what happens to a running subprocess.
+    """
+
+    def __init__(self, root):
+        self.bin = root / "stand-in-bin"
+        self._pid_dir = root / "stand-in-pids"
+        self._quick_dir = root / "stand-in-quick-runs"
+        self.bin.mkdir()
+        self._pid_dir.mkdir()
+        self._quick_dir.mkdir()
+
+    def make(self, name, writes_last_argument=False, writes_after=(), quick_runs=0):
+        """
+        Create the executable. Before it notes its PID it writes a little to the path
+        given last with writes_last_argument (ffmpeg's output; not when that is "-"), and
+        to the path that follows each option in writes_after (the separation's outputs).
+        Its first quick_runs runs do neither: they print an error and end with 0 at once,
+        as ffmpeg does after it skipped damaged data.
+        """
+        lines = ["#!/bin/sh"]
+        if writes_last_argument:
+            lines += ["for last; do :; done", '[ "$last" = - ] || echo partial > "$last"']
+        if writes_after:
+            lines += [
+                "option=",
+                "for argument; do",
+                f'  case "$option" in {"|".join(writes_after)}) echo partial > "$argument";; esac',
+                "  option=$argument",
+                "done",
+            ]
+        if quick_runs:
+            lines += [
+                f'if [ "$(ls "{self._quick_dir}" | wc -l)" -lt {quick_runs} ]; then',
+                f'  : > "{self._quick_dir}/$$"',
+                "  echo 'Header missing' >&2",
+                "  exit 0",
+                "fi",
+            ]
+        # exec keeps the PID, so killing it kills the sleep
+        lines += [f'echo started > "{self._pid_dir}/$$"', "exec sleep 600"]
+        path = self.bin / name
+        path.write_text("\n".join(lines) + "\n")
+        path.chmod(0o755)
+        return str(path)
+
+    def pids(self):
+        return [int(name) for name in os.listdir(self._pid_dir)]
+
+    @staticmethod
+    def alive(pid):
+        """Whether the process still exists (a child that ended but was not reaped counts as alive)."""
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    def cancel_once_running(self, call, processes=1):
+        """
+        Run call(cancel_event) on a thread and set the flag once that many stand-ins
+        run. Returns what call raised (None if it returned).
+
+        The 10-second limits only catch a hang: a call that ignores the flag is cut
+        loose by killing the stand-ins, and the test fails.
+        """
+        cancel = threading.Event()
+        raised = []
+
+        def target():
+            try:
+                call(cancel)
+                raised.append(None)
+            except BaseException as e:
+                raised.append(e)
+
+        thread = threading.Thread(target=target)
+        thread.start()
+        deadline = time.monotonic() + 10
+        while len(self.pids()) < processes and thread.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        cancel.set()
+        thread.join(10)
+        if thread.is_alive():
+            self.kill_all()
+            thread.join()
+            pytest.fail("the call did not stop when the cancel flag was set")
+        return raised[0]
+
+    def kill_all(self):
+        for pid in self.pids():
+            if self.alive(pid):
+                os.kill(pid, 9)
+
+
+@pytest.fixture
+def stand_ins(tmp_path):
+    made = _StandIns(tmp_path)
+    yield made
+    made.kill_all()  # nothing outlives a failed test

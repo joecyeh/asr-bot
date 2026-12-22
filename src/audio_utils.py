@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from itertools import chain
 from pathlib import Path
 
@@ -81,7 +82,7 @@ class _MediaPath(str):
         return self
 
 
-def convert_to_wav(input_path: str, output_dir: str | None = None) -> str:
+def convert_to_wav(input_path: str, output_dir: str | None = None, cancel_event=None) -> str:
     """
     Convert an audio file to a 16kHz mono 16-bit PCM WAV.
 
@@ -92,6 +93,8 @@ def convert_to_wav(input_path: str, output_dir: str | None = None) -> str:
     Args:
         input_path: Path of the input audio file.
         output_dir: Output directory; None uses a new temp directory.
+        cancel_event: Optional threading.Event; once it is set, ffmpeg is killed and
+            TranscriptionCancelled is raised.
 
     Returns:
         str: Path of the converted WAV file. Its damage attribute says why the input
@@ -122,7 +125,9 @@ def convert_to_wav(input_path: str, output_dir: str | None = None) -> str:
     # peak grows with the file length; 4 hours of 44.1kHz stereo measured 4.8GB → WSL2
     # was OOM-killed
     try:
-        damage, gaps = _ffmpeg_convert(input_path, output_path, channels=1, rate=16000)
+        damage, gaps = _ffmpeg_convert(
+            input_path, output_path, channels=1, rate=16000, cancel_event=cancel_event
+        )
         damage = "; ".join(filter(None, (damage, _wav_length_damage(input_path))))
     except BaseException:  # KeyboardInterrupt too: Ctrl-C leaves no partly written large file
         if os.path.exists(output_path):
@@ -135,20 +140,22 @@ def convert_to_wav(input_path: str, output_dir: str | None = None) -> str:
     return _MediaPath(output_path, damage, gaps)
 
 
-def convert_to_wav_hq(input_path: str) -> str:
+def convert_to_wav_hq(input_path: str, cancel_event=None) -> str:
     """
     Convert to a 44.1kHz stereo high-quality WAV (the input for Demucs).
 
     Vocal separation must not get 16kHz mono: downsampling first loses bandwidth and
     stereo cues for good, so it takes a separate high-quality intermediate file.
     Returns the temp file path, with the same damage and gaps attributes as
-    convert_to_wav; the caller cleans it up.
+    convert_to_wav; the caller cleans it up. cancel_event works as in convert_to_wav.
     """
     logger.info(f"Making the high-quality intermediate WAV (44.1kHz stereo): {input_path}")
     output_dir = tempfile.mkdtemp(prefix="asr_hq_")
     output_path = os.path.join(output_dir, Path(input_path).stem + "_hq.wav")
     try:
-        damage, gaps = _ffmpeg_convert(input_path, output_path, channels=2, rate=44100)
+        damage, gaps = _ffmpeg_convert(
+            input_path, output_path, channels=2, rate=44100, cancel_event=cancel_event
+        )
         damage = "; ".join(filter(None, (damage, _wav_length_damage(input_path))))
     except BaseException:  # KeyboardInterrupt too: Ctrl-C leaves no partly written large file
         if os.path.exists(output_path):
@@ -163,6 +170,8 @@ def convert_to_wav_hq(input_path: str) -> str:
 # 35 seconds), so 1 hour is a very safe limit. A hung ffmpeg (malformed or truncated
 # stream) must not hold the transcription lock forever; on timeout subprocess reaps it
 _FFMPEG_TIMEOUT_SEC = 3600
+# How often a running subprocess looks at the cancel flag
+_CANCEL_POLL_SEC = 0.2
 
 
 # Demuxers an audio input may be read with: the audio formats, plus every container an
@@ -171,21 +180,59 @@ _FFMPEG_TIMEOUT_SEC = 3600
 AUDIO_INPUT_FORMATS = "mov,mp3,ogg,flac,wav,aac,loas,asf,matroska,aiff,caf,amr,w64,mpegts,mpeg,avi"
 
 
+def _run_cancellable(cmd: list[str], timeout_sec: float, cancel_event=None) -> subprocess.CompletedProcess:
+    """
+    Run a subprocess to its end with its output captured as text; the conversions and
+    vocal separation share this.
+
+    With a cancel_event the wait also watches the flag: once it is set, the process is
+    killed and reaped and TranscriptionCancelled is raised, so /stop does not wait for
+    the step to finish. Without one (the GPU container, the CLI) this is subprocess.run
+    as before. The timeout is the same either way.
+    """
+    if cancel_event is None:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
+    from .transcriber import TranscriptionCancelled  # transcriber imports this module
+
+    deadline = time.monotonic() + timeout_sec
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as proc:
+        try:
+            while True:
+                try:
+                    stdout, stderr = proc.communicate(timeout=_CANCEL_POLL_SEC)
+                    break
+                except subprocess.TimeoutExpired:
+                    if cancel_event.is_set():
+                        raise TranscriptionCancelled() from None
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(cmd, timeout_sec) from None
+        except BaseException:
+            proc.kill()  # leaving the with block then reaps it
+            raise
+    # /stop within the last poll interval, just before the process ended by itself:
+    # still a cancel, whatever the exit code, and never a failed step
+    if cancel_event.is_set():
+        raise TranscriptionCancelled()
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
 # ffmpeg exit codes that mean the audio itself cannot be read: 183 is "invalid data"
 # (AVERROR_INVALIDDATA, ffmpeg 6.1 and later), 69 is too many decode errors (-max_error_rate)
 _UNREADABLE_EXIT_CODES = (183, 69)
 
 
-def _run_conversion(cmd: list[str]) -> subprocess.CompletedProcess:
+def _run_conversion(cmd: list[str], cancel_event=None) -> subprocess.CompletedProcess:
     """Run one conversion command; a non-zero exit raises, DamagedAudioError when the audio is unreadable."""
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=_FFMPEG_TIMEOUT_SEC)
+    proc = _run_cancellable(cmd, _FFMPEG_TIMEOUT_SEC, cancel_event)
     if proc.returncode != 0:
         error = DamagedAudioError if proc.returncode in _UNREADABLE_EXIT_CODES else RuntimeError
         raise error(f"ffmpeg conversion failed (exit {proc.returncode}): {_stderr_tail(proc.stderr)}")
     return proc
 
 
-def _ffmpeg_convert(input_path: str, output_path: str, channels: int, rate: int) -> tuple[str, list]:
+def _ffmpeg_convert(
+    input_path: str, output_path: str, channels: int, rate: int, cancel_event=None
+) -> tuple[str, list]:
     """
     Stream a PCM WAV out of an ffmpeg subprocess; the audio itself is never held in RAM.
 
@@ -222,7 +269,7 @@ def _ffmpeg_convert(input_path: str, output_path: str, channels: int, rate: int)
             "-format_whitelist", AUDIO_INPUT_FORMATS,
             "-i", link,
         ]
-        damage = _stderr_tail(_run_conversion(source + wav_output).stderr)
+        damage = _stderr_tail(_run_conversion(source + wav_output, cancel_event).stderr)
         if not damage:
             return "", []
         # The silence is not filled in while decoding: a damaged AAC frame can decode with
@@ -237,14 +284,16 @@ def _ffmpeg_convert(input_path: str, output_path: str, channels: int, rate: int)
                 source
                 + pcm
                 + ["-vn", "-sn", "-dn", "-f", "nut", decoded]
-                + ["-vn", "-sn", "-dn", "-f", "framecrc", "-"]
+                + ["-vn", "-sn", "-dn", "-f", "framecrc", "-"],
+                cancel_event,
             )
             # async=1 inserts silence wherever the timestamps jump (first_pts=0: at the start
             # too; -copyts keeps ffmpeg from moving the first frame it reads back to 0)
             _run_conversion(
                 ["ffmpeg", "-nostdin", "-v", "error", "-y", "-copyts", "-f", "nut", "-i", decoded]
                 + ["-af", "aresample=async=1:first_pts=0"]
-                + wav_output
+                + wav_output,
+                cancel_event,
             )
         finally:
             os.remove(decoded)
@@ -503,6 +552,7 @@ def separate_vocals(
     tool_python: str,
     model: str = DEMUCS_MODEL,
     mix_ratio: float = 0.8,
+    cancel_event=None,
 ) -> tuple[str, str]:
     """
     Vocal separation with Demucs (a subprocess in its own environment).
@@ -512,6 +562,8 @@ def separate_vocals(
         tool_python: Python interpreter of venv_diar (with demucs and torch cu132).
         model: Demucs model (default: the vocals specialist of htdemucs_ft).
         mix_ratio: Vocals mix ratio (asr_input = ratio*vocals + (1-ratio)*original).
+        cancel_event: Optional threading.Event; once it is set, the subprocess is
+            killed and TranscriptionCancelled is raised.
 
     Returns:
         (mix_path, original_path): both 16kHz mono with exactly aligned lengths; the
@@ -546,7 +598,7 @@ def separate_vocals(
         # value that also covers a CPU fallback)
         timeout_sec = max(3600, int(duration_sec * 2))
 
-        proc = subprocess.run(
+        proc = _run_cancellable(
             [
                 tool_python, runner,
                 "--wav", os.path.abspath(hq_wav_path),
@@ -555,9 +607,8 @@ def separate_vocals(
                 "--model", model,
                 "--mix-ratio", str(mix_ratio),
             ],
-            capture_output=True,
-            text=True,
-            timeout=timeout_sec,
+            timeout_sec,
+            cancel_event,
         )
         if proc.returncode != 0:
             raise RuntimeError(
@@ -573,7 +624,7 @@ def separate_vocals(
             f"Vocal separation done: model={loaded.group(1) if loaded else 'not reported'}, mix={mix_path}"
         )
         return mix_path, orig_path
-    except BaseException:  # KeyboardInterrupt too: the caller has no paths to clean up yet
+    except BaseException:  # KeyboardInterrupt and /stop too: the caller has no paths to clean up yet
         cleanup_temp_files(*(p for p in (mix_path, orig_path) if p))
         raise
 

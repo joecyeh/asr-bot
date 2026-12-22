@@ -246,15 +246,18 @@ class MossModel(SidecarModel):
             f"attn={info.get('attn')}, decode={info.get('decode')}) ✓"
         )
 
-    def release_gpu(self) -> None:
+    def release_gpu(self, cancel_event=None) -> None:
         """
         Give back VRAM before Demucs without killing the sidecar: POST /release drops the
         preallocated cache and compiled results, while the weights stay on the GPU (about
         2 GB, alongside Demucs's ~1 GB). This saves a process restart and weight load per
         file; the fast path's next request only recompiles for about 3 seconds. Does
         nothing when the sidecar is not running; if /release fails, falls back to close().
+
+        A sidecar still loading in the background is waited for first; once cancel_event
+        is set that wait ends with TranscriptionCancelled and nothing is released.
         """
-        self._join_background_start()
+        self._join_background_start(cancel_event)
         if not (self._proc and self._proc.poll() is None):
             return
         try:
@@ -309,7 +312,9 @@ class MossModel(SidecarModel):
 
     def _request(self, wav_path: str, duration_sec: float, cancel_event) -> tuple[str, bool]:
         """Send one window to the sidecar; returns (raw output, whether it was cancelled)."""
-        self._ensure_alive()
+        # /stop while the sidecar still loads: do not wait for it. The load goes on and
+        # serves the next file
+        self._ensure_alive(cancel_event)
         req_id = uuid.uuid4().hex
         payload = {
             "path": os.path.abspath(wav_path),
@@ -319,7 +324,7 @@ class MossModel(SidecarModel):
         timeout = max(_MIN_REQUEST_TIMEOUT_SEC, duration_sec * _REQUEST_TIMEOUT_RATIO)
         with self._cancel_watch(req_id, cancel_event):
             resp = self._request_with_recovery(
-                lambda: self._post_json("/transcribe", payload, timeout)
+                lambda: self._post_json("/transcribe", payload, timeout), cancel_event
             )
         return resp.get("text", ""), bool(resp.get("cancelled"))
 

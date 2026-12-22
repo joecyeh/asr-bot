@@ -33,6 +33,10 @@ import urllib.request
 from .asr_base import ASRModelBase
 from .config import AppConfig
 from .logger import get_logger
+from .transcriber import TranscriptionCancelled, _check_cancelled
+
+# How often a wait for the background start looks at the cancel flag
+_CANCEL_POLL_SEC = 0.2
 
 
 class SidecarModel(ASRModelBase):
@@ -208,7 +212,7 @@ class SidecarModel(ASRModelBase):
 
         Does nothing when it is already running or a start thread exists. A failed
         start does not raise here: the exception is kept, and the next _ensure_alive
-        logs a warning and starts synchronously (the usual error path).
+        logs a warning and starts again (the usual error path).
         """
         if self._proc and self._proc.poll() is None:
             return
@@ -231,27 +235,53 @@ class SidecarModel(ASRModelBase):
         atexit.register(self.close)
         self._start_thread.start()
 
-    def _join_background_start(self) -> None:
-        """Wait for the background start to end; a failure only logs a warning, and the caller decides from _proc whether to start synchronously."""
-        if self._start_thread is None:
+    def _join_background_start(self, cancel_event=None, reraise: bool = False) -> None:
+        """
+        Wait for the background start to end; a failure only logs a warning, and the
+        caller decides from _proc whether to start again (reraise raises it instead).
+
+        With a cancel_event the wait ends with TranscriptionCancelled once the flag is
+        set: /stop does not wait for the load, which goes on and serves the next file.
+        """
+        thread = self._start_thread  # close() on another thread may clear it meanwhile
+        if thread is None:
             return
-        self._start_thread.join()
+        if cancel_event is not None:
+            while thread.is_alive() and not cancel_event.wait(_CANCEL_POLL_SEC):
+                pass
+            # Looked at once more after the wait: the flag may have been set just
+            # before the start ended
+            if cancel_event.is_set():
+                raise TranscriptionCancelled()
+        thread.join()
         self._start_thread = None
         if self._start_error is not None:
+            error, self._start_error = self._start_error, None
+            if reraise:
+                raise error
             self._logger.warning(
-                f"{self._display_name} sidecar failed to start in the background: {self._start_error}"
+                f"{self._display_name} sidecar failed to start in the background: {error}"
             )
-            self._start_error = None
 
-    def _ensure_alive(self) -> bool:
-        """Restart the sidecar if it died. Returns whether it restarted."""
-        self._join_background_start()
+    def _ensure_alive(self, cancel_event=None) -> bool:
+        """
+        Restart the sidecar if it died. Returns whether it restarted.
+
+        Every wait for a start here, one already running in the background or the
+        restart itself, ends on the cancel_event as _join_background_start describes.
+        """
+        self._join_background_start(cancel_event)
         if self._proc and self._proc.poll() is None:
             return False
         self._logger.warning(
             f"{self._display_name} sidecar has exited; trying to restart it..."
         )
-        self._start_sidecar()
+        if cancel_event is None:
+            self._start_sidecar()
+        else:
+            # On the background thread, so that this wait can watch the flag as well
+            self.start_in_background()
+            self._join_background_start(cancel_event, reraise=True)
         return True
 
     def close(self) -> None:
@@ -282,7 +312,7 @@ class SidecarModel(ASRModelBase):
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.load(r)
 
-    def _request_with_recovery(self, send):
+    def _request_with_recovery(self, send, cancel_event=None):
         """
         Send one request (send is a callable with no arguments) and apply the shared
         error classes:
@@ -291,16 +321,28 @@ class SidecarModel(ASRModelBase):
           would repeat, so the error the sidecar reported is wrapped in a RuntimeError
           and raised
         - timeout / disconnect: the sidecar may be hung or dead, so restart our own
-          process and try once more
+          process and try once more. Once cancel_event is set the request ends with
+          TranscriptionCancelled instead: set before the connection broke, the
+          process is stopped and none is started; set during the restart, which
+          cannot be interrupted, nothing is sent again
         """
         try:
             return send()
         except urllib.error.HTTPError as e:
             raise self._http_error(e) from e
         except (urllib.error.URLError, OSError, socket.timeout) as e:
+            # /stop came first (a Ctrl-C in the terminal reaches the sidecar as well):
+            # nothing to resend. The process is stopped all the same: it may be hung
+            # rather than dead, and the next file would wait out its own timeout on
+            # it. That file starts a new one
+            if cancel_event is not None and cancel_event.is_set():
+                self._terminate_proc()
+                raise TranscriptionCancelled()
             reason = getattr(e, "reason", e)
             self._logger.warning(f"sidecar connection error ({reason}); restarting and retrying once")
             self._restart()
+            # /stop during the restart: by now nothing could stop the resent request
+            _check_cancelled(cancel_event)
             try:
                 return send()
             except urllib.error.HTTPError as e2:
