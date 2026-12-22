@@ -17,7 +17,7 @@
 # their unit tests run in this environment (locally and in CI). Moving them to a
 # separate test requirements list is left for later. Install the CPU build of torch
 # and torchaudio first (see the README); the bot host uses no GPU.
-torch==2.6.0
+torch==2.13.0
 torchaudio==2.6.0
 # soundfile: reads and writes WAV files for the container-side modules without the
 # system FFmpeg libraries; the GPU image's main environment installs it too
