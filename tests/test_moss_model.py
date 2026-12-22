@@ -426,7 +426,8 @@ def test_http_oom_maps_to_window_too_large():
 # ---------- Background start ----------
 
 def _alive_proc():
-    return type("Proc", (), {"poll": lambda self: None})()
+    # Can be stopped too: a background start registers close() to run at exit
+    return _FakeProc()
 
 
 def _bg_model(monkeypatch, events, fail=False):
@@ -493,7 +494,8 @@ def test_close_waits_for_background_start(monkeypatch):
     model.start_in_background()
     gate.set()
     model.close()
-    assert events == ["start", "terminate"]
+    # close also tries once before the start is over, which finds no process then
+    assert "start" in events and events[-1] == "terminate"
 
 
 def test_transcribe_long_skips_vad_when_speech_given(monkeypatch, tmp_path):
@@ -554,3 +556,219 @@ def test_sidecar_command_passes_decode_and_vram_margin():
     cmd = model._sidecar_command()
     assert cmd[cmd.index("--decode") + 1] == "hf"
     assert cmd[cmd.index("--vram-margin-mib") + 1] == "256"
+
+
+# ---------- Startup: prerequisites, the device, leaving no process behind ----------
+
+class _FakeProc:
+    """Stands in for the sidecar's Popen object: alive until it is terminated."""
+
+    pid = 4242
+
+    def __init__(self, cmd=None, kwargs=None):
+        self.cmd, self.kwargs = cmd, kwargs
+        self.events = []
+        self._code = None
+
+    def poll(self):
+        return self._code
+
+    @property
+    def returncode(self):
+        return self._code
+
+    def terminate(self):
+        self.events.append("terminate")
+        self._code = -15
+
+    kill = terminate
+
+    def wait(self, timeout=None):
+        self.events.append("wait")
+        return self._code
+
+
+_HEALTHY = {"status": "ok", "device": "cuda:0", "pid": _FakeProc.pid}
+
+
+def _fake_sidecar(monkeypatch, tmp_path, health=_HEALTHY):
+    """
+    Swap Popen and the /health answer for fakes; the prerequisite checks stay real.
+
+    Nothing answers on the port until a process was started. health is the answer
+    after that, or an exception to raise. Returns the list of started processes.
+    """
+    import subprocess
+    import tempfile
+
+    started = []
+    real_popen = subprocess.Popen
+
+    def popen(cmd, **kwargs):
+        if "moss_server.py" not in cmd[1]:
+            return real_popen(cmd, **kwargs)  # not the sidecar: ffmpeg through subprocess.run
+        started.append(_FakeProc(cmd, kwargs))
+        return started[-1]
+
+    def probe(self, timeout=3.0):
+        if not started:
+            return None
+        if isinstance(health, BaseException):
+            raise health
+        return health
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    monkeypatch.setattr(MossModel, "_probe_health", probe)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))  # where moss_sidecar.log goes
+    return started
+
+
+def _installed(tmp_path, monkeypatch, **overrides):
+    """Settings whose MOSS and Demucs interpreters and weights exist, on a machine where nvidia-smi answers."""
+    weights = tmp_path / "weights"
+    weights.mkdir(parents=True)
+    (weights / "config.json").write_text("{}")
+    for name in ("moss_python", "diar_python"):
+        (tmp_path / name).write_text("")
+    monkeypatch.setattr(
+        "src.gpu_status.query_nvidia_smi", lambda timeout_sec: "NVIDIA GeForce RTX 4060, 2100, 8188, 3, 45"
+    )
+    fields = {
+        "asr_engine": "local",
+        "moss_python": str(tmp_path / "moss_python"),
+        "diar_python": str(tmp_path / "diar_python"),
+        "moss_model_dir": str(weights),
+    }
+    return AppConfig(**{**fields, **overrides})
+
+
+def test_a_sidecar_that_is_not_on_cuda_fails_the_start(monkeypatch, tmp_path):
+    started = _fake_sidecar(
+        monkeypatch, tmp_path, health={"status": "ok", "device": "cpu", "pid": _FakeProc.pid}
+    )
+
+    with pytest.raises(Exception, match="cpu"):
+        MossModel(_installed(tmp_path, monkeypatch))
+
+    [proc] = started
+    assert proc.events == ["terminate", "wait"]
+
+
+def test_ctrl_c_during_a_start_stops_the_sidecar(monkeypatch, tmp_path):
+    started = _fake_sidecar(monkeypatch, tmp_path, health=KeyboardInterrupt())
+
+    with pytest.raises(KeyboardInterrupt):
+        MossModel(_installed(tmp_path, monkeypatch))
+
+    [proc] = started
+    assert proc.events == ["terminate", "wait"]
+
+
+def test_exit_during_a_background_start_leaves_no_sidecar(tmp_path):
+    """The program ends while the sidecar is still loading: the sidecar must not outlive it."""
+    import subprocess
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    pid_file = tmp_path / "sidecar.pid"
+    # A sidecar that never answers /health: the port is one nothing listens on
+    code = f"""
+import sys, tempfile, time
+tempfile.tempdir = {str(tmp_path)!r}
+from src.config import AppConfig
+from src.moss_model import MossModel
+
+MossModel._check_prerequisites = lambda self: None
+MossModel._sidecar_command = lambda self: [sys.executable, "-c", "import time; time.sleep(600)"]
+
+def main():
+    model = MossModel(AppConfig(asr_engine="moss", enable_vocal_separation=True, moss_port=1))
+    model.start_in_background()
+    while model._proc is None:
+        time.sleep(0.01)
+    open({str(pid_file)!r}, "w").write(str(model._proc.pid))
+
+main()
+"""
+    # The limit only catches a hang (the startup timeout is 300 s); it is not the verdict
+    proc = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr
+    pid = int(pid_file.read_text())
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return
+    os.kill(pid, 9)  # do not leave it behind when the test fails
+    pytest.fail("the sidecar outlived the program that started it")
+
+
+def test_exit_right_after_the_spawn_leaves_no_sidecar(tmp_path):
+    """The program ends when the sidecar exists but the start on the background thread has not got it back from Popen yet."""
+    import subprocess
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    pid_file = tmp_path / "sidecar.pid"
+    code = f"""
+import atexit, subprocess, sys, tempfile, threading, time
+tempfile.tempdir = {str(tmp_path)!r}
+from src.config import AppConfig
+from src.moss_model import MossModel
+
+MossModel._check_prerequisites = lambda self: None
+MossModel._sidecar_command = lambda self: [sys.executable, "-c", "import time; time.sleep(600)"]
+spawned, exiting = threading.Event(), threading.Event()
+
+class HeldPopen(subprocess.Popen):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        open({str(pid_file)!r}, "w").write(str(self.pid))
+        spawned.set()
+        exiting.wait()  # the process runs, the caller does not have it yet
+
+subprocess.Popen = HeldPopen
+
+def main():
+    model = MossModel(AppConfig(asr_engine="moss", enable_vocal_separation=True, moss_port=1))
+    model.start_in_background()
+
+    def hand_over():
+        exiting.set()
+        while model._proc is None:
+            time.sleep(0.01)
+
+    # Runs first at exit (last registered): the exit has begun, and the start gets its process
+    atexit.register(hand_over)
+    spawned.wait()
+
+main()
+"""
+    # The limit only catches a hang (the startup timeout is 300 s); it is not the verdict
+    proc = subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr
+    pid = int(pid_file.read_text())
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return
+    os.kill(pid, 9)  # do not leave it behind when the test fails
+    pytest.fail("the sidecar outlived the program that started it")
+
+
+def test_a_sidecar_stopped_before_the_health_wait_ends_the_start(monkeypatch, tmp_path):
+    """close() on another thread stops the new process and clears it just before the start begins to wait for /health."""
+    started = _fake_sidecar(monkeypatch, tmp_path)
+
+    def probe(self, timeout=3.0):
+        if started:
+            raise AssertionError("still waiting for the health of a stopped sidecar")
+
+    wait_healthy = MossModel._wait_healthy
+
+    def stopped_meanwhile(self, *args):
+        self._terminate_proc()  # what close() does
+        wait_healthy(self, *args)
+
+    monkeypatch.setattr(MossModel, "_probe_health", probe)
+    monkeypatch.setattr(MossModel, "_wait_healthy", stopped_meanwhile)
+
+    with pytest.raises(RuntimeError, match="exit code"):
+        MossModel(_installed(tmp_path, monkeypatch))

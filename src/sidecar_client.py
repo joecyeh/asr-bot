@@ -11,7 +11,10 @@ Lifecycle safety:
   start (so an orphan sidecar is never shared)
 - /health returns the PID, and the client checks it is the process it started (no
   false health)
-- Every failed start reclaims the subprocess; every kill is followed by a wait to reap it
+- Every failed or interrupted start reclaims the subprocess; every kill is followed by
+  a wait to reap it. The exit cleanup is registered before a background start begins,
+  and as soon as the subprocess of any other start exists, so the program never ends
+  with a sidecar still loading
 - Error classes: HTTP 4xx/5xx are not resent (the error body is read and raised);
   a timeout or disconnect restarts our own sidecar and retries once
 """
@@ -111,39 +114,46 @@ class SidecarModel(ASRModelBase):
         if self._log_handle:
             self._log_handle.close()
         self._log_handle = open(self._log_path, "wb")
-        self._proc = subprocess.Popen(
+        proc = self._proc = subprocess.Popen(
             self._sidecar_command(),
             stdout=self._log_handle,
             stderr=self._log_handle,
         )
+        # Registered before the health check, so exiting while the sidecar still loads
+        # stops it too. Unregister, then register: there is always exactly one
+        # registration (restarts do not pile up), removed on close (see close). A
+        # background start is registered by start_in_background instead: doing it here
+        # while the program already exits would drop that registration unrun
+        if threading.current_thread() is not self._start_thread:
+            atexit.unregister(self.close)
+            atexit.register(self.close)
         try:
-            self._wait_healthy()
-        except Exception:
-            # Every failed start reclaims the subprocess, leaving no orphan
+            self._wait_healthy(proc)
+        except BaseException:
+            # Every failed start reclaims the subprocess, leaving no orphan; Ctrl-C
+            # (KeyboardInterrupt) during the wait included
             self._terminate_proc()
             raise
-        # Unregister, then register: while the sidecar runs there is always exactly one
-        # registration (restarts do not pile up), removed on close (see close)
-        atexit.unregister(self.close)
-        atexit.register(self.close)
 
-    def _wait_healthy(self) -> None:
+    def _wait_healthy(self, proc: subprocess.Popen) -> None:
+        # proc is the process this start spawned, not self._proc: close() on another
+        # thread may stop it and clear self._proc at any moment, which must end this wait
         deadline = time.monotonic() + self._startup_timeout_sec
         while time.monotonic() < deadline:
-            if self._proc and self._proc.poll() is not None:
+            if proc.poll() is not None:
                 raise RuntimeError(
                     f"{self._display_name} sidecar failed to start"
-                    f" (exit code {self._proc.returncode}); see {self._log_path}"
+                    f" (exit code {proc.returncode}); see {self._log_path}"
                 )
             info = self._probe_health(timeout=5)
             if info is not None:
                 # Check the PID: the responder must be the process we started (no false
                 # health from an orphan)
-                if info.get("pid") != (self._proc.pid if self._proc else None):
+                if info.get("pid") != proc.pid:
                     raise RuntimeError(
                         f"Port {self._port} is taken by another sidecar"
                         f" (responder pid={info.get('pid')}, "
-                        f"our pid={self._proc.pid if self._proc else '?'})"
+                        f"our pid={proc.pid})"
                     )
                 if info.get("status") == "ok":
                     self._on_ready(info)
@@ -155,7 +165,11 @@ class SidecarModel(ASRModelBase):
         )
 
     def _on_ready(self, info: dict) -> None:
-        """Log line when the sidecar is ready; subclasses may override it to log more."""
+        """
+        Called with the /health answer when the sidecar is ready, to log it. A subclass
+        may override it to log more, or raise to reject the sidecar (the start then
+        fails and the process is stopped).
+        """
         self._logger.info(
             f"{self._display_name} sidecar ready (device={info.get('device')}) ✓"
         )
@@ -211,6 +225,10 @@ class SidecarModel(ASRModelBase):
         self._start_thread = threading.Thread(
             target=run, daemon=True, name=f"{self._display_name}-sidecar-start"
         )
+        # Registered here, on the caller's thread: the program may end at any point of
+        # the start, and this thread is a daemon
+        atexit.unregister(self.close)
+        atexit.register(self.close)
         self._start_thread.start()
 
     def _join_background_start(self) -> None:
@@ -240,6 +258,11 @@ class SidecarModel(ASRModelBase):
         # finally drops the atexit reference (so the instance can be collected) even
         # if shutting down raises; a later restart through _ensure_alive registers again
         try:
+            # Stop a sidecar that is already spawned, ready or not: a start still waiting
+            # for /health ends at once, so exiting never waits out the startup timeout
+            self._terminate_proc()
+            # A start that had not spawned its process yet finishes first, and what it
+            # spawned is stopped here: the thread never leaves a sidecar behind
             self._join_background_start()
             self._terminate_proc()
             if self._log_handle:
