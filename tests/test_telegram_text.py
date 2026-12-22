@@ -192,6 +192,22 @@ def test_status_layout():
     assert "📚 排隊：沒有其他檔案" in tt.render_status("moss", "s", 0, "g")
 
 
+@pytest.mark.parametrize(
+    "state, waiting, gpu_text",
+    [
+        (tt.status_state(None), None, "🖥️ GPU：未開機（不計費）"),
+        (tt.status_state("voice.ogg", active=False), 0, "🖥️ GPU：閒置中（滿 2 分鐘自動關機）"),
+        (tt.status_state("voice.ogg", active=True, step="上傳 38 KB"), 0, "🖥️ GPU：啟動中"),
+    ],
+)
+def test_status_has_no_blank_lines_when_the_gpu_block_is_one_line(state, waiting, gpu_text):
+    lines = tt.render_status("MOSS", state, waiting, gpu_text).splitlines()
+
+    assert lines[:2] == ["📊 <b>目前狀態</b>", "🤖 模型：MOSS"]
+    assert lines[-1] == gpu_text
+    assert "" not in lines
+
+
 def test_dynamic_names_are_escaped():
     evil = "a<b>&c.m4a"
     for text in (
