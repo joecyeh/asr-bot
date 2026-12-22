@@ -237,6 +237,60 @@ def test_no_audio_track_escapes_the_file_name():
     assert not any(ch in bare for ch in "<>&"), text
 
 
+def test_damaged_audio_text():
+    assert tt.damaged_audio("a.m4a") == (
+        "❌ <b>音檔有損壞</b>　a.m4a\n為了避免逐字稿缺漏，這個檔案沒有轉錄。請換一個完整的檔案再傳。"
+    )
+
+
+def test_damaged_audio_escapes_the_file_name_and_has_no_internal_terms():
+    text = tt.damaged_audio("a<b>.m4a")
+    assert "a&lt;b&gt;.m4a" in text
+    bare = text.replace("a&lt;b&gt;.m4a", "").replace("<b>", "").replace("</b>", "")
+    assert not any(ch in bare for ch in "<>&"), text
+    assert "Modal" not in bare and "雲端" not in bare
+
+
+_SUMMARY_ARGS = ("a.m4a", 4158, 463, 15826, 2, "繁體中文", "moss")
+
+
+def test_summary_notice_when_the_damage_is_not_located():
+    plain = tt.render_summary(*_SUMMARY_ARGS)
+    damaged = tt.render_summary(*_SUMMARY_ARGS, audio_damaged=True)
+
+    assert damaged == plain + "\n\n⚠️ 這個音檔可能有損壞，逐字稿可能缺一段。"
+    assert tt.render_summary(*_SUMMARY_ARGS, audio_damaged=False) == plain
+
+
+@pytest.mark.parametrize(
+    "gaps, notice",
+    [
+        (
+            [(12.3, 14.7), (30.7, 33.2)],
+            "⚠️ 這個音檔有損壞，00:12～00:15、00:30～00:34 的聲音讀不到，逐字稿可能缺這幾段。",
+        ),
+        (
+            [(12.3, 14.7), (30.7, 33.2), (49.1, 51.6)],
+            "⚠️ 這個音檔有損壞，00:12～00:15、00:30～00:34、00:49～00:52 的聲音讀不到，逐字稿可能缺這幾段。",
+        ),
+        (
+            [(12.3, 14.7), (30.7, 33.2), (49.1, 51.6), (70.0, 72.5), (3599.2, 3725.0)],
+            "⚠️ 這個音檔有損壞，00:12～00:15、00:30～00:34、00:49～00:52 等 5 處的聲音讀不到，逐字稿可能缺這幾段。",
+        ),
+        (
+            [(3599.2, 3725.0)],
+            "⚠️ 這個音檔有損壞，59:59～01:02:05 的聲音讀不到，逐字稿可能缺這一段。",
+        ),
+    ],
+    ids=["two", "three", "five", "past-an-hour"],
+)
+def test_summary_notice_lists_at_most_three_damaged_spans(gaps, notice):
+    text = tt.render_summary(*_SUMMARY_ARGS, audio_damaged=gaps)
+
+    assert text == tt.render_summary(*_SUMMARY_ARGS) + "\n\n" + notice
+    assert not any(ch in notice for ch in "<>&")
+
+
 def test_static_texts_have_no_html_special_chars():
     static = [tt.START_TEXT, tt.HELP_TEXT, tt.no_audio_track("x.mov").replace("x.mov", "")]
     static += [desc for _, desc in tt.BOT_COMMANDS]
