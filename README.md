@@ -14,11 +14,24 @@ audio, follows the progress and formats the transcript, so it needs no GPU.
 I also use this project to try out new ideas for
 [how I work with AI coding agents](#development-process).
 
-> The earlier multi-engine implementation (several local engines, separate
-> speaker labelling, `/model` switching) is available at git tag
-> **`multi-engine-final`**.
->
-> **Upgrading from it:** set `ASR_ENGINE=modal` in `.env` (or remove the line).
+## Cloud GPU and local GPU
+
+The models need a GPU, and there are two ways to provide one:
+
+- **Cloud GPU**: you rent one from [Modal](https://modal.com) and pay for the
+  time you use, so your computer needs no graphics card. This version works
+  this way: you deploy it to your own Modal account and Modal bills you
+  directly.
+- **Local GPU**: the models run on the NVIDIA card in your computer, with no
+  cloud bill. This version does not support it. Only the older version at git
+  tag [`multi-engine-final`](https://github.com/joecyeh/asr-bot/tree/multi-engine-final)
+  does, and it no longer gets updates, not even security fixes.
+
+Please use this version; the older one is kept for reference only. Either way,
+the Telegram Bot and the command line run on your own computer. To install,
+follow the [Quick Start](#quick-start).
+
+> **Upgrading from the older version:** set `ASR_ENGINE=modal` in `.env` (or remove the line).
 > Any other value now stops the bot at startup, so it never silently starts
 > billing GPU time.
 
