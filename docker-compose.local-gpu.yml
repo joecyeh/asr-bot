@@ -1,0 +1,35 @@
+# Overlay for the local GPU mode: the asr-bot container transcribes on this machine's
+# NVIDIA GPU instead of sending the files to Modal. Use it together with the base file:
+#
+# Start: docker compose -f docker-compose.yml -f docker-compose.local-gpu.yml up -d --build
+# Stop: docker compose -f docker-compose.yml -f docker-compose.local-gpu.yml down
+#
+# Prerequisites, on top of those in docker-compose.yml:
+# - The NVIDIA driver and the NVIDIA Container Toolkit on the host
+# - envs/ built with scripts/setup_local_gpu.py, and all three environments created
+#   with uv-managed Pythons (see the README): the container sees ~/.local/share/uv
+#   but no other Python of the host
+#
+# The base file alone stays as it is: no GPU reservation, so a host without the NVIDIA
+# runtime can still start it.
+
+services:
+  asr-bot:
+    build:
+      # The stage with the C compiler for fast decoding (see the Dockerfile)
+      target: local-gpu
+    # Its own name, so this build never replaces the thin image of the base file
+    image: asr-bot-local-gpu
+    environment:
+      # Using this file means local mode, whatever ASR_ENGINE says in .env: a value
+      # set here wins over .env (load_dotenv does not override existing variables).
+      # Otherwise an .env still set to modal would keep sending recordings to Modal
+      ASR_ENGINE: local
+    deploy:
+      resources:
+        reservations:
+          devices:
+            # MOSS uses the first card; /status lists all of them
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]

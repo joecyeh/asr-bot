@@ -8,8 +8,10 @@
 # Prerequisites:
 # - .env filled in (TELEGRAM_BOT_TOKEN, TELEGRAM_API_ID/HASH, TELEGRAM_LOCAL_DIR, etc.)
 # - The main .venv built on the host (the container mounts it, see the Dockerfile),
-#   and the GPU side deployed with modal deploy modal_app.py; the bot host needs
-#   no GPU, since every file is transcribed on Modal
+#   and the GPU side deployed with modal deploy modal_app.py; with this file alone
+#   the bot host needs no GPU, since every file is transcribed on Modal
+# - To transcribe on this machine's NVIDIA GPU instead, add
+#   docker-compose.local-gpu.yml (see that file)
 # - Run docker compose from the project root (paths are derived from ${PWD}; the
 #   Dockerfile explains why host and container use the same absolute paths)
 #
@@ -61,9 +63,10 @@ services:
     restart: unless-stopped
     depends_on:
       - telegram-bot-api
-    # Forward SIGTERM to python and reap child processes (ffprobe)
+    # Forward SIGTERM to python and reap child processes (ffprobe, ffmpeg)
     init: true
     # On shutdown the bot first cancels the running GPU job so it stops billing
+    # (local GPU mode: it stops the running step and the MOSS process)
     stop_grace_period: 30s
     user: "${HOST_UID:-1000}:${HOST_GID:-1000}"
     # The relative path in CMD (./.venv/bin/python) resolves from here, see the Dockerfile
@@ -79,7 +82,8 @@ services:
       # Log timestamps in the local time zone (the image has tzdata)
       TZ: Asia/Taipei
     volumes:
-      # The project: code, .env and the main .venv
+      # The project: code, .env and the main .venv (in local GPU mode also envs/: the
+      # model environments, weights and caches)
       - ${PWD}:${PWD}
       # The venv's python is a symlink to a uv-managed interpreter; mount it at the same path
       - ${HOME}/.local/share/uv:${HOME}/.local/share/uv:ro
