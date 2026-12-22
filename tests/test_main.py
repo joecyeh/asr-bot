@@ -192,3 +192,61 @@ def test_run_cli_does_not_extract_audio_inputs(monkeypatch, tmp_path):
     calls, args = _setup_cli(monkeypatch, tmp_path, "meeting.m4a", extract=must_not_extract)
     main_mod.run_cli(args)
     assert calls["transcribed"] == [args.input]
+
+
+@pytest.mark.parametrize("mode", ["bot", "cli"])
+def test_sigterm_while_moss_loads_leaves_no_sidecar(tmp_path, mode):
+    """`kill` (SIGTERM) on the bot or the CLI before MOSS is ready: Python's default action would end it with no cleanup at all."""
+    import signal
+    import subprocess
+
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    pid_file = tmp_path / "sidecar.pid"
+    audio = tmp_path / "talk.wav"
+    audio.write_bytes(b"")
+    argv = ["--bot"] if mode == "bot" else ["--input", str(audio)]
+    # The real entry point with a sidecar that only sleeps: the port is one nothing
+    # listens on, so MOSS never gets ready
+    code = f"""
+import os, sys, tempfile
+tempfile.tempdir = {str(tmp_path)!r}
+import main
+from src.config import AppConfig
+from src.moss_model import MossModel
+
+MossModel._check_prerequisites = lambda self: None
+MossModel._sidecar_command = lambda self: [sys.executable, "-c", "import time; time.sleep(600)"]
+probe = MossModel._probe_health
+
+def probing(self, timeout=3.0):
+    if self._proc is not None:  # the sidecar is spawned and the start waits for its health
+        with open({str(pid_file) + ".part"!r}, "w") as f:
+            f.write(str(self._proc.pid))
+        os.replace({str(pid_file) + ".part"!r}, {str(pid_file)!r})
+    return probe(self, timeout)
+
+MossModel._probe_health = probing
+main.load_config = lambda: AppConfig(asr_engine="local", telegram_bot_token="123456:stand-in", moss_port=1)
+sys.argv = ["main.py", *{argv!r}]
+main.main()
+"""
+    program = subprocess.Popen([sys.executable, "-c", code], cwd=root, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    try:
+        # The limits only catch a hang
+        deadline = time.monotonic() + 120
+        while not pid_file.exists() and program.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert pid_file.exists(), program.communicate(timeout=10)[1] if program.poll() is not None else "MOSS was never started"
+        sidecar = int(pid_file.read_text())
+        program.send_signal(signal.SIGTERM)  # to the program only, as `kill <pid>` does
+        program.communicate(timeout=120)
+    finally:
+        if program.poll() is None:
+            program.kill()
+            program.communicate()
+    try:
+        os.kill(sidecar, 0)
+    except ProcessLookupError:
+        return
+    os.kill(sidecar, 9)  # do not leave it behind when the test fails
+    pytest.fail("the sidecar outlived the program that started it")
