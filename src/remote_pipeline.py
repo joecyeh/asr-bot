@@ -176,6 +176,12 @@ def run_job(
             # time_stamps is None when there is no speech; the contract always gives a list
             "segments": segments_to_json(result.time_stamps or []),
             "gpu": gpu_name,
+            # False, True (damaged, where is unknown) or the unreadable spans
+            "audio_damaged": (
+                [[float(start), float(end)] for start, end in result.audio_damaged]
+                if isinstance(result.audio_damaged, list)
+                else result.audio_damaged
+            ),
         }
     except Exception as exc:
         raise RuntimeError(f"{type(exc).__name__}: {exc}") from exc

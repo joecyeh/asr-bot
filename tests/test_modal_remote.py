@@ -443,6 +443,94 @@ def test_payload_without_segments_is_an_error(modal_credentials, audio):
         _engine(backend).transcribe_remote(audio)
 
 
+# --- Damaged audio: the unreadable-file error and the damage flag come back from the GPU side ---
+
+
+@pytest.mark.parametrize(
+    "remote_message, damaged",
+    [
+        ("DamagedAudioError: moov atom not found", True),
+        ("ValueError: DamagedAudioError: x", False),
+    ],
+)
+def test_unreadable_audio_is_told_apart_by_the_start_of_the_remote_message(
+    fake_modal, modal_credentials, audio, remote_message, damaged
+):
+    """Through the real backend and poll: nothing on the way may put a prefix before the type name."""
+    from src.audio_utils import DamagedAudioError
+
+    fake_modal.get_error = RuntimeError(remote_message)
+    engine = _engine(_real_backend())
+
+    with pytest.raises(RuntimeError, match=remote_message.split(": ")[-1]) as err:
+        engine.transcribe_remote(audio)
+
+    assert isinstance(err.value, DamagedAudioError) == damaged
+    names = [event[0] for event in fake_modal.events]
+    assert names.count("get") == 1  # not retried
+    assert "cancel" not in names
+    job_id = next(event[1]["job_id"] for event in fake_modal.events if event[0] == "spawn")
+    assert fake_modal.events.count(("remove_file", job_id, True)) == 1
+    assert fake_modal.events.count(("dict.pop", job_id)) == 1
+
+
+def _one_segment(**extra):
+    return {
+        "language": "zh",
+        "segments": [{"text": "你好", "start": 1.0, "end": 2.0, "speaker": "Speaker 1"}],
+        "gpu": None,
+        **extra,
+    }
+
+
+def _remote_result(audio, payload):
+    backend = _FakeBackend()
+    backend.poll_script = [payload]
+    return _engine(backend).transcribe_remote(audio)
+
+
+def test_damage_flag_is_restored_and_defaults_to_false(modal_credentials, audio):
+    flagged = _remote_result(audio, _one_segment(audio_damaged=True))
+    silent = _remote_result(audio, {"language": "zh", "segments": [], "gpu": None, "audio_damaged": True})
+    older_gpu_side = _remote_result(audio, _one_segment())
+
+    assert flagged.audio_damaged is True and flagged.text == "你好"
+    assert silent.audio_damaged is True and silent.text == ""
+    assert older_gpu_side.audio_damaged is False
+
+
+def test_damaged_spans_are_restored_and_marked_in_the_transcript(modal_credentials, audio):
+    segments = [
+        {"text": "甲", "start": 0.0, "end": 30.0, "speaker": "Speaker 1"},
+        {"text": "乙", "start": 37.0, "end": 50.0, "speaker": "Speaker 1"},
+    ]
+    payload = {"language": "zh", "segments": segments, "gpu": None, "audio_damaged": [[31.2, 36.5]]}
+
+    located = _remote_result(audio, payload)
+    silent = _remote_result(audio, dict(payload, segments=[]))
+
+    assert located.audio_damaged == [(31.2, 36.5)]
+    assert located.formatted_text.splitlines()[1] == "[00:31 - 00:37]（這段聲音損壞，無法辨識）"
+    assert silent.audio_damaged == [(31.2, 36.5)]
+    assert silent.text == "" and silent.formatted_text == ""
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "yes", 1, [], [5.0, 8.0], [[5.0]], [[5.0, 5.0]], [[8.0, 5.0]], [[-1.0, 2.0]],
+        [["5", 8.0]], [[True, 8.0]], [[1.0, 2.0], [3.0]], [[1.0, float("inf")]],
+    ],
+)
+def test_malformed_damage_flag_is_a_format_error(modal_credentials, audio, value):
+    from src.audio_utils import DamagedAudioError
+
+    with pytest.raises(RuntimeError, match="format") as err:
+        _remote_result(audio, _one_segment(audio_damaged=value))
+
+    assert not isinstance(err.value, DamagedAudioError)
+
+
 # --- 4.6 Cancelling (/stop and Ctrl-C) ---
 
 

@@ -168,6 +168,38 @@ def test_pipeline_timeout_becomes_plain_runtime_error(monkeypatch):
     assert "TimeoutError" in str(raised.value) and "sidecar 逾時" in str(raised.value)
 
 
+def test_unreadable_audio_error_keeps_its_type_name_and_reason(monkeypatch):
+    """The client tells unreadable audio from other failures by this prefix."""
+    from src.audio_utils import DamagedAudioError
+
+    error = DamagedAudioError("ffmpeg could not read the audio: moov atom not found")
+    monkeypatch.setattr(remote_pipeline, "transcribe_file", _fake_transcribe(error))
+
+    with pytest.raises(RuntimeError) as raised:
+        _Harness().run()
+
+    assert type(raised.value) is RuntimeError
+    assert str(raised.value) == "DamagedAudioError: ffmpeg could not read the audio: moov atom not found"
+
+
+@pytest.mark.parametrize(
+    "result, expected",
+    [
+        (TranscriptResult(audio_damaged=True), True),
+        (TranscriptResult(), False),
+        (TranscriptResult(audio_damaged=[(12.3, 14.7), (30.5, 33.0)]), [[12.3, 14.7], [30.5, 33.0]]),
+    ],
+)
+def test_job_returns_the_damage_flag_or_spans_under_one_key(monkeypatch, result, expected):
+    monkeypatch.setattr(remote_pipeline, "transcribe_file", _fake_transcribe(result))
+
+    payload = _Harness().run()
+
+    assert payload["audio_damaged"] == expected
+    assert set(payload) == {"language", "segments", "gpu", "audio_damaged"}
+    json.dumps(payload)
+
+
 # --- 6.4 Reload before reading, commit at the end, a failed commit never masks the result ---
 
 
