@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import tempfile
+from itertools import chain
 from pathlib import Path
 
 from .logger import get_logger
@@ -55,6 +56,29 @@ def is_video_file(file_path: str) -> bool:
     return ext in VIDEO_EXTENSIONS
 
 
+class DamagedAudioError(RuntimeError):
+    """
+    ffmpeg gave up on the audio: its data is invalid (exit code 183) or too much of it
+    failed to decode (69). Nothing is transcribed, even when some of it was readable.
+    """
+
+
+class _MediaPath(str):
+    """
+    Path of a converted or extracted file, with what ffmpeg reported about its source.
+
+    damage: why the source counts as partly damaged ("" when it does not). gaps: the
+    (start, end) seconds ffmpeg could not read, where they could be located. Both live
+    on this object only: str() or os.path.join drop them.
+    """
+
+    def __new__(cls, path: str, damage: str = "", gaps: list | None = None):
+        self = super().__new__(cls, path)
+        self.damage = damage
+        self.gaps = gaps or []
+        return self
+
+
 def convert_to_wav(input_path: str, output_dir: str | None = None) -> str:
     """
     Convert an audio file to a 16kHz mono 16-bit PCM WAV.
@@ -68,10 +92,13 @@ def convert_to_wav(input_path: str, output_dir: str | None = None) -> str:
         output_dir: Output directory; None uses a new temp directory.
 
     Returns:
-        str: Path of the converted WAV file.
+        str: Path of the converted WAV file. Its damage attribute says why the input
+        counts as partly damaged ("" when it does not) and gaps lists the (start, end)
+        seconds that could not be read and were filled with silence.
 
     Raises:
         ValueError: The output path already exists (the input file itself included).
+        DamagedAudioError: ffmpeg gave up on the audio.
     """
     ext = Path(input_path).suffix.lower()
 
@@ -93,7 +120,8 @@ def convert_to_wav(input_path: str, output_dir: str | None = None) -> str:
     # peak grows with the file length; 4 hours of 44.1kHz stereo measured 4.8GB → WSL2
     # was OOM-killed
     try:
-        _ffmpeg_convert(input_path, output_path, channels=1, rate=16000)
+        damage, gaps = _ffmpeg_convert(input_path, output_path, channels=1, rate=16000)
+        damage = "; ".join(filter(None, (damage, _wav_length_damage(input_path))))
     except BaseException:  # KeyboardInterrupt too: Ctrl-C leaves no partly written large file
         if os.path.exists(output_path):
             os.remove(output_path)
@@ -102,7 +130,7 @@ def convert_to_wav(input_path: str, output_dir: str | None = None) -> str:
         raise
 
     logger.info(f"Audio conversion done: {output_path}")
-    return output_path
+    return _MediaPath(output_path, damage, gaps)
 
 
 def convert_to_wav_hq(input_path: str) -> str:
@@ -111,20 +139,22 @@ def convert_to_wav_hq(input_path: str) -> str:
 
     Vocal separation must not get 16kHz mono: downsampling first loses bandwidth and
     stereo cues for good, so it takes a separate high-quality intermediate file.
-    Returns the temp file path; the caller cleans it up.
+    Returns the temp file path, with the same damage and gaps attributes as
+    convert_to_wav; the caller cleans it up.
     """
     logger.info(f"Making the high-quality intermediate WAV (44.1kHz stereo): {input_path}")
     output_dir = tempfile.mkdtemp(prefix="asr_hq_")
     output_path = os.path.join(output_dir, Path(input_path).stem + "_hq.wav")
     try:
-        _ffmpeg_convert(input_path, output_path, channels=2, rate=44100)
+        damage, gaps = _ffmpeg_convert(input_path, output_path, channels=2, rate=44100)
+        damage = "; ".join(filter(None, (damage, _wav_length_damage(input_path))))
     except BaseException:  # KeyboardInterrupt too: Ctrl-C leaves no partly written large file
         if os.path.exists(output_path):
             os.remove(output_path)
         if not os.listdir(output_dir):
             os.rmdir(output_dir)
         raise
-    return output_path
+    return _MediaPath(output_path, damage, gaps)
 
 
 # Conversion timeout: converting to PCM is far faster than real time (4 hours measured
@@ -139,29 +169,136 @@ _FFMPEG_TIMEOUT_SEC = 3600
 AUDIO_INPUT_FORMATS = "mov,mp3,ogg,flac,wav,aac,loas,asf,matroska,aiff,caf,amr,w64,mpegts,mpeg,avi"
 
 
-def _ffmpeg_convert(input_path: str, output_path: str, channels: int, rate: int) -> None:
-    """Stream a PCM WAV out of an ffmpeg subprocess; RAM use is constant, whatever the file length."""
-    proc = subprocess.run(
-        [
-            "ffmpeg", "-v", "error", "-y",
-            "-format_whitelist", AUDIO_INPUT_FORMATS,
-            "-i", input_path,
-            "-ac", str(channels), "-ar", str(rate),
-            "-c:a", "pcm_s16le",
-            # Past 4 GB the RIFF length fields overflow (44.1 kHz stereo gets there in
-            # about 6.7 hours) and readers lose the tail, so such output becomes RF64
-            "-rf64", "auto",
-            output_path,
-        ],
-        capture_output=True,
-        text=True,
-        timeout=_FFMPEG_TIMEOUT_SEC,
-    )
+# ffmpeg exit codes that mean the audio itself cannot be read: 183 is "invalid data"
+# (AVERROR_INVALIDDATA, ffmpeg 6.1 and later), 69 is too many decode errors (-max_error_rate)
+_UNREADABLE_EXIT_CODES = (183, 69)
+
+
+def _run_conversion(cmd: list[str]) -> subprocess.CompletedProcess:
+    """Run one conversion command; a non-zero exit raises, DamagedAudioError when the audio is unreadable."""
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=_FFMPEG_TIMEOUT_SEC)
     if proc.returncode != 0:
-        raise RuntimeError(
-            f"ffmpeg conversion failed (exit {proc.returncode}): "
-            f"{proc.stderr.strip()[-300:]}"
+        error = DamagedAudioError if proc.returncode in _UNREADABLE_EXIT_CODES else RuntimeError
+        raise error(f"ffmpeg conversion failed (exit {proc.returncode}): {_stderr_tail(proc.stderr)}")
+    return proc
+
+
+def _ffmpeg_convert(input_path: str, output_path: str, channels: int, rate: int) -> tuple[str, list]:
+    """
+    Stream a PCM WAV out of an ffmpeg subprocess; the audio itself is never held in RAM.
+
+    Returns (damage, gaps). ffmpeg skips data it cannot decode, prints an error and still
+    exits 0, which leaves the output short and every later timestamp early. So when it
+    printed anything, the conversion is done again in two runs: one decodes to a temp
+    file next to the output and lists the decoded frames so the holes can be located,
+    the other fills what could not be read with silence. The list is held in RAM, about
+    9 MB for an hour of AAC; the temp file is up to about the size of the output.
+    """
+    source = [
+        # -nostdin: ffmpeg otherwise touches the terminal, and a CLI run in the background is stopped
+        "ffmpeg", "-nostdin", "-v", "error", "-y",
+        "-format_whitelist", AUDIO_INPUT_FORMATS,
+        "-i", input_path,
+    ]
+    pcm = ["-ac", str(channels), "-ar", str(rate), "-c:a", "pcm_s16le"]
+    # Past 4 GB the RIFF length fields overflow (44.1 kHz stereo gets there in
+    # about 6.7 hours) and readers lose the tail, so such output becomes RF64
+    wav_output = pcm + ["-rf64", "auto", output_path]
+    damage = _stderr_tail(_run_conversion(source + wav_output).stderr)
+    if not damage:
+        return "", []
+    # The silence is not filled in while decoding: a damaged AAC frame can decode with
+    # another channel count, ffmpeg then rebuilds the filters, and a new aresample fills
+    # from 0 again, which moves all later sound. NUT keeps each frame's timestamp, and
+    # the fixed format read back from it never rebuilds the filter
+    fd, decoded = tempfile.mkstemp(suffix=".nut", dir=os.path.dirname(output_path))
+    os.close(fd)
+    try:
+        # The second output prints each decoded frame of the same track as framecrc text
+        proc = _run_conversion(
+            source
+            + pcm
+            + ["-vn", "-sn", "-dn", "-f", "nut", decoded]
+            + ["-vn", "-sn", "-dn", "-f", "framecrc", "-"]
         )
+        # async=1 inserts silence wherever the timestamps jump (first_pts=0: at the start
+        # too; -copyts keeps ffmpeg from moving the first frame it reads back to 0)
+        _run_conversion(
+            ["ffmpeg", "-nostdin", "-v", "error", "-y", "-copyts", "-f", "nut", "-i", decoded]
+            + ["-af", "aresample=async=1:first_pts=0"]
+            + wav_output
+        )
+    finally:
+        os.remove(decoded)
+    return damage, _gaps_from_framecrc(proc.stdout)
+
+
+# A step between frames counts as a gap from 0.1 s: counting shorter ones lets the merge
+# rule chain hundreds of tiny steps into one long span that is mostly sound
+_GAP_MIN_SEC = 0.1
+# Gaps with less sound than this between them are one gap, so a burst of small holes is
+# listed once; a wider reach swallows spans that are half sound
+_GAP_MERGE_SEC = 0.5
+# Shorter gaps are filled with silence but not listed: times are shown in whole seconds
+_GAP_MIN_LISTED_SEC = 1.0
+
+
+def _gaps_from_framecrc(text: str) -> list[tuple[float, float]]:
+    """
+    The (start, end) seconds missing between the audio frames of ffmpeg's framecrc output.
+
+    Reads the time base header and each row's pts, duration and checksum (columns 3, 4
+    and 6); a frame that starts later than the previous one ended (the first one: later
+    than 0) leaves a gap. Frames of exact zeros up to the end of the file are a gap too:
+    after damage ffmpeg's AAC decoder can go on with nothing else.
+    """
+    time_base = 1.0
+    rows = []
+    for line in text.splitlines():
+        if line.startswith("#tb 0:"):
+            numerator, denominator = line.split(":", 1)[1].split("/")
+            time_base = int(numerator) / int(denominator)
+        elif line and not line.startswith("#"):
+            rows.append(line)
+
+    def times(row: str) -> tuple[float, float]:
+        pts, duration = row.split(",")[2:4]
+        return int(pts) * time_base, (int(pts) + int(duration)) * time_base
+
+    file_end = times(rows[-1])[1] if rows else 0.0
+    while rows and rows[-1].split(",")[5].strip() == "0x00000000":
+        rows.pop()
+
+    gaps: list[tuple[float, float]] = []
+    previous_end = 0.0
+    for start, end in chain(map(times, rows), [(file_end, file_end)]):
+        if start - previous_end >= _GAP_MIN_SEC:
+            if gaps and previous_end - gaps[-1][1] < _GAP_MERGE_SEC:
+                gaps[-1] = (gaps[-1][0], start)
+            else:
+                gaps.append((previous_end, start))
+        previous_end = end
+    return [gap for gap in gaps if gap[1] - gap[0] >= _GAP_MIN_LISTED_SEC]
+
+
+def _wav_length_damage(path: str) -> str:
+    """
+    Why a WAV input counts as cut short ("" when it does not): its RIFF header declares
+    more bytes than the file has.
+
+    PCM has no structure to check, so ffmpeg reads a shortened WAV to its end without an
+    error. Decided by content: files that do not start with RIFF…WAVE (RF64 too) and
+    headers with an unknown length (0 or 0xFFFFFFFF) are left alone.
+    """
+    with open(path, "rb") as f:
+        header = f.read(12)
+    if len(header) < 12 or header[:4] != b"RIFF" or header[8:] != b"WAVE":
+        return ""
+    declared = int.from_bytes(header[4:8], "little")
+    actual = os.path.getsize(path)
+    if declared in (0, 0xFFFFFFFF) or declared + 8 <= actual:
+        return ""
+    return f"the WAV header's RIFF length {declared} + 8 bytes is more than the file's {actual} bytes"
 
 
 # Audio codec names the local ffmpeg can decode; None until the first query
@@ -273,7 +410,8 @@ def extract_audio_track(src: str, output_dir: str | None = None) -> str:
             up a failed run would delete the source (both callers pass a new temp directory).
 
     Returns:
-        str: Path of the extracted audio file.
+        str: Path of the extracted audio file. Its damage attribute holds what ffmpeg
+        printed while still exiting 0 ("" when nothing), unlogged.
 
     Raises:
         NoAudioTrackError: No decodable audio stream (raised before any directory is created).
@@ -316,7 +454,9 @@ def extract_audio_track(src: str, output_dir: str | None = None) -> str:
             os.rmdir(output_dir)
         raise
     logger.info(f"Extracted audio stream {index} ({codec}): {output_path}")
-    return output_path
+    # ffmpeg exits 0 after a container error too (a truncated file); the stderr text can
+    # hold the shared path with the bot token, so the caller redacts and logs it
+    return _MediaPath(output_path, _stderr_tail(proc.stderr))
 
 
 def _validate_wav_output(path: str, expect_duration_sec: float) -> None:

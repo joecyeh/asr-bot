@@ -1,16 +1,19 @@
 """Behavior contract tests for audio conversion (regression guard for the ffmpeg streaming rewrite)."""
 import glob
+import json
 import os
 import subprocess
 import sys
 import tempfile
 import wave
 
+import numpy as np
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.audio_utils import (
+    DamagedAudioError,
     cleanup_temp_files,
     convert_to_wav,
     convert_to_wav_hq,
@@ -156,8 +159,9 @@ def test_playlists_disguised_as_audio_are_refused(tmp_path, dash_manifest, conve
     before = _asr_dirs()
 
     for playlist in (dash, concat):
-        with pytest.raises(RuntimeError):
+        with pytest.raises(RuntimeError) as exc:
             convert(str(playlist))
+        assert not isinstance(exc.value, DamagedAudioError)
 
     assert _asr_dirs() == before
 
@@ -174,6 +178,7 @@ def test_audio_under_another_formats_extension_still_converts(tmp_path, convert)
         out = convert(sample)
         try:
             assert _wav_props(out)["duration"] == pytest.approx(3.0, abs=0.1)
+            assert out.damage == ""
         finally:
             cleanup_temp_files(out)
 
@@ -183,6 +188,359 @@ def test_every_extraction_demuxer_is_an_audio_input_format():
     import src.audio_utils as au
 
     assert set(au._SOURCE_FORMATS.split(",")) <= set(au.AUDIO_INPUT_FORMATS.split(","))
+
+
+# --- Damaged audio: what the conversion reports ---
+
+
+def _stereo_m4a(path, seconds):
+    """A 440Hz 44.1kHz stereo m4a of the given length, made like tone_m4a (moov at the end)."""
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+            "-t", str(seconds), "-ac", "2", "-c:a", "aac", str(path),
+        ],
+        check=True,
+    )
+    return str(path)
+
+
+def _zeroed(path, start, end):
+    """A copy of the file with the bytes between two fractions of its length set to 0."""
+    data = bytearray(open(path, "rb").read())
+    first, last = int(len(data) * start), int(len(data) * end)
+    data[first:last] = bytes(last - first)
+    out = os.path.join(os.path.dirname(path), "zeroed_" + os.path.basename(path))
+    with open(out, "wb") as f:
+        f.write(data)
+    return out
+
+
+def _truncated(path, fraction):
+    """A copy of the file cut to the given fraction of its length."""
+    data = open(path, "rb").read()
+    out = os.path.join(os.path.dirname(path), "cut_" + os.path.basename(path))
+    with open(out, "wb") as f:
+        f.write(data[: int(len(data) * fraction)])
+    return out
+
+
+def _converted_duration(convert, path):
+    out = convert(path)
+    try:
+        return _wav_props(out)["duration"]
+    finally:
+        cleanup_temp_files(out)
+
+
+@pytest.mark.parametrize("convert", [convert_to_wav, convert_to_wav_hq])
+def test_zeroed_middle_of_an_m4a_still_converts_and_is_reported(tone_m4a, convert):
+    """ffmpeg skips the unreadable tenth and exits 0: the WAV is returned with the reason, as long as the intact file's."""
+    intact = convert(tone_m4a)
+    try:
+        assert intact.damage == "" and intact.gaps == []
+        intact_duration = _wav_props(intact)["duration"]
+    finally:
+        cleanup_temp_files(intact)
+
+    out = convert(_zeroed(tone_m4a, 0.45, 0.55))
+    try:
+        assert isinstance(out, str) and os.path.isfile(out)
+        assert "Invalid data found" in out.damage
+        assert out.gaps == []  # the hole is shorter than a second
+        assert _wav_props(out)["duration"] == pytest.approx(intact_duration, abs=0.05)
+    finally:
+        cleanup_temp_files(out)
+
+
+def test_truncated_m4a_is_unreadable_and_leaves_no_output(tone_m4a):
+    before = _asr_dirs()
+
+    with pytest.raises(DamagedAudioError, match="moov atom not found"):
+        convert_to_wav(_truncated(tone_m4a, 0.7))
+
+    assert _asr_dirs() == before
+
+
+def _fake_ffmpeg(monkeypatch, *runs):
+    """
+    Replace subprocess.run: call n gets runs[n] = (exit code, stderr[, stdout]), the last
+    entry repeating, and writes a few bytes to its .wav or .nut output as ffmpeg would.
+    Returns the commands.
+    """
+    import src.audio_utils as au
+
+    cmds = []
+
+    def fake_run(cmd, **kw):
+        code, stderr, *stdout = runs[min(len(cmds), len(runs) - 1)]
+        cmds.append(cmd)
+        output = next(arg for flag, arg in zip(cmd, cmd[1:]) if flag != "-i" and arg.endswith((".wav", ".nut")))
+        with open(output, "wb") as f:
+            f.write(b"partial")
+        return subprocess.CompletedProcess(cmd, code, stdout=stdout[0] if stdout else "", stderr=stderr)
+
+    monkeypatch.setattr(au.subprocess, "run", fake_run)
+    return cmds
+
+
+def _not_a_wav(tmp_path):
+    src = tmp_path / "a.mp3"
+    src.write_bytes(b"not a wav")
+    return str(src)
+
+
+@pytest.mark.parametrize(
+    "stderr, runs",
+    [("", 1), ("[mp3float @ 0x1] Header missing", 3)],
+)
+def test_exit_0_is_damage_only_when_stderr_has_content(monkeypatch, tmp_path, stderr, runs):
+    cmds = _fake_ffmpeg(monkeypatch, (0, stderr))
+
+    out = convert_to_wav(_not_a_wav(tmp_path), output_dir=str(tmp_path))
+
+    assert out.damage == stderr
+    assert len(cmds) == runs
+
+
+@pytest.mark.parametrize(
+    "code, stderr, damaged",
+    [
+        (183, "moov atom not found", True),
+        (69, "Invalid data found when processing input", True),
+        (228, "No space left on device", False),
+        (234, "Error opening input files: Invalid argument", False),
+    ],
+)
+def test_only_exit_183_and_69_mean_unreadable_audio(monkeypatch, tmp_path, code, stderr, damaged):
+    cmds = _fake_ffmpeg(monkeypatch, (code, stderr))
+
+    with pytest.raises(RuntimeError, match=stderr) as exc:
+        convert_to_wav(_not_a_wav(tmp_path), output_dir=str(tmp_path))
+
+    assert isinstance(exc.value, DamagedAudioError) == damaged
+    assert len(cmds) == 1
+
+
+@pytest.mark.parametrize("convert", [convert_to_wav, convert_to_wav_hq])
+def test_hole_in_an_m4a_is_filled_with_silence_and_located(tmp_path, convert):
+    """A quarter of a 12-second m4a zeroed: the output keeps the full length and the hole is listed once."""
+    intact = _stereo_m4a(tmp_path / "long.m4a", 12)
+
+    out = convert(_zeroed(intact, 0.40, 0.65))
+    try:
+        assert out.damage
+        [(start, end)] = out.gaps
+        assert 4 <= start <= 6 and 7 <= end <= 9
+        # Without the silence the output would be about 3 seconds short
+        assert _wav_props(out)["duration"] == pytest.approx(_converted_duration(convert, intact), abs=0.1)
+    finally:
+        cleanup_temp_files(out)
+
+
+def _packets(path):
+    """(offset, size) of each audio packet of the file."""
+    proc = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "packet=pos,size", "-of", "json", path],
+        capture_output=True, text=True, check=True,
+    )
+    return [(int(packet["pos"]), int(packet["size"])) for packet in json.loads(proc.stdout)["packets"]]
+
+
+def _quiet_times(path):
+    """Start seconds of the 10 ms blocks of a 16-bit WAV that hold no sound."""
+    with wave.open(path, "rb") as w:
+        block = w.getframerate() * w.getnchannels() // 100
+        samples = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2")
+    peaks = np.abs(samples[: len(samples) // block * block].reshape(-1, block)).max(axis=1)
+    return np.flatnonzero(peaks < 300) / 100
+
+
+def _m4a_with_another_layout_in_a_hole(tmp_path, channels, first):
+    """
+    A 12-second m4a of a steady tone with 60 packets (1.4 s) zeroed, one of them replaced
+    by a packet with the other channel count (mono or stereo). Returns (intact, damaged).
+    """
+    intact = _synth_audio(tmp_path / "intact.m4a", 12, "-ar", "44100", "-ac", str(channels), "-c:a", "aac")
+    other = str(tmp_path / "other.m4a")  # silence: its packets are small enough to fit in
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", "1"]
+        + ["-ac", str(3 - channels), "-c:a", "aac", other],
+        check=True,
+    )
+    data = bytearray(open(intact, "rb").read())
+    hole = _packets(intact)[first : first + 60]
+    for offset, size in hole:
+        data[offset : offset + size] = bytes(size)
+    offset, size = _packets(other)[20]
+    packet = open(other, "rb").read()[offset : offset + size]
+    assert len(packet) <= hole[30][1]
+    data[hole[30][0] : hole[30][0] + len(packet)] = packet
+    damaged = tmp_path / "damaged.m4a"
+    damaged.write_bytes(data)
+    return intact, str(damaged)
+
+
+@pytest.mark.parametrize("first", [0, 215])
+@pytest.mark.parametrize("convert", [convert_to_wav, convert_to_wav_hq])
+def test_sound_after_a_hole_with_a_stereo_frame_in_it_keeps_its_time(tmp_path, convert, first):
+    """Silence fills the hole, at the start or from 5.0 s, and nothing else: the tone after it is where it was."""
+    intact, damaged = _m4a_with_another_layout_in_a_hole(tmp_path, 1, first)
+    start = first * 1024 / 44100  # a packet holds 1024 samples
+
+    out = convert(damaged)
+    try:
+        quiet = _quiet_times(out)
+        # Filling while decoding starts from 0 again at the stereo frame: the hole from
+        # 5.0 s got 5 more seconds of silence
+        assert len(quiet) > 100 and start - 0.1 <= quiet[0] and quiet[-1] <= start + 1.5
+        assert out.gaps == [pytest.approx((start, start + 1.4), abs=0.1)]
+        assert _wav_props(out)["duration"] == pytest.approx(_converted_duration(convert, intact), abs=0.1)
+        assert os.listdir(os.path.dirname(out)) == [os.path.basename(out)]  # the temp file is gone
+    finally:
+        cleanup_temp_files(out)
+
+
+@pytest.mark.parametrize("convert", [convert_to_wav, convert_to_wav_hq])
+def test_sound_the_decoder_loses_after_a_hole_is_listed_too(tmp_path, convert):
+    """
+    After a mono frame in a stereo m4a ffmpeg's AAC decoder can go on with frames of exact
+    zeros up to the end of the file. That sound is lost as well, so the span runs to the end.
+    """
+    _, damaged = _m4a_with_another_layout_in_a_hole(tmp_path, 2, 215)
+
+    out = convert(damaged)
+    try:
+        assert out.gaps == [pytest.approx((5.0, 12.0), abs=0.1)]
+    finally:
+        cleanup_temp_files(out)
+
+
+def _framecrc(*frames):
+    """framecrc text in milliseconds for (pts, duration) audio frames; a third value marks exact zeros."""
+    rows = [
+        f"0, {pts}, {pts}, {duration}, 0, {'0x00000000' if zeros else '0x1234abcd'}" for pts, duration, *zeros in frames
+    ]
+    return "\n".join(["#software: Lavf", "#tb 0: 1/1000", "#media_type 0: audio", *rows]) + "\n"
+
+
+def test_gaps_are_merged_and_short_ones_dropped(monkeypatch, tmp_path):
+    """
+    The leading 1.5 s is listed; a 0.05 s step is no gap; two 0.6 s gaps 0.3 s apart
+    merge into one; gaps of 0.6-0.8 s that stay apart are not listed.
+    """
+    import src.audio_utils as au
+
+    frames = _framecrc((1500, 500), (2050, 950), (3600, 300), (4500, 700), (6000, 1000), (7600, 700), (9000, 500))
+    cmds = _fake_ffmpeg(monkeypatch, (0, "first run: Header missing"), (0, "second run", frames), (0, "third run"))
+
+    out = convert_to_wav(_not_a_wav(tmp_path), output_dir=str(tmp_path))
+
+    assert out.gaps == [pytest.approx((0.0, 1.5), abs=0.001), pytest.approx((3.0, 4.5), abs=0.001)]
+    assert "first run" in out.damage
+    assert len(cmds) == 3 and all("-nostdin" in cmd for cmd in cmds)
+    for cmd in cmds[:2]:
+        allowed = cmd.index("-format_whitelist")
+        assert cmd[allowed + 1] == au.AUDIO_INPUT_FORMATS and allowed < cmd.index("-i")
+    # The last run reads only the temp file the second one wrote, as NUT and nothing else
+    source = cmds[2].index("-i")
+    assert cmds[2][source - 2 : source] == ["-f", "nut"] and cmds[2][source + 1] in cmds[1]
+
+
+@pytest.mark.parametrize(
+    "frames, gaps",
+    [
+        # A pause of true digital silence, with sound after it, is not damage
+        ([(0, 2000), (2000, 3000, "zeros"), (5000, 1000)], []),
+        # Two holes under 1 s with little sound between them, the second one zeros to the end
+        ([(0, 1000), (1650, 200), (1850, 650, "zeros")], [(1.0, 2.5)]),
+    ],
+)
+def test_only_zeros_up_to_the_end_count_as_unreadable(monkeypatch, tmp_path, frames, gaps):
+    _fake_ffmpeg(monkeypatch, (0, "Header missing"), (0, "", _framecrc(*frames)), (0, ""))
+
+    assert convert_to_wav(_not_a_wav(tmp_path), output_dir=str(tmp_path)).gaps == [
+        pytest.approx(gap, abs=0.001) for gap in gaps
+    ]
+
+
+@pytest.mark.parametrize("ok_runs", [1, 2])
+@pytest.mark.parametrize(
+    "code, stderr, damaged",
+    [(228, "No space left on device", False), (183, "moov atom not found", True)],
+)
+def test_failed_later_run_fails_the_conversion_and_leaves_no_output(
+    monkeypatch, tmp_path, ok_runs, code, stderr, damaged
+):
+    """The decoding run or the last run fails: neither the output nor the temp file stays."""
+    _fake_ffmpeg(monkeypatch, *[(0, "Header missing")] * ok_runs, (code, stderr))
+    before = _asr_dirs()
+
+    with pytest.raises(RuntimeError) as exc:
+        convert_to_wav(_not_a_wav(tmp_path))
+
+    assert isinstance(exc.value, DamagedAudioError) == damaged
+    assert _asr_dirs() == before
+
+
+def _pcm_wav(path, seconds):
+    """A 440Hz 44.1kHz 16-bit mono WAV written by ffmpeg."""
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+            "-t", str(seconds), "-ac", "1", "-c:a", "pcm_s16le", str(path),
+        ],
+        check=True,
+    )
+    return path
+
+
+@pytest.mark.parametrize("convert", [convert_to_wav, convert_to_wav_hq])
+def test_wav_shorter_than_its_header_says_is_reported(tmp_path, convert):
+    """ffmpeg reads a shortened PCM file without a word; the RIFF length gives it away."""
+    data = _pcm_wav(tmp_path / "full.wav", 8).read_bytes()
+    cut = tmp_path / "cut.wav"
+    cut.write_bytes(data[:180_224])  # a multiple of 4 KiB, on a sample boundary
+    middle, tenth = len(data) // 2 // 2 * 2, len(data) // 10 // 2 * 2
+    holed = tmp_path / "holed.wav"
+    holed.write_bytes(data[:middle] + data[middle + tenth:])
+    # Cut inside a sample: ffmpeg does complain here, and the length must still be named
+    odd = tmp_path / "odd.wav"
+    odd.write_bytes(data[:-301])
+
+    for sample in (cut, holed, odd):
+        out = convert(str(sample))
+        try:
+            assert os.path.isfile(out)
+            assert str(len(data) - 8) in out.damage and str(sample.stat().st_size) in out.damage
+            assert out.gaps == []
+        finally:
+            cleanup_temp_files(out)
+
+
+def test_complete_and_unknown_length_wavs_are_not_reported(tmp_path):
+    full = _pcm_wav(tmp_path / "full.wav", 8)
+    padded = tmp_path / "padded.wav"
+    padded.write_bytes(full.read_bytes() + bytes(1024))
+    samples = [(full, 8), (padded, 8)]
+    for name, length_field in (("streamed.wav", b"\xff\xff\xff\xff"), ("zero.wav", bytes(4))):
+        # The wave module writes a plain 44-byte header: RIFF length at 4, data length at 40
+        data = bytearray(open(_silent_wav(tmp_path / name, 16_000, 2), "rb").read())
+        data[4:8] = data[40:44] = length_field
+        (tmp_path / name).write_bytes(data)
+        samples.append((tmp_path / name, 2))
+
+    for sample, seconds in samples:
+        out = convert_to_wav(str(sample))
+        try:
+            assert out.damage == ""
+            props = _wav_props(out)
+            assert (props["channels"], props["rate"]) == (1, 16000)
+            assert props["duration"] == pytest.approx(seconds, abs=0.05)
+        finally:
+            cleanup_temp_files(out)
 
 
 def _silent_wav(path, rate, seconds):
@@ -716,6 +1074,46 @@ def test_extract_error_tail_keeps_whole_lines(monkeypatch, tmp_path):
     assert path_line in str(exc.value)
     # "extraction" and "TESTTOKENxyz" hold single x's; none of the 400-x line may remain
     assert "xx" not in str(exc.value)
+
+
+def test_truncated_video_is_extracted_and_reported_as_damaged(tmp_path):
+    """Extraction does not decode, but only this step sees the container end early: the track comes out, with the reason."""
+    from src.audio_utils import extract_audio_track
+
+    intact = _synth_video(tmp_path, "clip.mkv", acodec="aac", vcodec="mpeg4")
+    out = extract_audio_track(intact)
+    try:
+        assert os.path.isfile(out) and out.damage == ""
+    finally:
+        cleanup_temp_files(out)
+
+    out = extract_audio_track(_truncated(intact, 0.7))
+    try:
+        assert isinstance(out, str) and os.path.isfile(out)
+        assert "File ended prematurely" in out.damage
+    finally:
+        cleanup_temp_files(out)
+
+
+def test_extraction_does_not_log_the_damage_reason(monkeypatch, tmp_path, caplog):
+    """ffmpeg's stderr can hold the shared path with the bot token; the caller redacts it before logging."""
+    import src.audio_utils as au
+
+    def ffmpeg_damaged(cmd, kw):
+        _write_output(cmd)
+        stderr = "/srv/123456:TESTTOKENxyz/videos/a.mkv: Truncating packet"
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr=stderr)
+
+    _fake_extract_run(monkeypatch, _probe_ok, ffmpeg_damaged, _probe_ok)
+    au.logger.addHandler(caplog.handler)  # project loggers do not propagate
+    try:
+        out = au.extract_audio_track(str(tmp_path / "a.mkv"))
+    finally:
+        au.logger.removeHandler(caplog.handler)
+    cleanup_temp_files(out)
+
+    assert "Truncating packet" in out.damage
+    assert "TESTTOKENxyz" not in caplog.text
 
 
 def test_extract_audio_track_rejects_output_without_the_picked_audio_stream(monkeypatch, tmp_path):
