@@ -945,6 +945,16 @@ def test_probe_duration_returns_none_on_garbage_output(monkeypatch):
     assert tb._probe_duration_sec("dummy.wav") is None
 
 
+def test_probe_duration_does_not_fetch_the_url_in_a_playlist(playlist_probe_samples):
+    """A DASH manifest named .mp3 has no known length and its URL is not requested; real audio is measured by content."""
+    paths, requests = playlist_probe_samples
+
+    assert tb._probe_duration_sec(paths["a.mp3"]) is None
+    assert requests == []
+    assert tb._probe_duration_sec(paths["b.mp3"]) == pytest.approx(3.0, abs=0.1)
+    assert tb._probe_duration_sec(paths["target.m4a"]) == pytest.approx(5.0, abs=0.1)
+
+
 def test_cmd_status_shows_active_file_and_waiting_count(monkeypatch):
     """While transcribing, show the current file name and count only the other entries as waiting."""
     from src.modal_remote import RemoteGpuStatus

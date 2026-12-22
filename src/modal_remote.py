@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from .asr_base import ASRModelBase, ASRResult
+from .audio_utils import AUDIO_INPUT_FORMATS
 from .config import AppConfig
 from .logger import get_logger
 from .remote_contract import (
@@ -61,6 +62,7 @@ def _probe_duration_sec(path: str) -> Optional[float]:
         proc = subprocess.run(
             [
                 "ffprobe", "-v", "error",
+                "-format_whitelist", AUDIO_INPUT_FORMATS,
                 "-show_entries", "format=duration",
                 "-of", "csv=p=0",
                 path,

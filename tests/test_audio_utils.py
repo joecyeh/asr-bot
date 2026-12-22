@@ -1,7 +1,9 @@
 """Behavior contract tests for audio conversion (regression guard for the ffmpeg streaming rewrite)."""
+import glob
 import os
 import subprocess
 import sys
+import tempfile
 import wave
 
 import pytest
@@ -124,6 +126,63 @@ def test_convert_to_wav_raises_on_garbage(tmp_path):
     p.write_bytes(b"not audio at all")
     with pytest.raises(Exception):
         convert_to_wav(str(p))
+
+
+def _synth_audio(path, seconds, *codec_args):
+    """Synthesize a 440Hz tone; codec_args pick the codec and container (default: by the extension)."""
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"sine=frequency=440:duration={seconds}",
+            *codec_args, str(path),
+        ],
+        check=True,
+    )
+    return str(path)
+
+
+def _asr_dirs():
+    return set(glob.glob(os.path.join(tempfile.gettempdir(), "asr_*")))
+
+
+@pytest.mark.parametrize("convert", [convert_to_wav, convert_to_wav_hq])
+def test_playlists_disguised_as_audio_are_refused(tmp_path, dash_manifest, convert):
+    """A DASH or ffconcat list named .mp3 fails the conversion; the files it lists are not read."""
+    target = _synth_audio(tmp_path / "target.m4a", 5, "-c:a", "aac")
+    _synth_audio(tmp_path / "other.wav", 5)
+    dash = tmp_path / "a.mp3"
+    dash.write_text(dash_manifest(target))
+    concat = tmp_path / "b.mp3"
+    concat.write_text("ffconcat version 1.0\nfile other.wav\n")
+    before = _asr_dirs()
+
+    for playlist in (dash, concat):
+        with pytest.raises(RuntimeError):
+            convert(str(playlist))
+
+    assert _asr_dirs() == before
+
+
+@pytest.mark.parametrize("convert", [convert_to_wav, convert_to_wav_hq])
+def test_audio_under_another_formats_extension_still_converts(tmp_path, convert):
+    """The demuxer is picked by content: Ogg Opus named .mp3, WAV named .m4a and m4a named .ogg all convert."""
+    samples = [
+        _synth_audio(tmp_path / "a.mp3", 3, "-c:a", "libopus", "-f", "ogg"),
+        _synth_audio(tmp_path / "b.m4a", 3, "-f", "wav"),
+        _synth_audio(tmp_path / "c.ogg", 3, "-c:a", "aac", "-f", "ipod"),
+    ]
+    for sample in samples:
+        out = convert(sample)
+        try:
+            assert _wav_props(out)["duration"] == pytest.approx(3.0, abs=0.1)
+        finally:
+            cleanup_temp_files(out)
+
+
+def test_every_extraction_demuxer_is_an_audio_input_format():
+    """An extracted track keeps its source container, so the GPU-side conversion must accept each of them."""
+    import src.audio_utils as au
+
+    assert set(au._SOURCE_FORMATS.split(",")) <= set(au.AUDIO_INPUT_FORMATS.split(","))
 
 
 def _silent_wav(path, rate, seconds):
