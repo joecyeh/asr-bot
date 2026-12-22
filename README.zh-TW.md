@@ -6,8 +6,15 @@
 
 這個專案還有一個用途。只要我對[怎麼和 AI 協作開發](#開發方式)有新點子，就會在這裡試。
 
-> 先前的多引擎版本（多個本機引擎、另外的語者標籤、`/model` 切換）保留於 git tag **`multi-engine-final`**。
->
+## 雲端 GPU 與本機 GPU
+
+跑模型需要 GPU，來源有兩種：
+
+- **雲端 GPU**：向 [Modal](https://modal.com) 租用，用多少時間付多少錢，自己的電腦不需要顯示卡。目前這一版就是這種做法：部署到你自己的 Modal 帳號，費用由 Modal 直接向你收取。
+- **本機 GPU**：模型跑在你電腦裡的 NVIDIA 顯示卡上，沒有雲端費用。目前這一版不支援，只有舊版（git tag [`multi-engine-final`](https://github.com/joecyeh/asr-bot/tree/multi-engine-final)）可以，但舊版已經停止更新，也不會再有安全性修正。
+
+請使用目前這一版，舊版只留作參考。不論哪一種，Telegram Bot 和命令列都跑在你自己的電腦上。安裝方式見[快速開始](#快速開始)。
+
 > **從舊版升級：**把 `.env` 的 `ASR_ENGINE` 改成 `modal`（或整行刪掉）。其他值現在會讓 bot 啟動即報錯，避免在不知情下開始付 GPU 費用。
 
 ---
