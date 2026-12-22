@@ -234,6 +234,13 @@ class MossModel(SidecarModel):
         ]
 
     def _on_ready(self, info: dict) -> None:
+        # The sidecar falls back to the CPU when CUDA is unavailable, where an hour of
+        # audio takes so long that it looks hung: treat it as a failed start
+        device = str(info.get("device"))
+        if not device.startswith("cuda"):
+            raise RuntimeError(
+                f"MOSS sidecar runs on {device}, not on a CUDA GPU; refusing to transcribe on the CPU"
+            )
         self._logger.info(
             f"MOSS sidecar ready (device={info.get('device')}, "
             f"attn={info.get('attn')}, decode={info.get('decode')}) ✓"
