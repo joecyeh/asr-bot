@@ -19,7 +19,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from src.config import AppConfig, load_config  # noqa: E402
+from src.config import AppConfig, load_config, local_cache_env  # noqa: E402
 from src.model_envs import (  # noqa: E402
     DEMUCS_ENV_INSTALLS,
     MOSS_ENV_INSTALLS,
@@ -39,7 +39,9 @@ _CHECK_CUDA = "import sys, torch; sys.exit(0 if torch.cuda.is_available() else 1
 
 def _run(cmd: list[str], check: bool = True) -> subprocess.CompletedProcess:
     print("+ " + " ".join(cmd), flush=True)
-    return subprocess.run(cmd, check=check)
+    # The cache locations the local engine uses, so what is downloaded here is found
+    # at run time (a new terminal does not keep variables set by this script)
+    return subprocess.run(cmd, check=check, env={**os.environ, **local_cache_env()})
 
 
 def _env_dir(python: str) -> str:

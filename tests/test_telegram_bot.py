@@ -39,12 +39,14 @@ _TOKEN = "123456:TESTTOKENxyz"
 
 @pytest.fixture
 def bot_log(caplog):
-    """Project loggers do not propagate, so hand caplog's handler to the bot and audio loggers.
+    """Project loggers do not propagate, so hand caplog's handler to the bot, audio and pipeline loggers.
 
     Propagation is switched off here too: when no earlier test has set the loggers up, they
     still propagate and caplog would get every record twice.
     """
-    loggers = [logging.getLogger(name) for name in ("src.telegram_bot", "src.audio_utils")]
+    loggers = [
+        logging.getLogger(name) for name in ("src.telegram_bot", "src.audio_utils", "src.transcriber")
+    ]
     saved = [logger.propagate for logger in loggers]
     for logger in loggers:
         logger.addHandler(caplog.handler)
@@ -3080,3 +3082,102 @@ def test_video_damaged_at_extraction_and_transcription_is_noticed_once(
         "File ended prematurely" in w and "<token>/videos/file_7.mkv" in w for w in warnings
     ), warnings
     assert "TESTTOKENxyz" not in bot_log.text
+
+
+# --- The local engine: the conversion runs in this process, on this machine's ffmpeg ---
+
+
+def _m4a(path, seconds):
+    """A real 440Hz stereo m4a of the given length (moov at the end)."""
+    subprocess.run(
+        [
+            "ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+            "-t", str(seconds), "-ac", "2", "-c:a", "aac", str(path),
+        ],
+        check=True,
+    )
+    return path.read_bytes()
+
+
+def _run_local_audio(monkeypatch, sample: bytes, segments):
+    """
+    Send the bytes as a.m4a through the bot with ASR_ENGINE=local: the engine load_model
+    gives, the real transcribe_file and the real ffmpeg. Only MOSS is a stand-in, which
+    returns the given segments.
+    """
+    from src.asr_model import load_model
+    from src.transcriber import transcribe_file
+
+    class _Moss:
+        def transcribe_long(self, wav_path, cancel_event=None, speech=None, on_progress=None):
+            return segments
+
+    monkeypatch.setattr("src.moss_model.load_moss_model", lambda config: _Moss())
+    config = AppConfig(asr_engine="local", enable_vocal_separation=False, enable_timestamps=True)
+
+    async def download(path):
+        with open(path, "wb") as f:
+            f.write(sample)
+
+    return _run_audio(
+        monkeypatch, load_model(config), transcribe_file, config=config,
+        message=_ContentDocMessage(), download=download,
+    )
+
+
+def _speech(text, start, end):
+    from src.asr_base import ASRSegment
+
+    return ASRSegment(text=text, start_time=start, end_time=end, speaker="Speaker 1")
+
+
+def test_local_engine_names_the_damaged_span_in_the_summary_the_transcript_and_the_log(
+    monkeypatch, tmp_path, bot_log
+):
+    """A quarter of a 12-second m4a zeroed: located on this machine and reported as the remote engine reports it."""
+    data = bytearray(_m4a(tmp_path / "talk.m4a", 12))
+    first, last = int(len(data) * 0.40), int(len(data) * 0.65)
+    data[first:last] = bytes(last - first)
+
+    message = _run_local_audio(monkeypatch, bytes(data), [_speech("甲", 0.0, 3.0), _speech("乙", 9.0, 11.0)])
+
+    summary = message.sent[0].edits[-1]
+    assert summary.startswith("✅ <b>轉錄完成</b>　a.m4a")
+    notice = re.fullmatch(
+        r"⚠️ 這個音檔有損壞，(\d\d:\d\d)～(\d\d:\d\d) 的聲音讀不到，逐字稿可能缺這一段。", summary.split("\n")[-1]
+    )
+    assert notice, summary
+    start, end = notice.groups()
+    assert message.contents == [
+        "[Speaker 1] [00:00 - 00:03]  甲\n"
+        f"[{start} - {end}]（這段聲音損壞，無法辨識）\n"
+        "[Speaker 1] [00:09 - 00:11]  乙\n"
+    ]
+    warnings = [r.getMessage() for r in bot_log.records if r.levelno == logging.WARNING]
+    assert any("16k conversion" in w for w in warnings), warnings
+    assert any(f"{start}-{end}" in w for w in warnings), warnings
+
+
+def test_local_engine_ends_unreadable_audio_as_damaged_and_sends_no_transcript(monkeypatch, tmp_path, bot_log):
+    """An m4a cut to seven tenths has lost its moov: nothing is transcribed, and the ending says why."""
+    data = _m4a(tmp_path / "talk.m4a", 2)
+
+    message = _run_local_audio(monkeypatch, data[: int(len(data) * 0.7)], [_speech("甲", 0.0, 1.0)])
+
+    assert message.sent[0].edits[-1] == tt.damaged_audio("a.m4a")
+    assert message.documents == []
+    assert not tb._transcription_queue
+    assert "moov atom not found" in bot_log.text
+
+
+def test_local_engine_reports_damage_without_speech_as_damaged_audio(monkeypatch, tmp_path):
+    data = bytearray(_m4a(tmp_path / "talk.m4a", 2))
+    first, last = int(len(data) * 0.45), int(len(data) * 0.55)
+    data[first:last] = bytes(last - first)
+
+    message = _run_local_audio(monkeypatch, bytes(data), [])
+
+    edits = message.sent[0].edits
+    assert edits[-1] == tt.damaged_audio("a.m4a")
+    assert not any("沒有偵測到語音" in e for e in edits)
+    assert message.documents == []

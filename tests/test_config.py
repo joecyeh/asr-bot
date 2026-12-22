@@ -76,14 +76,27 @@ def test_load_config_accepts_modal_engine(monkeypatch):
     assert config.asr_engine == "modal"
 
 
-@pytest.mark.parametrize("engine", ["firered", "breeze", "moss"])
-def test_load_config_rejects_removed_local_engines(monkeypatch, engine):
+def test_load_config_accepts_local_engine(monkeypatch):
+    monkeypatch.setenv("ASR_ENGINE", "local")
+    assert load_config().asr_engine == "local"
+
+
+@pytest.mark.parametrize("value, engine", [("LOCAL", "local"), ("Modal", "modal")])
+def test_load_config_lowercases_the_engine(monkeypatch, value, engine):
+    """Everything after load_config compares against the lower-case names."""
+    monkeypatch.setenv("ASR_ENGINE", value)
+    assert load_config().asr_engine == engine
+
+
+@pytest.mark.parametrize("engine", ["firered", "breeze", "moss", "", "lokal"])
+def test_load_config_rejects_removed_empty_and_misspelt_engines(monkeypatch, engine):
+    """An empty or misspelt value is an error too, never read as the default."""
     monkeypatch.setenv("ASR_ENGINE", engine)
     with pytest.raises(ValueError) as excinfo:
         load_config()
     message = str(excinfo.value)
     assert "modal" in message
-    assert "the host runs no model" in message
+    assert "local" in message
     assert "multi-engine-final" in message
 
 
@@ -167,3 +180,84 @@ def test_load_model_rejects_removed_engine(engine):
 
     with pytest.raises(ValueError):
         load_model(AppConfig(asr_engine=engine))
+
+
+# ---------- The two engines never stand in for each other ----------
+
+class _MustNotBuildRemote:
+    """Stands in for RemoteTranscriber: building it is the failure."""
+
+    def __init__(self, *args, **kwargs):
+        raise AssertionError("the remote engine must not be built")
+
+
+def test_local_engine_transcribes_on_this_machine_without_modal(monkeypatch, tmp_path):
+    import subprocess
+    import wave
+
+    from src.asr_base import ASRSegment
+    from src.asr_model import load_model
+    from src.transcriber import transcribe_file
+
+    # Swapped before load_model first imports the class (it imports inside the function)
+    monkeypatch.setattr("src.modal_remote.RemoteTranscriber", _MustNotBuildRemote)
+    monkeypatch.setitem(sys.modules, "modal", None)  # any `import modal` now fails
+
+    class _Moss:
+        def transcribe_long(self, wav_path, cancel_event=None, speech=None, on_progress=None):
+            with wave.open(wav_path, "rb") as w:
+                self.got = (wav_path, w.getframerate(), w.getnchannels())
+            return [ASRSegment(text="你好", start_time=0.0, end_time=1.0, speaker="Speaker 1")]
+
+    moss = _Moss()
+    received = []
+    monkeypatch.setattr(
+        "src.moss_model.load_moss_model", lambda config: received.append(config) or moss
+    )
+    audio = tmp_path / "talk.m4a"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440",
+         "-t", "3", "-c:a", "aac", str(audio)],
+        check=True,
+    )
+    config = AppConfig(asr_engine="local")
+
+    engine = load_model(config)
+    result = transcribe_file(engine, str(audio), config)
+
+    assert len(received) == 1 and received[0] is config  # the very object, not a copy
+    assert result.text == "你好"
+    path, rate, channels = moss.got
+    assert path != str(audio) and (rate, channels) == (16000, 1)
+
+
+def test_a_failed_local_load_does_not_reach_for_modal(monkeypatch):
+    from src.asr_model import load_model
+
+    monkeypatch.setattr("src.modal_remote.RemoteTranscriber", _MustNotBuildRemote)
+    error = FileNotFoundError("no MOSS environment")
+
+    def fail(config):
+        raise error
+
+    monkeypatch.setattr("src.moss_model.load_moss_model", fail)
+
+    with pytest.raises(FileNotFoundError) as excinfo:
+        load_model(AppConfig(asr_engine="local"))
+    assert excinfo.value is error
+
+
+def test_a_failed_remote_load_does_not_start_a_local_model(monkeypatch):
+    from src.asr_model import load_model
+
+    class _Broken:
+        def __init__(self, config):
+            raise RuntimeError("not deployed")
+
+    monkeypatch.setattr("src.modal_remote.RemoteTranscriber", _Broken)
+    loaded = []
+    monkeypatch.setattr("src.moss_model.load_moss_model", lambda config: loaded.append(config))
+
+    with pytest.raises(RuntimeError, match="not deployed"):
+        load_model(AppConfig(asr_engine="modal"))
+    assert loaded == []

@@ -1,14 +1,19 @@
 """
 ASR model loading.
 
-moss (CONTAINER_ENGINE) = MOSS-Transcribe-Diarize, text and speakers in one pass, used
-inside the GPU container (src/moss_model.py); modal = the bot/CLI side, which sends
-the whole file to that container (src/modal_remote.py). Older engines live in git tag
-multi-engine-final.
+MOSS-Transcribe-Diarize gives text and speakers in one pass (src/moss_model.py). It
+runs in this process tree for moss (CONTAINER_ENGINE, inside the GPU container) and
+for local (the bot/CLI on a machine with its own NVIDIA GPU); modal = the bot/CLI
+side, which sends the whole file to the GPU container (src/modal_remote.py). The
+engine is built once from the settings and a failure is raised as it is: local never
+falls back to Modal, and modal never starts a local model. Older engines live in git
+tag multi-engine-final.
 """
 
+import os
+
 from .asr_base import ASRModelBase
-from .config import AppConfig, CONTAINER_ENGINE, SUPPORTED_ENGINES
+from .config import AppConfig, CONTAINER_ENGINE, SUPPORTED_ENGINES, local_cache_env
 
 
 def load_model(config: AppConfig) -> ASRModelBase:
@@ -26,7 +31,10 @@ def load_model(config: AppConfig) -> ASRModelBase:
     """
     engine = config.asr_engine.lower()
 
-    if engine == CONTAINER_ENGINE:
+    if engine in (CONTAINER_ENGINE, "local"):
+        if engine == "local":
+            # The MOSS and Demucs subprocesses inherit these; the GPU image sets its own
+            os.environ.update(local_cache_env())
         from .moss_model import load_moss_model
         return load_moss_model(config)
 

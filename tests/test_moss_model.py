@@ -629,6 +629,8 @@ class _FakeProc:
 
     def __init__(self, cmd=None, kwargs=None):
         self.cmd, self.kwargs = cmd, kwargs
+        # The environment it is started with: without env= that is this process's, now
+        self.env = dict((kwargs or {}).get("env") or os.environ)
         self.events = []
         self._code = None
 
@@ -702,6 +704,77 @@ def _installed(tmp_path, monkeypatch, **overrides):
         "moss_model_dir": str(weights),
     }
     return AppConfig(**{**fields, **overrides})
+
+
+def test_local_engine_refuses_to_start_without_a_gpu(monkeypatch, tmp_path):
+    import subprocess
+
+    from src.gpu_status import NvidiaSmiNoOutput
+
+    started = _fake_sidecar(monkeypatch, tmp_path)
+    config = _installed(tmp_path, monkeypatch)
+    for error in (
+        FileNotFoundError("nvidia-smi"),
+        NvidiaSmiNoOutput("nvidia-smi printed nothing"),
+        subprocess.TimeoutExpired("nvidia-smi", 10),
+    ):
+        def query(timeout_sec, error=error):
+            raise error
+
+        monkeypatch.setattr("src.gpu_status.query_nvidia_smi", query)
+
+        with pytest.raises(Exception) as excinfo:
+            MossModel(config)
+        assert "nvidia-smi" in str(excinfo.value)
+        assert "ASR_ENGINE=local" in str(excinfo.value)
+    assert started == []
+
+
+def test_local_engine_refuses_to_start_without_the_moss_environment_or_weights(monkeypatch, tmp_path):
+    started = _fake_sidecar(monkeypatch, tmp_path)
+    empty = tmp_path / "empty-weights"  # what a download that broke off leaves behind
+    empty.mkdir()
+    for field, path in (
+        ("moss_python", str(tmp_path / "no-such-python")),
+        ("moss_model_dir", str(tmp_path / "no-such-weights")),
+        ("moss_model_dir", str(empty)),
+    ):
+        config = _installed(tmp_path / field / os.path.basename(path), monkeypatch, **{field: path})
+
+        with pytest.raises(FileNotFoundError) as excinfo:
+            MossModel(config)
+        assert path in str(excinfo.value)
+        assert "scripts/setup_local_gpu.py" in str(excinfo.value)
+    assert started == []
+
+
+def test_local_engine_needs_the_demucs_environment_only_with_vocal_separation(monkeypatch, tmp_path):
+    _fake_sidecar(monkeypatch, tmp_path)
+    missing = str(tmp_path / "no-such-python")
+
+    with pytest.raises(FileNotFoundError) as excinfo:
+        MossModel(_installed(tmp_path / "on", monkeypatch, diar_python=missing, enable_vocal_separation=True))
+    assert missing in str(excinfo.value)
+    assert "scripts/setup_local_gpu.py" in str(excinfo.value)
+
+    model = MossModel(_installed(tmp_path / "off", monkeypatch, diar_python=missing, enable_vocal_separation=False))
+    model.close()
+
+
+def test_container_engine_checks_neither_the_gpu_nor_the_demucs_environment(monkeypatch, tmp_path):
+    from src.config import CONTAINER_ENGINE
+
+    _fake_sidecar(monkeypatch, tmp_path)
+    config = _installed(
+        tmp_path, monkeypatch,
+        asr_engine=CONTAINER_ENGINE, enable_vocal_separation=True, diar_python=str(tmp_path / "no-such-python"),
+    )
+    queries = []
+    monkeypatch.setattr("src.gpu_status.query_nvidia_smi", lambda timeout_sec: queries.append(timeout_sec))
+
+    MossModel(config)  # vocal separation on: checks the prerequisites and starts later
+
+    assert queries == []
 
 
 def test_a_sidecar_that_is_not_on_cuda_fails_the_start(monkeypatch, tmp_path):
