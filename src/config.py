@@ -11,6 +11,8 @@ from dataclasses import dataclass
 
 from dotenv import load_dotenv
 
+from .model_envs import DEMUCS_MODEL
+
 
 # The only ASR_ENGINE value .env accepts: the bot host runs no model and sends every
 # file to the GPU container (src/modal_remote.py). The old local engines (firered /
@@ -98,9 +100,9 @@ class AppConfig:
     # extract the vocal stem from a noisy background before VAD/ASR, which helps quiet
     # voices with noise
     enable_vocal_separation: bool = False
-    # Demucs model: the vocals specialist of htdemucs_ft (one model, avoiding 4x the cost
-    # of the full bag)
-    demucs_model: str = "04573f0d"
+    # Demucs model (default: the vocals specialist of htdemucs_ft, the one the weight
+    # downloads fetch)
+    demucs_model: str = DEMUCS_MODEL
     # Mix ratio of the ASR input: ratio*vocals + (1-ratio)*original (observation adding)
     vocal_mix_ratio: float = 0.8
 
@@ -237,7 +239,7 @@ def load_config() -> AppConfig:
         moss_decode=os.getenv("MOSS_DECODE", "fast").strip().lower(),
         moss_vram_margin_mib=int(os.getenv("MOSS_VRAM_MARGIN_MIB", "512")),
         enable_vocal_separation=os.getenv("ENABLE_VOCAL_SEPARATION", "false").lower() == "true",
-        demucs_model=os.getenv("DEMUCS_MODEL", "04573f0d"),
+        demucs_model=os.getenv("DEMUCS_MODEL", DEMUCS_MODEL),
         vocal_mix_ratio=_env_float("VOCAL_MIX_RATIO", "0.8"),
         vad_threshold=_env_float("VAD_THRESHOLD", "0.5"),
         vad_min_speech_duration_ms=_env_int("VAD_MIN_SPEECH_DURATION_MS", "250"),
