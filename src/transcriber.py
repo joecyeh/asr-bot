@@ -4,7 +4,7 @@ Transcriber module.
 Ties the ASR model, VAD and audio tools together into the full transcription flow.
 """
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 import math
 import time
@@ -222,9 +222,10 @@ def transcribe_file(
         model: The loaded ASR model (ASRModelBase interface).
         file_path: Path of the audio file.
         config: Application settings.
-        cancel_event: Optional threading.Event; once it is set, the next checkpoint
-            (a pre-processing stage boundary / between segment transcriptions)
-            raises TranscriptionCancelled.
+        cancel_event: Optional threading.Event; once it is set, a running conversion
+            or vocal separation subprocess is killed, the engine stops its window, and
+            TranscriptionCancelled is raised. Only VAD, which runs in this process,
+            finishes first.
         on_progress: Optional progress callback, called once on entering each
             stage (conversion, vocal separation, recognition; the remote container
             reports its stages through it) as on_progress(text). The remote
@@ -267,9 +268,9 @@ def transcribe_file(
     if config.enable_vocal_separation:
         from .audio_utils import convert_to_wav_hq
 
-        hq_future = pool.submit(convert_to_wav_hq, file_path)
+        hq_future = pool.submit(convert_to_wav_hq, file_path, cancel_event=cancel_event)
     try:
-        source_wav = convert_to_wav(file_path)
+        source_wav = convert_to_wav(file_path, cancel_event=cancel_event)
     except BaseException:
         discard_unused_hq()
         pool.shutdown(wait=False)
@@ -310,11 +311,14 @@ def transcribe_file(
                 # its weights and process. A sidecar not running yet (cold container) is
                 # started in the background after Demucs, overlapping the quality-check VAD.
                 if hasattr(model, "release_gpu"):
-                    model.release_gpu()
+                    model.release_gpu(cancel_event=cancel_event)
 
                 # Demucs needs high-quality input (44.1kHz stereo), not 16k mono
                 hq_wav = hq_future.result()
                 temp_audio.append(hq_wav)
+                # /stop while MOSS gave back its VRAM (/release waits for an inference
+                # in progress): start neither the VAD below nor Demucs
+                _check_cancelled(cancel_event)
                 if getattr(hq_wav, "damage", ""):
                     logger.warning(f"The audio is partly damaged (44.1k conversion): {hq_wav.damage}")
                     damaged = True
@@ -328,6 +332,7 @@ def transcribe_file(
                     config.diar_python,
                     model=config.demucs_model,
                     mix_ratio=config.vocal_mix_ratio,
+                    cancel_event=cancel_event,
                 )
                 temp_audio.extend([mix_path, orig16_path])
                 if hasattr(model, "start_in_background"):
@@ -337,7 +342,11 @@ def transcribe_file(
                 # once: wait for the run on the original first
                 try:
                     orig_speech = orig_vad_future.result()
+                    # /stop during that wait: do not start another VAD
+                    _check_cancelled(cancel_event)
                     mix_speech = _detect_speech(mix_path, config)
+                except TranscriptionCancelled:
+                    raise
                 except Exception as e:
                     logger.warning(f"Separation quality check failed; treating it as passed: {e}")
                     orig_speech = mix_speech = None
@@ -356,6 +365,14 @@ def transcribe_file(
                 else:
                     asr_wav = mix_path
                     speech = mix_speech
+            except TranscriptionCancelled:
+                # /stop during this stage is not a failed separation: no fallback to the
+                # original, no engine start. The VAD on the original cannot be stopped
+                # and the Silero model has internal state, so it ends before the next
+                # file may start its own
+                if orig_vad_future is not None:
+                    wait([orig_vad_future])
+                raise
             except Exception as e:
                 logger.warning(f"Vocal separation failed; using the original audio: {e}")
                 if isinstance(e, DamagedAudioError):

@@ -371,7 +371,7 @@ def test_transcribe_window_raises_cancelled_when_sidecar_cancelled(monkeypatch, 
 def test_request_posts_cancel_when_event_set_during_inflight_request():
     """cancel_event set during a request → send /cancel to the sidecar (same req_id)."""
     model = _bare_model()
-    model._ensure_alive = lambda: False
+    model._ensure_alive = lambda cancel_event=None: False
     posts = []
     cancel = threading.Event()
 
@@ -396,11 +396,73 @@ def test_request_posts_cancel_when_event_set_during_inflight_request():
 
 def test_request_without_cancel_event_does_not_spawn_watcher():
     model = _bare_model()
-    model._ensure_alive = lambda: False
+    model._ensure_alive = lambda cancel_event=None: False
     model._post_json = lambda path, payload, timeout: {"text": "[0.0][S01]hi[1.0]"}
     text, cancelled = model._request("seg.wav", 10.0, None)
     assert text.startswith("[0.0]") and cancelled is False
     assert not any(t.name == "moss-cancel-watch" for t in threading.enumerate())
+
+
+def _model_whose_connection_breaks(cancel, stop_at):
+    """
+    A model whose first /transcribe loses its connection and whose second one answers;
+    the cancel flag is set at stop_at ("disconnect", "start", or never). Returns
+    (model, events): the /transcribe posts and what happened to the process, in order.
+    """
+    model = _bare_model()
+    model._ensure_alive = lambda cancel_event=None: False
+    events = []
+
+    def fake_post(path, payload, timeout):
+        if path != "/transcribe":
+            raise ConnectionRefusedError()  # /cancel: the process it was meant for is gone
+        events.append("transcribe")
+        if events == ["transcribe"]:
+            if stop_at == "disconnect":
+                cancel.set()
+            raise ConnectionResetError()
+        return {"text": "[0.0][S01]hi[1.0]"}
+
+    def fake_start():
+        events.append("start")
+        if stop_at == "start":
+            cancel.set()
+
+    model._post_json = fake_post
+    model._terminate_proc = lambda: events.append("terminate")
+    model._start_sidecar = fake_start
+    return model, events
+
+
+@pytest.mark.parametrize(
+    "stop_at, expected",
+    [("disconnect", ["transcribe", "terminate"]), ("start", ["transcribe", "terminate", "start"])],
+    ids=["stop before the connection broke", "stop during the restart"],
+)
+def test_stop_around_a_lost_connection_does_not_send_the_window_again(stop_at, expected):
+    """
+    The connection of a request breaks (MOSS died, or a Ctrl-C in the terminal reached
+    it too). With /stop already pressed the process is stopped, since it may be hung,
+    and no new one starts; pressed during the restart, which cannot be interrupted, the
+    window is not sent again after the load.
+    """
+    cancel = threading.Event()
+    model, events = _model_whose_connection_breaks(cancel, stop_at)
+
+    with pytest.raises(TranscriptionCancelled):
+        model._request("seg.wav", 60.0, cancel)
+
+    assert events == expected
+
+
+def test_a_lost_connection_without_a_stop_restarts_and_sends_the_window_again():
+    cancel = threading.Event()
+    model, events = _model_whose_connection_breaks(cancel, stop_at=None)
+
+    text, cancelled = model._request("seg.wav", 60.0, cancel)
+
+    assert text.startswith("[0.0]") and cancelled is False
+    assert events == ["transcribe", "terminate", "start", "transcribe"]
 
 
 def test_http_oom_maps_to_window_too_large():
@@ -772,3 +834,201 @@ def test_a_sidecar_stopped_before_the_health_wait_ends_the_start(monkeypatch, tm
 
     with pytest.raises(RuntimeError, match="exit code"):
         MossModel(_installed(tmp_path, monkeypatch))
+
+
+def test_stop_while_waiting_for_the_sidecar_to_load_does_not_wait_for_it(monkeypatch):
+    """The start goes on in the background and serves the next request."""
+    from src.sidecar_client import SidecarModel
+
+    events = []
+    loaded = threading.Event()
+
+    def slow_start(self):
+        events.append("start")
+        loaded.wait()
+        self._proc = _alive_proc()
+
+    monkeypatch.setattr(MossModel, "_check_prerequisites", lambda self: None)
+    monkeypatch.setattr(MossModel, "_start_sidecar", slow_start)
+    model = MossModel.__new__(MossModel)
+    SidecarModel.__init__(model, AppConfig(enable_vocal_separation=True), 8083)
+    model._post_json = lambda path, payload, timeout: {"text": "[0.0][S01]hi[1.0]"}
+
+    class _Cancel(threading.Event):
+        """Tells the test when the request has started to wait on the flag."""
+
+        def __init__(self):
+            super().__init__()
+            self.watched = threading.Event()
+
+        def is_set(self):
+            self.watched.set()
+            return super().is_set()
+
+        def wait(self, timeout=None):
+            self.watched.set()
+            return super().wait(timeout)
+
+    cancel = _Cancel()
+    raised = []
+
+    def first_request():
+        try:
+            model._request("seg.wav", 10.0, cancel)
+        except BaseException as e:
+            raised.append(e)
+
+    model.start_in_background()
+    thread = threading.Thread(target=first_request)
+    thread.start()
+    # The limits only catch a hang; a request that waits for the load is released below
+    cancel.watched.wait(10)
+    cancel.set()
+    thread.join(10)
+    stopped_before_the_load_ended = not thread.is_alive()
+    loaded.set()
+    thread.join()
+
+    assert stopped_before_the_load_ended
+    assert [type(e) for e in raised] == [TranscriptionCancelled]
+    text, cancelled = model._request("seg.wav", 10.0, None)
+    assert text.startswith("[0.0]") and cancelled is False
+    assert events == ["start"]
+
+
+def _loading_model(monkeypatch, events, loading, loaded, fail_first=False):
+    """A model whose start blocks until `loaded` is set (`loading` tells that it began); the first start can fail instead."""
+    from src.sidecar_client import SidecarModel
+
+    def start(self):
+        events.append("start")
+        if fail_first and events == ["start"]:
+            raise RuntimeError("boom")
+        loading.set()
+        loaded.wait()
+        self._proc = _alive_proc()
+
+    monkeypatch.setattr(MossModel, "_check_prerequisites", lambda self: None)
+    monkeypatch.setattr(MossModel, "_start_sidecar", start)
+    model = MossModel.__new__(MossModel)
+    SidecarModel.__init__(model, AppConfig(enable_vocal_separation=True), 8083)
+    return model
+
+
+def _stop_while_it_loads(call, waiting, cancel, loaded):
+    """
+    Run call on a thread, set the cancel flag once `waiting` is set, and only then let
+    the load end. Returns (what call raised, or None; whether it ended before the load).
+    """
+    raised = []
+
+    def target():
+        try:
+            call()
+            raised.append(None)
+        except BaseException as e:
+            raised.append(e)
+
+    thread = threading.Thread(target=target)
+    thread.start()
+    # The limits only catch a hang; a call that waits for the load is released below
+    waiting.wait(10)
+    cancel.set()
+    thread.join(10)
+    ended_before_the_load = not thread.is_alive()
+    loaded.set()
+    thread.join()
+    return raised[0], ended_before_the_load
+
+
+def test_stop_while_the_next_file_waits_for_the_load_before_vocal_separation(monkeypatch, tmp_path):
+    """
+    The first file was stopped while MOSS loaded and the load goes on. The next file
+    waits for it before vocal separation: /stop ends that wait too, and neither
+    /release nor the separation follows.
+    """
+    import src.audio_utils as audio_mod
+    from src import transcriber
+
+    events, posted = [], []
+    loading, loaded, waiting = threading.Event(), threading.Event(), threading.Event()
+    model = _loading_model(monkeypatch, events, loading, loaded)
+    model._post_json = lambda path, payload, timeout: posted.append(path) or {}
+    release_gpu = model.release_gpu
+
+    def watched_release_gpu(**kwargs):
+        waiting.set()
+        release_gpu(**kwargs)
+
+    model.release_gpu = watched_release_gpu
+    monkeypatch.setattr(transcriber, "convert_to_wav", lambda p, cancel_event=None: p)
+    monkeypatch.setattr(audio_mod, "convert_to_wav_hq", lambda p, cancel_event=None: p)
+    monkeypatch.setattr(audio_mod, "separate_vocals", lambda *a, **k: events.append("demucs"))
+    model.start_in_background()  # what the stopped first file left running
+    cancel = threading.Event()
+
+    raised, ended_before_the_load = _stop_while_it_loads(
+        lambda: transcriber.transcribe_file(
+            model, str(tmp_path / "next.wav"), AppConfig(enable_vocal_separation=True), cancel_event=cancel
+        ),
+        waiting, cancel, loaded,
+    )
+
+    assert ended_before_the_load
+    assert isinstance(raised, TranscriptionCancelled)
+    assert posted == [] and events == ["start"]
+    model.release_gpu()  # the load ended meanwhile: the file after that releases as usual
+    assert posted == ["/release"] and events == ["start"]
+
+
+@pytest.mark.parametrize("background_start_failed", [False, True])
+def test_stop_while_a_request_starts_the_sidecar_itself(monkeypatch, background_start_failed):
+    """
+    Vocal separation failed, so nothing started MOSS in the background, or that start
+    failed: the request starts it. /stop does not wait for this load either and sends
+    nothing; the load goes on and serves the next request.
+    """
+    events, posted = [], []
+    loading, loaded = threading.Event(), threading.Event()
+    model = _loading_model(monkeypatch, events, loading, loaded, fail_first=background_start_failed)
+    model._post_json = lambda path, payload, timeout: posted.append(path) or {"text": "[0.0][S01]hi[1.0]"}
+    if background_start_failed:
+        model.start_in_background()
+    cancel = threading.Event()
+
+    raised, ended_before_the_load = _stop_while_it_loads(
+        lambda: model._request("seg.wav", 10.0, cancel), loading, cancel, loaded
+    )
+
+    assert ended_before_the_load
+    assert isinstance(raised, TranscriptionCancelled)
+    assert posted == []
+    text, cancelled = model._request("seg.wav", 10.0, None)
+    assert text.startswith("[0.0]") and cancelled is False
+    assert events == ["start"] * (2 if background_start_failed else 1)
+
+
+def test_a_start_that_fails_under_a_cancel_flag_raises_its_error(monkeypatch):
+    events = []
+    model = _bg_model(monkeypatch, events, fail=True)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        model._request("seg.wav", 10.0, threading.Event())
+
+    assert events == ["start"]
+
+
+def test_stop_just_as_the_load_ends_is_still_a_cancel(monkeypatch):
+    """The flag was set while the wait slept between two looks, and the load ended before the next one."""
+    events, posted = [], []
+    model = _bg_model(monkeypatch, events)
+    model._post_json = lambda path, payload, timeout: posted.append(path) or {}
+    model.start_in_background()
+    model._start_thread.join()
+    cancel = threading.Event()
+    cancel.set()
+
+    with pytest.raises(TranscriptionCancelled):
+        model.release_gpu(cancel_event=cancel)
+
+    assert posted == []

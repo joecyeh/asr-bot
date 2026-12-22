@@ -106,7 +106,7 @@ def test_transcribe_file_routes_self_diarizing_engine(monkeypatch, tmp_path):
     """An engine with transcribe_long gets the whole file, no VAD here, and the output has speaker labels."""
     wav = tmp_path / "in.wav"
     wav.write_bytes(b"fake")
-    monkeypatch.setattr(transcriber, "convert_to_wav", lambda p: p)
+    monkeypatch.setattr(transcriber, "convert_to_wav", lambda p, cancel_event=None: p)
     monkeypatch.setattr(
         vad_mod, "detect_speech_segments",
         lambda *a, **k: pytest.fail("不該呼叫 VAD 逐段路徑"),
@@ -133,7 +133,7 @@ def test_transcribe_file_routes_self_diarizing_engine(monkeypatch, tmp_path):
 def test_transcribe_file_self_diarizing_without_timestamps_keeps_speakers(monkeypatch, tmp_path):
     wav = tmp_path / "in.wav"
     wav.write_bytes(b"fake")
-    monkeypatch.setattr(transcriber, "convert_to_wav", lambda p: p)
+    monkeypatch.setattr(transcriber, "convert_to_wav", lambda p, cancel_event=None: p)
     model = _SelfDiarizingModel([
         ASRSegment(text="你好", start_time=1.0, end_time=2.0, speaker="Speaker 1"),
     ])
@@ -147,7 +147,7 @@ def test_transcribe_file_self_diarizing_without_timestamps_keeps_speakers(monkey
 def test_transcribe_file_self_diarizing_empty_result(monkeypatch, tmp_path):
     wav = tmp_path / "in.wav"
     wav.write_bytes(b"fake")
-    monkeypatch.setattr(transcriber, "convert_to_wav", lambda p: p)
+    monkeypatch.setattr(transcriber, "convert_to_wav", lambda p, cancel_event=None: p)
     result = transcriber.transcribe_file(_SelfDiarizingModel([]), str(wav), AppConfig())
     assert result.text == "" and result.formatted_text == ""
 
@@ -343,7 +343,7 @@ def _run_with_converted(monkeypatch, tmp_path, converted, segments):
     """Run the pipeline with vocal separation off; converted(path) stands in for convert_to_wav."""
     wav = tmp_path / "converted.wav"
     wav.write_bytes(b"wav")
-    monkeypatch.setattr(transcriber, "convert_to_wav", lambda p: converted(str(wav)))
+    monkeypatch.setattr(transcriber, "convert_to_wav", lambda p, cancel_event=None: converted(str(wav)))
     return transcriber.transcribe_file(
         _SelfDiarizingModel(segments), str(tmp_path / "in.m4a"), AppConfig(enable_vocal_separation=False)
     )
@@ -407,7 +407,7 @@ class _SeparationHarness:
         src16 = tmp_path / "src16.wav"
         src16.write_bytes(b"s16")
         self.src16 = str(src16)
-        monkeypatch.setattr(transcriber, "convert_to_wav", lambda p: self.src16)
+        monkeypatch.setattr(transcriber, "convert_to_wav", lambda p, cancel_event=None: self.src16)
         hq = tmp_path / "hq.wav"
         hq.write_bytes(b"hq")
         mix = tmp_path / "mix.wav"
@@ -416,9 +416,9 @@ class _SeparationHarness:
         orig.write_bytes(b"orig")
         self.mix, self.orig = str(mix), str(orig)
 
-        monkeypatch.setattr(audio_mod, "convert_to_wav_hq", lambda p: str(hq))
+        monkeypatch.setattr(audio_mod, "convert_to_wav_hq", lambda p, cancel_event=None: str(hq))
 
-        def fake_separate(hq_wav, python, model, mix_ratio):
+        def fake_separate(hq_wav, python, model, mix_ratio, cancel_event=None):
             self.events.append("demucs")
             return self.mix, self.orig
 
@@ -437,7 +437,7 @@ class _SeparationHarness:
         model.close = lambda: harness.events.append("close")
         model.start_in_background = lambda: harness.events.append("start_bg")
         if release_gpu:
-            model.release_gpu = lambda: harness.events.append("release_gpu")
+            model.release_gpu = lambda cancel_event=None: harness.events.append("release_gpu")
         return model
 
 
@@ -491,7 +491,7 @@ def test_progress_reports_conversion_separation_and_recognition_in_order(monkeyp
 def test_progress_callback_reaches_self_diarizing_engine(monkeypatch, tmp_path):
     wav = tmp_path / "in.wav"
     wav.write_bytes(b"fake")
-    monkeypatch.setattr(transcriber, "convert_to_wav", lambda p: p)
+    monkeypatch.setattr(transcriber, "convert_to_wav", lambda p, cancel_event=None: p)
     model = _SelfDiarizingModel([ASRSegment(text="x", start_time=0.0, end_time=1.0, speaker="Speaker 1")])
     stages = []
 
@@ -613,8 +613,8 @@ def test_separation_failure_waits_for_background_vad_and_reuses_it(monkeypatch, 
     src16.write_bytes(b"x")
     hq = tmp_path / "hq.wav"
     hq.write_bytes(b"hq")
-    monkeypatch.setattr(transcriber, "convert_to_wav", lambda p: str(src16))
-    monkeypatch.setattr(audio_mod, "convert_to_wav_hq", lambda p: str(hq))
+    monkeypatch.setattr(transcriber, "convert_to_wav", lambda p, cancel_event=None: str(src16))
+    monkeypatch.setattr(audio_mod, "convert_to_wav_hq", lambda p, cancel_event=None: str(hq))
 
     vad_started = threading.Event()
     vad_release = threading.Event()
@@ -668,7 +668,7 @@ def test_damage_in_the_44k_conversion_is_reported_and_never_fails_the_job(monkey
     h.coverage[h.mix] = 95.0
     hq = tmp_path / "hq_damaged.wav"
 
-    def convert_hq(path):
+    def convert_hq(path, cancel_event=None):
         if hq_unreadable:
             raise audio_mod.DamagedAudioError("ffmpeg conversion failed (exit 69): too many errors")
         hq.write_bytes(b"hq")
@@ -695,9 +695,9 @@ def test_hq_temp_is_removed_when_main_conversion_fails(monkeypatch, tmp_path):
     hq = tmp_path / "asr_hq_x" / "in_hq.wav"
     hq.parent.mkdir()
     hq.write_bytes(b"hq")
-    monkeypatch.setattr(audio_mod, "convert_to_wav_hq", lambda p: str(hq))
+    monkeypatch.setattr(audio_mod, "convert_to_wav_hq", lambda p, cancel_event=None: str(hq))
 
-    def broken(p):
+    def broken(p, cancel_event=None):
         raise RuntimeError("ffmpeg failed")
 
     monkeypatch.setattr(transcriber, "convert_to_wav", broken)
@@ -715,10 +715,154 @@ def test_hq_temp_is_removed_on_early_cancel(monkeypatch, tmp_path):
     hq = tmp_path / "asr_hq_y" / "in_hq.wav"
     hq.parent.mkdir()
     hq.write_bytes(b"hq")
-    monkeypatch.setattr(audio_mod, "convert_to_wav_hq", lambda p: str(hq))
-    monkeypatch.setattr(transcriber, "convert_to_wav", lambda p: p)
+    monkeypatch.setattr(audio_mod, "convert_to_wav_hq", lambda p, cancel_event=None: str(hq))
+    monkeypatch.setattr(transcriber, "convert_to_wav", lambda p, cancel_event=None: p)
     cancel = threading.Event()
     cancel.set()
     with pytest.raises(transcriber.TranscriptionCancelled):
         transcriber.transcribe_file(FakeModel(), str(tmp_path / "in.wav"), AppConfig(enable_vocal_separation=True), cancel_event=cancel)
     assert not hq.exists()
+
+
+# =====================================================
+# /stop ends the step that is running
+# =====================================================
+
+class _RecordingEngine:
+    """An engine that only records which of its methods the pipeline called."""
+
+    def __init__(self):
+        self.called = []
+
+    def release_gpu(self, cancel_event=None):
+        self.called.append("release_gpu")
+
+    def start_in_background(self):
+        self.called.append("start_in_background")
+
+    def transcribe_long(self, wav_path, cancel_event=None, speech=None, on_progress=None):
+        self.called.append("transcribe_long")
+        return []
+
+
+def test_stop_during_the_conversions_ends_both(monkeypatch, tmp_path, stand_ins):
+    import tempfile
+
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    stand_ins.make("ffmpeg", writes_last_argument=True)
+    monkeypatch.setenv("PATH", f"{stand_ins.bin}{os.pathsep}{os.environ['PATH']}")
+    audio = tmp_path / "talk.m4a"
+    audio.write_bytes(b"m4a")
+    engine = _RecordingEngine()
+
+    raised = stand_ins.cancel_once_running(
+        lambda cancel: transcriber.transcribe_file(
+            engine, str(audio), AppConfig(enable_vocal_separation=True), cancel_event=cancel
+        ),
+        processes=2,  # the 16 kHz conversion and the 44.1 kHz one for Demucs
+    )
+
+    assert isinstance(raised, transcriber.TranscriptionCancelled)
+    pids = stand_ins.pids()
+    assert len(pids) == 2 and not any(stand_ins.alive(pid) for pid in pids)
+    assert engine.called == []
+    assert list(temp.iterdir()) == []
+
+
+def test_stop_during_vocal_separation_does_not_fall_back_to_the_original(monkeypatch, tmp_path, stand_ins):
+    import subprocess
+    import tempfile
+
+    audio = tmp_path / "talk.m4a"
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440", "-t", "2", str(audio)],
+        check=True,
+    )
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    monkeypatch.setattr(transcriber, "_detect_speech", lambda path, config: [])
+    config = AppConfig(
+        enable_vocal_separation=True,
+        diar_python=stand_ins.make("python", writes_after=("--out-mix", "--out-original")),
+    )
+    engine = _RecordingEngine()
+
+    raised = stand_ins.cancel_once_running(
+        lambda cancel: transcriber.transcribe_file(engine, str(audio), config, cancel_event=cancel)
+    )
+
+    assert isinstance(raised, transcriber.TranscriptionCancelled)
+    [pid] = stand_ins.pids()
+    assert not stand_ins.alive(pid)
+    assert engine.called == ["release_gpu"]  # MOSS is neither started nor given audio
+    # The two separation outputs, the 44.1 kHz file and the converted file are all gone
+    assert list(temp.iterdir()) == []
+
+
+def test_stop_while_moss_gives_back_gpu_memory_starts_neither_vad_nor_separation(monkeypatch, tmp_path):
+    """Both conversions are done and the pipeline waits for /release: a /stop during that wait ends the file there."""
+    import threading
+
+    h = _SeparationHarness(monkeypatch, tmp_path, coverage={})
+    h.coverage[h.src16] = 100.0
+    h.coverage[h.mix] = 95.0
+    model = h.make_model([ASRSegment(text="x", start_time=0.0, end_time=1.0, speaker="Speaker 1")])
+    cancel = threading.Event()
+    model.release_gpu = lambda cancel_event=None: cancel.set()  # /stop comes before /release answers
+
+    with pytest.raises(transcriber.TranscriptionCancelled):
+        transcriber.transcribe_file(
+            model, str(tmp_path / "in.wav"), AppConfig(enable_vocal_separation=True), cancel_event=cancel
+        )
+
+    assert h.vad_calls == [] and h.events == []  # no VAD, no Demucs, no MOSS start
+    assert model.calls == []
+    assert not os.path.exists(h.src16) and not (tmp_path / "hq.wav").exists()
+
+
+def test_stop_during_the_vad_on_the_original_starts_no_vad_on_the_mix(monkeypatch, tmp_path):
+    """Separation is over and the quality check waits for the VAD on the original: that one finishes, no new one starts."""
+    import threading
+
+    import src.audio_utils as audio_mod
+
+    h = _SeparationHarness(monkeypatch, tmp_path, coverage={})
+    h.coverage[h.src16] = 100.0
+    h.coverage[h.mix] = 95.0
+    vad_running, separated, vad_may_end = threading.Event(), threading.Event(), threading.Event()
+    detect = transcriber._detect_speech
+
+    def held_detect(path, config):
+        if path == h.src16:
+            vad_running.set()
+            vad_may_end.wait()
+        return detect(path, config)
+
+    monkeypatch.setattr(transcriber, "_detect_speech", held_detect)
+    model = h.make_model([ASRSegment(text="x", start_time=0.0, end_time=1.0, speaker="Speaker 1")])
+    model.start_in_background = separated.set  # the pipeline calls it right after the separation
+    cancel = threading.Event()
+    raised = []
+
+    def run():
+        try:
+            transcriber.transcribe_file(
+                model, str(tmp_path / "in.wav"), AppConfig(enable_vocal_separation=True), cancel_event=cancel
+            )
+        except BaseException as e:
+            raised.append(e)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    # The limits only catch a hang
+    assert vad_running.wait(10) and separated.wait(10)
+    cancel.set()
+    vad_may_end.set()
+    thread.join(10)
+
+    assert [type(e) for e in raised] == [transcriber.TranscriptionCancelled]
+    assert h.vad_calls == [h.src16]
+    assert model.calls == []

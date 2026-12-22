@@ -624,7 +624,7 @@ def test_convert_cleans_partial_output_on_keyboard_interrupt(monkeypatch, tmp_pa
         created["dir"] = d
         return d
 
-    def fake_convert(inp, outp, channels, rate):
+    def fake_convert(inp, outp, channels, rate, cancel_event=None):
         with open(outp, "w") as f:
             f.write("partial")
         raise KeyboardInterrupt
@@ -1316,4 +1316,108 @@ def test_separate_vocals_interrupted_by_ctrl_c_leaves_no_temp_files(monkeypatch,
     with pytest.raises(KeyboardInterrupt):
         au.separate_vocals(hq, "python")
 
+    assert list(temp.iterdir()) == []
+
+
+@pytest.mark.parametrize("step", ["convert_to_wav", "convert_to_wav_hq", "separate_vocals"])
+def test_stop_ends_the_running_subprocess(monkeypatch, tmp_path, stand_ins, step):
+    """/stop must not wait for a conversion or a separation to finish: the subprocess is killed."""
+    import tempfile
+
+    import src.audio_utils as au
+    from src.transcriber import TranscriptionCancelled
+
+    hq = _silent_wav(tmp_path / "hq.wav", 44_100, 3.0)
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    stand_ins.make("ffmpeg", writes_last_argument=True)
+    python = stand_ins.make("python", writes_after=("--out-mix", "--out-original"))
+    monkeypatch.setenv("PATH", f"{stand_ins.bin}{os.pathsep}{os.environ['PATH']}")
+    calls = {
+        "convert_to_wav": lambda cancel: au.convert_to_wav(hq, cancel_event=cancel),
+        "convert_to_wav_hq": lambda cancel: au.convert_to_wav_hq(hq, cancel_event=cancel),
+        "separate_vocals": lambda cancel: au.separate_vocals(hq, python, cancel_event=cancel),
+    }
+
+    raised = stand_ins.cancel_once_running(calls[step])
+
+    assert isinstance(raised, TranscriptionCancelled)
+    [pid] = stand_ins.pids()
+    assert not stand_ins.alive(pid)
+    assert list(temp.iterdir()) == []  # no output file, no temp folder
+
+
+@pytest.mark.parametrize("convert", [convert_to_wav, convert_to_wav_hq])
+@pytest.mark.parametrize("quick_runs", [1, 2], ids=["decoding run", "filling run"])
+def test_stop_ends_either_run_that_redoes_a_damaged_conversion(monkeypatch, tmp_path, stand_ins, convert, quick_runs):
+    """
+    After ffmpeg reported damage the conversion runs it twice more, for as long again:
+    /stop ends whichever run is under way and leaves no output, temp file or folder.
+    """
+    import tempfile
+
+    from src.transcriber import TranscriptionCancelled
+
+    src = _not_a_wav(tmp_path)
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    stand_ins.make("ffmpeg", writes_last_argument=True, quick_runs=quick_runs)
+    monkeypatch.setenv("PATH", f"{stand_ins.bin}{os.pathsep}{os.environ['PATH']}")
+
+    raised = stand_ins.cancel_once_running(lambda cancel: convert(src, cancel_event=cancel))
+
+    assert isinstance(raised, TranscriptionCancelled)
+    [pid] = stand_ins.pids()
+    assert not stand_ins.alive(pid)
+    assert list(temp.iterdir()) == []
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_stop_just_before_the_subprocess_ends_by_itself_is_still_a_cancel(monkeypatch, tmp_path, exit_code):
+    """
+    /stop arrives while the subprocess runs, and it ends on its own before the next
+    look at the flag: that is neither a result nor a failed conversion, whatever the
+    exit code.
+    """
+    import threading
+
+    import src.audio_utils as au
+    from src.transcriber import TranscriptionCancelled
+
+    hq = _silent_wav(tmp_path / "hq.wav", 44_100, 3.0)
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+    cancel = threading.Event()
+    killed = []
+
+    class EndsByItself:
+        """An ffmpeg that wrote a little output and ends during the wait in which the flag is set."""
+
+        def __init__(self, cmd, **kwargs):
+            with open(cmd[-1], "w") as f:
+                f.write("partial")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def communicate(self, timeout=None):
+            cancel.set()
+            self.returncode = exit_code
+            return "", ""
+
+        def kill(self):
+            killed.append(True)
+
+    monkeypatch.setattr(au.subprocess, "Popen", EndsByItself)
+
+    with pytest.raises(TranscriptionCancelled):
+        au.convert_to_wav(hq, cancel_event=cancel)
+
+    assert killed == []  # it ended by itself: not the kill of a subprocess that still runs
     assert list(temp.iterdir()) == []
