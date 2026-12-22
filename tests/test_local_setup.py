@@ -205,3 +205,122 @@ def test_the_local_script_and_the_image_install_the_same_things(monkeypatch, tmp
 
     assert set(local) == {"venv_moss", "venv_diar"}
     assert local == image
+
+
+# ---------- Cache locations of ASR_ENGINE=local ----------
+
+def _run_local_pipeline(monkeypatch, tmp_path, preset=None):
+    """
+    One file through the local engine with vocal separation on, the MOSS and Demucs
+    processes swapped for recording fakes.
+
+    Returns ((Demucs command, its environment), (MOSS command, its environment)), each
+    environment as it was when the process was started; a process started without env=
+    gets this process's environment. The cache variables are unset first unless given
+    in preset, so nothing an earlier step left in this process counts.
+    """
+    import wave
+
+    from test_moss_model import _fake_sidecar, _installed
+
+    from src import transcriber
+    from src.asr_model import load_model
+    from src.config import load_config
+    from src.moss_model import MossModel
+    from src.vad import SpeechSegment
+
+    _only_these_cache_locations(monkeypatch, preset)
+    paths = _installed(tmp_path, monkeypatch)
+    for name, value in (
+        ("ASR_ENGINE", "local"),
+        ("ENABLE_VOCAL_SEPARATION", "true"),
+        ("MOSS_PYTHON", paths.moss_python),
+        ("DIAR_PYTHON", paths.diar_python),
+        ("MOSS_MODEL_DIR", paths.moss_model_dir),
+    ):
+        monkeypatch.setenv(name, value)
+    config = load_config()
+
+    started = _fake_sidecar(monkeypatch, tmp_path)
+    monkeypatch.setattr(MossModel, "_post_json", lambda self, path, payload, timeout: {"text": ""})
+    monkeypatch.setattr(transcriber, "_detect_speech", lambda path, config: [SpeechSegment(0.0, 1.0)])
+
+    def silent_wav(path, rate, channels):
+        with wave.open(str(path), "wb") as w:
+            w.setnchannels(channels)
+            w.setsampwidth(2)
+            w.setframerate(rate)
+            w.writeframes(bytes(2 * channels * rate))  # one second
+
+    demucs = []
+    real_run = subprocess.run
+
+    def run(cmd, **kwargs):
+        if cmd[0] != config.diar_python:
+            return real_run(cmd, **kwargs)  # ffmpeg
+        demucs.append((cmd, dict(kwargs.get("env") or os.environ)))
+        for flag in ("--out-mix", "--out-original"):
+            silent_wav(cmd[cmd.index(flag) + 1], 16_000, 1)
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    audio = tmp_path / "talk.wav"
+    silent_wav(audio, 44_100, 2)
+
+    model = load_model(config)
+    try:
+        transcriber.transcribe_file(model, str(audio), config)
+        [moss] = started
+        return demucs[0], (moss.cmd, moss.env)
+    finally:
+        model.close()
+
+
+def _only_these_cache_locations(monkeypatch, preset=None):
+    """The environment of a new terminal: no cache location set, except those in preset."""
+    for name in ("TORCH_HOME", "HF_HOME", "TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in (preset or {}).items():
+        monkeypatch.setenv(name, value)
+
+
+def _demucs_download(monkeypatch, tmp_path, preset=None):
+    """The setup script's Demucs download: (the model it asked for, its environment); see _run_local_pipeline for preset."""
+    from src.config import load_config
+
+    _only_these_cache_locations(monkeypatch, preset)
+    script = _setup_script()
+    run = _RecordingRun()
+    monkeypatch.setattr(subprocess, "run", run)
+    config = load_config()
+    script.download_weights(config)
+    [(_, kwargs)] = [(cmd, kwargs) for cmd, kwargs in run.calls if cmd[0] == config.diar_python]
+    [(_, model)] = run.demucs_models
+    return model, dict(kwargs.get("env") or os.environ)
+
+
+def test_download_and_run_agree_on_the_cache_and_the_demucs_model(monkeypatch, tmp_path):
+    from src import model_envs
+
+    monkeypatch.delenv("DEMUCS_MODEL", raising=False)
+    envs = os.path.join(_ROOT, "envs") + os.sep
+
+    (demucs_cmd, demucs_env), (_, moss_env) = _run_local_pipeline(monkeypatch, tmp_path)
+    downloaded_model, download_env = _demucs_download(monkeypatch, tmp_path)
+
+    assert demucs_env["TORCH_HOME"].startswith(envs)
+    assert download_env["TORCH_HOME"] == demucs_env["TORCH_HOME"]
+    assert demucs_cmd[demucs_cmd.index("--model") + 1] == downloaded_model == model_envs.DEMUCS_MODEL
+    for name in ("HF_HOME", "TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR"):
+        assert moss_env[name].startswith(envs)
+
+
+def test_a_cache_location_already_set_and_demucs_model_win(monkeypatch, tmp_path):
+    preset = {"TORCH_HOME": "/x/torch"}
+    monkeypatch.setenv("DEMUCS_MODEL", "htdemucs")
+
+    (demucs_cmd, demucs_env), _ = _run_local_pipeline(monkeypatch, tmp_path, preset)
+    downloaded_model, download_env = _demucs_download(monkeypatch, tmp_path, preset)
+
+    assert demucs_env["TORCH_HOME"] == download_env["TORCH_HOME"] == "/x/torch"
+    assert demucs_cmd[demucs_cmd.index("--model") + 1] == downloaded_model == "htdemucs"

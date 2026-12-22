@@ -189,11 +189,12 @@ def test_remote_engine_gets_original_file_without_local_preprocessing(monkeypatc
     import src.audio_utils as audio_mod
 
     def forbidden(*a, **k):
-        raise AssertionError("遠端引擎不可在本機轉檔或人聲分離")
+        raise AssertionError("遠端引擎不可在本機轉檔、人聲分離或跑 VAD")
 
     monkeypatch.setattr(transcriber, "convert_to_wav", forbidden)
     monkeypatch.setattr(audio_mod, "convert_to_wav_hq", forbidden)
     monkeypatch.setattr(audio_mod, "separate_vocals", forbidden)
+    monkeypatch.setattr(vad_mod, "detect_speech_segments", forbidden)
     expected = transcriber.TranscriptResult(text="遠端結果")
 
     class _Remote:

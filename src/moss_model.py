@@ -33,6 +33,7 @@ from dataclasses import dataclass
 
 from opencc import OpenCC
 
+from . import gpu_status
 from .asr_base import ASRResult, ASRSegment
 from .audio_utils import cleanup_temp_files
 from .config import AppConfig
@@ -70,6 +71,8 @@ _REQUEST_TIMEOUT_RATIO = 3.0
 # /release waits for any inference in progress to end (normally called between two
 # files, so in practice almost at once)
 _RELEASE_TIMEOUT_SEC = 120
+# The nvidia-smi query of the local engine's startup check
+_GPU_CHECK_TIMEOUT_SEC = 10
 
 # Model output format: [start][Sxx]text[end], segments back to back (possibly with
 # spaces / newlines between them)
@@ -214,12 +217,37 @@ class MossModel(SidecarModel):
 
     def _check_prerequisites(self) -> None:
         cfg = self._config
-        for path, desc in [
-            (cfg.moss_python, "MOSS_PYTHON (sidecar Python interpreter)"),
-            (cfg.moss_model_dir, "MOSS_MODEL_DIR (model weights)"),
-        ]:
+        # The GPU and Demucs checks are for ASR_ENGINE=local only: the GPU container
+        # always has a GPU, and its image holds the Demucs environment
+        local = cfg.asr_engine == "local"
+        if local:
+            try:
+                gpu_status.query_nvidia_smi(timeout_sec=_GPU_CHECK_TIMEOUT_SEC)
+            except Exception as e:
+                raise RuntimeError(
+                    "ASR_ENGINE=local needs an NVIDIA GPU, but nvidia-smi found none "
+                    f"({type(e).__name__}: {e}). Check the driver, or the GPU access of "
+                    "the container (docker-compose.local-gpu.yml)."
+                ) from e
+        # config.json, not the folder: a download that broke off leaves an empty folder
+        required = [
+            (cfg.moss_python, "MOSS_PYTHON (sidecar Python interpreter) does not exist"),
+            (
+                os.path.join(cfg.moss_model_dir, "config.json"),
+                "MOSS_MODEL_DIR (model weights) is missing or incomplete, no",
+            ),
+        ]
+        if local and cfg.enable_vocal_separation:
+            # Without this check every file would silently go on without vocal
+            # enhancement: the pipeline falls back to the original audio when Demucs fails
+            required.append((
+                cfg.diar_python,
+                "DIAR_PYTHON (Demucs Python interpreter, needed by ENABLE_VOCAL_SEPARATION=true) does not exist",
+            ))
+        hint = ". Run scripts/setup_local_gpu.py to build the environments and download the weights" if local else ""
+        for path, problem in required:
             if not os.path.exists(path):
-                raise FileNotFoundError(f"{desc} does not exist: {path}")
+                raise FileNotFoundError(f"{problem}: {path}{hint}")
 
     def _sidecar_command(self) -> list[str]:
         cfg = self._config

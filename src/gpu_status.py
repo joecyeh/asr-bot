@@ -4,6 +4,7 @@ nvidia-smi query and formatting.
 Used for /status with either engine, so the fields and text live in one place. With
 modal, the GPU container takes snapshots and returns only the raw CSV, which the bot
 formats with the functions here; with local, the bot queries this machine itself.
+The local engine's startup check uses the same query.
 """
 
 import subprocess

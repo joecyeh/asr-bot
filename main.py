@@ -19,6 +19,12 @@ from src.asr_model import load_model
 from src.transcriber import transcribe_file
 
 
+# Startup log line for each engine while load_model runs
+_ENGINE_LOADING = {
+    "modal": "Setting up the remote engine and checking the GPU container deployment...",
+    "local": "Checking the local GPU and model environments and starting MOSS...",
+}
+
 # Dedicated subdirectory for the CLI's atomic writes: a namespace the app owns, so
 # cleanup never touches look-alike files in the user's output directory
 _CLI_TMP_DIRNAME = ".asr_bot_tmp"
@@ -79,8 +85,8 @@ def run_cli(args):
         # Atomic-write temp files left in the output directory when the CLI was killed
         _cleanup_stale_cli_tmp(output_dir)
 
-    # A video's audio track is extracted before connecting to the remote side, so a
-    # silent video fails fast. asrcli_ is outside the bot's asr_* sweep, so a bot
+    # A video's audio track is extracted before the engine loads, so a silent video
+    # fails fast. asrcli_ is outside the bot's asr_* sweep, so a bot
     # starting on the same host never deletes the track while it uploads
     source, track_dir = args.input, None
     try:
@@ -94,7 +100,7 @@ def run_cli(args):
 
         # Load the model
         logger.info(f"ASR engine: {config.asr_engine}")
-        logger.info("Setting up the remote engine and checking the GPU container deployment...")
+        logger.info(_ENGINE_LOADING[config.asr_engine])
         model = load_model(config)
 
         # Transcribe
@@ -174,6 +180,7 @@ def run_bot():
     # Show the settings
     engine_desc = {
         "modal": "MOSS-Transcribe-Diarize on a Modal GPU (modal_app.py)",
+        "local": "MOSS-Transcribe-Diarize on this machine's NVIDIA GPU",
     }.get(config.asr_engine.lower(), "")
     logger.info(
         f"ASR engine: {config.asr_engine}"
@@ -182,7 +189,7 @@ def run_bot():
     logger.info(f"Timestamps enabled: {config.enable_timestamps}")
 
     # Load the model
-    logger.info("Setting up the remote engine and checking the GPU container deployment...")
+    logger.info(_ENGINE_LOADING[config.asr_engine])
     model = load_model(config)
 
     # Start the bot
@@ -196,7 +203,7 @@ def run_bot():
 
 def main():
     parser = argparse.ArgumentParser(
-        description="ASR speech-to-text tool (MOSS-Transcribe-Diarize, run in the GPU container)",
+        description="ASR speech-to-text tool (MOSS-Transcribe-Diarize, on a Modal GPU or a local NVIDIA GPU)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:

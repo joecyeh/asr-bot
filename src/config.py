@@ -14,10 +14,12 @@ from dotenv import load_dotenv
 from .model_envs import DEMUCS_MODEL
 
 
-# The only ASR_ENGINE value .env accepts: the bot host runs no model and sends every
-# file to the GPU container (src/modal_remote.py). The old local engines (firered /
-# breeze / moss, and qwen / sensevoice before them) live in git tag multi-engine-final.
-SUPPORTED_ENGINES = ("modal",)
+# The ASR_ENGINE values .env accepts. Both run the same MOSS pipeline; the value says
+# where: modal sends every file to the GPU container on Modal (src/modal_remote.py),
+# local runs it on this machine's NVIDIA GPU. Neither ever stands in for the other.
+# The older engines (firered / breeze / moss, and qwen / sensevoice before them) live
+# in git tag multi-engine-final.
+SUPPORTED_ENGINES = ("modal", "local")
 # Engine value used inside the GPU container: MOSS produces both the text and the
 # speaker labels (src/moss_model.py)
 CONTAINER_ENGINE = "moss"
@@ -33,6 +35,25 @@ MOSS_DECODE_CHOICES = ("hf", "fast")
 _ENVS_BASE = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "envs"
 )
+
+
+def local_cache_env() -> dict[str, str]:
+    """
+    Cache locations of the model subprocesses under ASR_ENGINE=local: the Demucs
+    model (TORCH_HOME), the Transformers cache with MOSS's remote code (HF_HOME) and
+    the compile caches of fast decoding.
+
+    They default to folders under envs/, next to the environments and weights, so the
+    setup script and every later run look in the same place, and a container that
+    mounts only the project can write there. A variable already set keeps its value.
+    """
+    defaults = {
+        "TORCH_HOME": f"{_ENVS_BASE}/torch",
+        "HF_HOME": f"{_ENVS_BASE}/huggingface",
+        "TRITON_CACHE_DIR": f"{_ENVS_BASE}/triton",
+        "TORCHINDUCTOR_CACHE_DIR": f"{_ENVS_BASE}/inductor",
+    }
+    return {name: os.environ.get(name, default) for name, default in defaults.items()}
 
 
 @dataclass
@@ -51,7 +72,8 @@ class AppConfig:
     # /var/lib/telegram-bot-api in the container)
     telegram_local_dir: str = ""
 
-    # ASR engine: "modal" for the bot and CLI; the container sets CONTAINER_ENGINE
+    # ASR engine: "modal" or "local" for the bot and CLI (lower case; load_config
+    # normalizes it); the container sets CONTAINER_ENGINE
     asr_engine: str = "modal"
     enable_timestamps: bool = True
 
@@ -159,9 +181,9 @@ def _validate_config(config: "AppConfig") -> None:
     """Validate the settings at startup, so a wrong setting fails at once instead of silently giving odd results."""
     if config.asr_engine.lower() not in SUPPORTED_ENGINES:
         raise ValueError(
-            "ASR_ENGINE must be modal: the host runs no model and every transcription runs "
-            "in the GPU container; the old local engines are in git tag multi-engine-final. "
-            f"Got {config.asr_engine!r}"
+            "ASR_ENGINE must be modal (transcribe in the GPU container on Modal) or local "
+            "(transcribe on this machine's NVIDIA GPU); the older engines are in git tag "
+            f"multi-engine-final. Got {config.asr_engine!r}"
         )
     if not 0.0 <= config.vocal_mix_ratio <= 1.0:
         raise ValueError(
@@ -225,7 +247,7 @@ def load_config() -> AppConfig:
         ),
         telegram_api_base_url=os.getenv("TELEGRAM_API_BASE_URL", "").strip().rstrip("/"),
         telegram_local_dir=os.getenv("TELEGRAM_LOCAL_DIR", "").strip().rstrip("/"),
-        asr_engine=os.getenv("ASR_ENGINE", "modal"),
+        asr_engine=os.getenv("ASR_ENGINE", "modal").lower(),
         enable_timestamps=os.getenv("ENABLE_TIMESTAMPS", "true").lower() == "true",
         max_audio_duration_sec=_env_float("MAX_AUDIO_DURATION_SEC", "14400"),
         moss_python=os.getenv("MOSS_PYTHON", f"{_ENVS_BASE}/venv_moss/bin/python"),

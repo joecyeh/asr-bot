@@ -9,6 +9,11 @@ import pytest
 def _default_engine_env(monkeypatch):
     """Tests must not depend on the main checkout's .env (load_dotenv searches parent directories)."""
     monkeypatch.setenv("ASR_ENGINE", "modal")
+    # Loading the local engine sets these for its model subprocesses. Every test starts
+    # without them; setenv first gives monkeypatch a value to undo afterwards
+    for name in ("TORCH_HOME", "HF_HOME", "TRITON_CACHE_DIR", "TORCHINDUCTOR_CACHE_DIR"):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
 
 
 _DASH_MANIFEST = """<?xml version="1.0"?>
