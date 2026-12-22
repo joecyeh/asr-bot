@@ -6,11 +6,12 @@ Ties the ASR model, VAD and audio tools together into the full transcription flo
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import math
 import time
 from typing import Optional
 
 from .asr_base import ASRModelBase, ASRSegment
-from .audio_utils import convert_to_wav, cleanup_temp_files
+from .audio_utils import DamagedAudioError, convert_to_wav, cleanup_temp_files
 from .config import AppConfig
 from .logger import get_logger
 
@@ -37,6 +38,9 @@ class TranscriptResult:
     formatted_text: str = ""
     # Raw timestamp data
     time_stamps: Optional[list] = None
+    # False: nothing wrong with the audio. True: partly damaged, where is unknown.
+    # A non-empty list of (start, end) seconds: the spans that could not be read
+    audio_damaged: bool | list = False
 
 
 def _report_progress(on_progress, text: str, logger) -> None:
@@ -69,11 +73,20 @@ def _format_time(seconds: float) -> str:
     return f"{minutes:02d}:{secs:02d}"
 
 
+def format_gap(gap: tuple[float, float]) -> tuple[str, str]:
+    """
+    Start and end of an unreadable span as users see them: whole seconds, the start
+    rounded down and the end up, in the transcript's time format.
+    """
+    return _format_time(math.floor(gap[0])), _format_time(math.ceil(gap[1]))
+
+
 def _format_transcript_with_timestamps(
     text: str,
     time_stamps: list,
     include_speakers: bool = False,
     include_timestamps: bool = True,
+    gaps: list | None = None,
 ) -> str:
     """
     Merge the transcript text and timestamps into formatted text.
@@ -85,6 +98,10 @@ def _format_transcript_with_timestamps(
         include_timestamps: Whether to include time ranges in the output
             (with ENABLE_TIMESTAMPS=false the speaker path still needs speaker
             labels and marker lines).
+        gaps: Spans of the audio that could not be read, as (start, end) seconds in
+            time order. Each gets a line of its own before the first segment that
+            starts at or after it (after the last segment when there is none); the
+            line always carries its time range, since that is what it is for.
 
     Returns:
         str: The formatted text.
@@ -92,8 +109,15 @@ def _format_transcript_with_timestamps(
     if not time_stamps:
         return text
 
+    def gap_line(gap) -> str:
+        start, end = format_gap(gap)
+        return f"[{start} - {end}]（這段聲音損壞，無法辨識）"
+
+    pending_gaps = list(gaps or [])
     result_parts = []
     for ts in time_stamps:
+        while pending_gaps and pending_gaps[0][0] <= ts.start_time:
+            result_parts.append(gap_line(pending_gaps.pop(0)))
         prefix_parts = []
         if include_speakers and ts.speaker:
             prefix_parts.append(f"[{ts.speaker}]")
@@ -106,7 +130,7 @@ def _format_transcript_with_timestamps(
         else:
             result_parts.append(ts.text)
 
-    return "\n".join(result_parts)
+    return "\n".join(result_parts + [gap_line(gap) for gap in pending_gaps])
 
 
 import re
@@ -252,6 +276,13 @@ def transcribe_file(
         raise
     logger.info(f"Audio conversion took {time.perf_counter() - started:.2f}s")
     is_temp = source_wav != file_path
+    # Partial damage found by either conversion (the mix for the engine comes from the
+    # 44.1k one): the transcript still goes out, with a notice. The located gaps are the
+    # 16k conversion's; the 44.1k ones are used only when it has none
+    damaged = bool(getattr(source_wav, "damage", ""))
+    gaps = getattr(source_wav, "gaps", [])
+    if damaged:
+        logger.warning(f"The audio is partly damaged (16k conversion): {source_wav.damage}")
 
     # Audio for the engine: the 0.8 vocals + 0.2 original mix when vocal separation
     # passes, otherwise the converted original
@@ -284,6 +315,10 @@ def transcribe_file(
                 # Demucs needs high-quality input (44.1kHz stereo), not 16k mono
                 hq_wav = hq_future.result()
                 temp_audio.append(hq_wav)
+                if getattr(hq_wav, "damage", ""):
+                    logger.warning(f"The audio is partly damaged (44.1k conversion): {hq_wav.damage}")
+                    damaged = True
+                    gaps = gaps or getattr(hq_wav, "gaps", [])
                 # The CPU is idle while Demucs (a GPU subprocess) runs: run the
                 # quality-check VAD on the original meanwhile. source_wav and the
                 # runner's orig16 are the same audio, only resampled along different paths
@@ -323,6 +358,9 @@ def transcribe_file(
                     speech = mix_speech
             except Exception as e:
                 logger.warning(f"Vocal separation failed; using the original audio: {e}")
+                if isinstance(e, DamagedAudioError):
+                    # Only the 44.1k conversion raises it; the 16k one read the same file
+                    damaged = True
                 if orig_vad_future is not None:
                     # cancel() cannot stop work already started, and the Silero model has
                     # internal state: wait for it to finish before VAD runs again
@@ -340,7 +378,7 @@ def transcribe_file(
         _report_progress(on_progress, "語音辨識", logger)
         return _transcribe_self_diarizing(
             model, asr_wav, config, cancel_event, speech=speech,
-            on_progress=on_progress,
+            on_progress=on_progress, audio_damaged=gaps or damaged,
         )
 
     finally:
@@ -360,6 +398,7 @@ def _transcribe_self_diarizing(
     cancel_event=None,
     speech=None,
     on_progress=None,
+    audio_damaged: bool | list = False,
 ) -> TranscriptResult:
     """The engine (MOSS) segments the whole file and labels speakers itself."""
     logger = get_logger(__name__, config.log_level)
@@ -368,21 +407,31 @@ def _transcribe_self_diarizing(
     segments: list[ASRSegment] = model.transcribe_long(
         wav_path, cancel_event=cancel_event, speech=speech, on_progress=on_progress
     )
-    return result_from_segments(segments, config)
+    return result_from_segments(segments, config, audio_damaged)
 
 
-def result_from_segments(segments: list[ASRSegment], config: AppConfig) -> TranscriptResult:
+def result_from_segments(
+    segments: list[ASRSegment], config: AppConfig, audio_damaged: bool | list = False
+) -> TranscriptResult:
     """
     Build the transcript from speaker-labelled segments (shared by the container
     pipeline and the remote client).
 
     Time ranges follow config.enable_timestamps; speaker labels are always included.
-    Returns an empty result when there are no segments.
+    audio_damaged (see TranscriptResult) is kept on the result; when it lists the
+    unreadable spans, each is marked by a line in the formatted text, which the
+    plain text and the segments leave out.
+    Returns a result without text when there are no segments.
     """
     logger = get_logger(__name__, config.log_level)
+    if audio_damaged:
+        where = "position unknown"
+        if isinstance(audio_damaged, list):
+            where = ", ".join("{}-{}".format(*format_gap(gap)) for gap in audio_damaged)
+        logger.warning(f"The audio is partly damaged ({where})")
     if not segments:
         logger.warning("The model returned no segments")
-        return TranscriptResult()
+        return TranscriptResult(audio_damaged=audio_damaged)
 
     merged_text = _join_texts([s.text for s in segments])
     speakers = {s.speaker for s in segments if s.speaker}
@@ -392,11 +441,13 @@ def result_from_segments(segments: list[ASRSegment], config: AppConfig) -> Trans
     formatted_text = _format_transcript_with_timestamps(
         merged_text, segments, include_speakers=True,
         include_timestamps=config.enable_timestamps,
+        gaps=audio_damaged if isinstance(audio_damaged, list) else None,
     )
     return TranscriptResult(
         text=merged_text,
         language="zh",
         formatted_text=formatted_text,
         time_stamps=segments,
+        audio_damaged=audio_damaged,
     )
 

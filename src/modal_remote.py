@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from .asr_base import ASRModelBase, ASRResult
-from .audio_utils import AUDIO_INPUT_FORMATS
+from .audio_utils import AUDIO_INPUT_FORMATS, DamagedAudioError
 from .config import AppConfig
 from .logger import get_logger
 from .remote_contract import (
@@ -74,6 +74,31 @@ def _probe_duration_sec(path: str) -> Optional[float]:
         return float(proc.stdout.strip())
     except Exception:
         return None
+
+
+def _audio_damaged_from_json(value) -> bool | list:
+    """
+    Restore the remote result's audio_damaged: a bool as is, or the unreadable spans as
+    (start, end) tuples; anything else raises ValueError.
+
+    As strict as the segments: a value taken for "not damaged" by mistake would drop the
+    notice without any error.
+    """
+    if isinstance(value, bool):
+        return value
+    if not isinstance(value, list) or not value:
+        raise ValueError(f"audio_damaged must be a bool or a non-empty list: {value!r}")
+    gaps = []
+    for item in value:
+        if not (
+            isinstance(item, list)
+            and len(item) == 2
+            and all(isinstance(t, (int, float)) and not isinstance(t, bool) for t in item)
+            and 0 <= item[0] < item[1] < math.inf
+        ):
+            raise ValueError(f"A damaged span must be [start, end] with 0 <= start < end: {item!r}")
+        gaps.append((item[0], item[1]))
+    return gaps
 
 
 class RemoteNotDeployedError(Exception):
@@ -521,7 +546,9 @@ class RemoteTranscriber(ASRModelBase):
             try:
                 done, value = self._sdk(handle.poll)
             except RemoteJobFailed as e:
-                raise RuntimeError(f"Remote transcription failed: {e}") from e
+                # The remote body starts its message with the original exception's type name
+                error = DamagedAudioError if str(e).startswith("DamagedAudioError:") else RuntimeError
+                raise error(f"Remote transcription failed: {e}") from e
             except Exception as e:
                 # A local connection glitch: the job keeps running in the cloud (spawn
                 # survives disconnects), so retry a few times before giving up
@@ -582,9 +609,11 @@ class RemoteTranscriber(ASRModelBase):
     def _result_from_payload(self, payload) -> TranscriptResult:
         try:
             segments = segments_from_json(payload["segments"])
+            # A GPU side deployed before this key existed sends none: no damage reported
+            audio_damaged = _audio_damaged_from_json(payload.get("audio_damaged", False))
         except (KeyError, TypeError, ValueError) as e:
             raise RuntimeError(f"The remote result has the wrong format: {e!r}") from e
         gpu = payload.get("gpu")
         if gpu:
             self._logger.info(f"Remote transcription used GPU: {gpu}")
-        return result_from_segments(segments, self._config)
+        return result_from_segments(segments, self._config, audio_damaged)

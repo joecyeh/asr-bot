@@ -254,6 +254,142 @@ def test_result_from_segments_empty_is_empty_result():
 
 
 # =====================================================
+# Damaged audio: the unreadable spans are marked in the transcript
+# =====================================================
+
+def _segment(text, start, end, speaker="Speaker 1"):
+    return ASRSegment(text=text, start_time=start, end_time=end, speaker=speaker)
+
+
+def test_damaged_spans_are_marked_between_the_segments_by_time():
+    segments = [
+        _segment("甲", 0.0, 30.5),
+        _segment("乙", 37.2, 50.0, speaker="Speaker 2"),
+        _segment("丙", 50.0, 60.0),
+    ]
+    gaps = [(31.2, 36.5), (61.0, 62.5)]
+
+    result = transcriber.result_from_segments(segments, AppConfig(), audio_damaged=gaps)
+
+    assert result.formatted_text.splitlines() == [
+        "[Speaker 1] [00:00 - 00:30]  甲",
+        "[00:31 - 00:37]（這段聲音損壞，無法辨識）",
+        "[Speaker 2] [00:37 - 00:50]  乙",
+        "[Speaker 1] [00:50 - 01:00]  丙",
+        "[01:01 - 01:03]（這段聲音損壞，無法辨識）",
+    ]
+    assert result.text == "甲乙丙"
+    assert result.time_stamps == segments
+    assert result.audio_damaged == gaps
+
+
+def test_damaged_span_keeps_its_time_past_an_hour_and_without_timestamps():
+    segments = [_segment("甲", 0.0, 10.0), _segment("乙", 3730.0, 3740.0)]
+
+    result = transcriber.result_from_segments(
+        segments, AppConfig(enable_timestamps=False), audio_damaged=[(3599.2, 3725.0)]
+    )
+
+    assert result.formatted_text.splitlines() == [
+        "[Speaker 1]  甲",
+        "[59:59 - 01:02:05]（這段聲音損壞，無法辨識）",
+        "[Speaker 1]  乙",
+    ]
+
+
+def test_damage_without_known_spans_adds_no_line_and_survives_an_empty_result():
+    segments = [_segment("甲", 0.0, 10.0), _segment("乙", 12.0, 20.0)]
+
+    unlocated = transcriber.result_from_segments(segments, AppConfig(), audio_damaged=True)
+    intact = transcriber.result_from_segments(segments, AppConfig(), audio_damaged=False)
+    silent = transcriber.result_from_segments([], AppConfig(), audio_damaged=[(31.2, 36.5)])
+
+    assert unlocated.formatted_text == intact.formatted_text
+    assert "損壞" not in intact.formatted_text
+    assert unlocated.audio_damaged is True and intact.audio_damaged is False
+    assert silent.text == "" and silent.formatted_text == ""
+    assert silent.audio_damaged == [(31.2, 36.5)]
+
+
+# =====================================================
+# Damaged audio: the pipeline reports what the conversions found
+# =====================================================
+
+@pytest.fixture
+def pipeline_log(caplog):
+    """The transcriber logger does not propagate, so hand it caplog's handler directly."""
+    import logging
+
+    logger = logging.getLogger("src.transcriber")
+    logger.addHandler(caplog.handler)
+    yield caplog
+    logger.removeHandler(caplog.handler)
+
+
+@pytest.mark.parametrize("segments", [[_segment("你好", 1.0, 2.0)], []])
+def test_the_log_says_where_the_audio_is_damaged(pipeline_log, segments):
+    """Both the GPU side and the bot build the result here, so both logs get the times."""
+    def logged(damage):
+        pipeline_log.clear()
+        transcriber.result_from_segments(segments, AppConfig(), audio_damaged=damage)
+        return [r.getMessage() for r in pipeline_log.records if "damaged" in r.getMessage()]
+
+    assert "00:31-00:37, 01:00:02-01:00:05" in logged([(31.2, 36.5), (3602.0, 3604.1)])[0]
+    assert "unknown" in logged(True)[0]
+    assert logged(False) == []
+
+
+def _run_with_converted(monkeypatch, tmp_path, converted, segments):
+    """Run the pipeline with vocal separation off; converted(path) stands in for convert_to_wav."""
+    wav = tmp_path / "converted.wav"
+    wav.write_bytes(b"wav")
+    monkeypatch.setattr(transcriber, "convert_to_wav", lambda p: converted(str(wav)))
+    return transcriber.transcribe_file(
+        _SelfDiarizingModel(segments), str(tmp_path / "in.m4a"), AppConfig(enable_vocal_separation=False)
+    )
+
+
+def test_damage_reported_by_the_16k_conversion_reaches_the_result(monkeypatch, tmp_path, pipeline_log):
+    from src.audio_utils import _MediaPath
+
+    result = _run_with_converted(
+        monkeypatch, tmp_path, lambda p: _MediaPath(p, "Header missing"), [_segment("你好", 1.0, 2.0)]
+    )
+
+    assert result.audio_damaged is True
+    assert result.text == "你好"
+    assert any(r.levelname == "WARNING" and "Header missing" in r.getMessage() for r in pipeline_log.records)
+
+
+def test_damage_is_reported_even_without_speech(monkeypatch, tmp_path):
+    from src.audio_utils import _MediaPath
+
+    result = _run_with_converted(monkeypatch, tmp_path, lambda p: _MediaPath(p, "Header missing"), [])
+
+    assert result.audio_damaged is True
+    assert result.text == ""
+
+
+def test_plain_converted_path_means_no_damage(monkeypatch, tmp_path):
+    result = _run_with_converted(monkeypatch, tmp_path, lambda p: p, [_segment("你好", 1.0, 2.0)])
+
+    assert result.audio_damaged is False
+
+
+def test_located_gaps_of_the_16k_conversion_are_marked_in_the_transcript(monkeypatch, tmp_path):
+    from src.audio_utils import _MediaPath
+
+    result = _run_with_converted(
+        monkeypatch, tmp_path,
+        lambda p: _MediaPath(p, "Header missing", [(31.2, 36.5)]),
+        [_segment("甲", 0.0, 30.0), _segment("乙", 37.0, 50.0)],
+    )
+
+    assert result.audio_damaged == [(31.2, 36.5)]
+    assert result.formatted_text.splitlines()[1] == "[00:31 - 00:37]（這段聲音損壞，無法辨識）"
+
+
+# =====================================================
 # Vocal separation: VAD reuse, sidecar starting in the background
 # =====================================================
 
@@ -514,6 +650,42 @@ def test_separation_failure_waits_for_background_vad_and_reuses_it(monkeypatch, 
     assert calls == [str(src16)]  # VAD runs only once, and it is the background run
     assert model.calls[0][0] == str(src16)
     assert model.speech == [SpeechSegment(0.0, 7.0)]
+
+
+@pytest.mark.parametrize("hq_unreadable", [False, True])
+def test_damage_in_the_44k_conversion_is_reported_and_never_fails_the_job(monkeypatch, tmp_path, hq_unreadable):
+    """
+    The mix sent to the engine comes from the 44.1k conversion, so its damage counts too;
+    when that conversion cannot read the file at all, separation falls back to the
+    original audio as for any other failure.
+    """
+    import src.audio_utils as audio_mod
+
+    wav = tmp_path / "in.m4a"
+    wav.write_bytes(b"fake")
+    h = _SeparationHarness(monkeypatch, tmp_path, coverage={})
+    h.coverage[h.src16] = 100.0
+    h.coverage[h.mix] = 95.0
+    hq = tmp_path / "hq_damaged.wav"
+
+    def convert_hq(path):
+        if hq_unreadable:
+            raise audio_mod.DamagedAudioError("ffmpeg conversion failed (exit 69): too many errors")
+        hq.write_bytes(b"hq")
+        return audio_mod._MediaPath(str(hq), "Header missing", [(5.0, 8.0)])
+
+    monkeypatch.setattr(audio_mod, "convert_to_wav_hq", convert_hq)
+    model = h.make_model([ASRSegment(text="你好", start_time=1.0, end_time=2.0, speaker="Speaker 1")])
+
+    result = transcriber.transcribe_file(model, str(wav), AppConfig(enable_vocal_separation=True))
+
+    assert len(model.calls) == 1
+    if hq_unreadable:
+        assert result.audio_damaged is True
+        assert model.calls[0][0] == h.src16
+    else:
+        assert result.audio_damaged == [(5.0, 8.0)]
+    assert not os.path.exists(h.src16) and not hq.exists()
 
 
 def test_hq_temp_is_removed_when_main_conversion_fails(monkeypatch, tmp_path):
