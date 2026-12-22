@@ -48,3 +48,9 @@ def test_packages_shared_with_the_gpu_image_have_the_same_version():
 
     assert {"torch", "torchaudio", "silero-vad", "numpy", "soundfile", "opencc-python-reimplemented"} <= shared
     assert {name: local[name] for name in shared} == {name: image[name] for name in shared}
+
+
+def test_local_gpu_image_installs_the_ffmpeg_build_of_the_gpu_image():
+    with open(os.path.join(os.path.dirname(_REQUIREMENTS), "Dockerfile"), encoding="utf-8") as f:
+        dockerfile = f.read()
+    assert modal_app.FFMPEG_URL in dockerfile and modal_app.FFMPEG_SHA256 in dockerfile

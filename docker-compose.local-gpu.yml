@@ -16,7 +16,8 @@
 services:
   asr-bot:
     build:
-      # The stage with the C compiler for fast decoding (see the Dockerfile)
+      # The stage with the C compiler for fast decoding and the FFmpeg 9.1 build of
+      # the Modal image (see the Dockerfile)
       target: local-gpu
     # Its own name, so this build never replaces the thin image of the base file
     image: asr-bot-local-gpu
