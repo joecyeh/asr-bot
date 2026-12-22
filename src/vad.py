@@ -258,12 +258,12 @@ def extract_segment(
         if peak > 1e-6:
             segment = segment * min(0.9 / peak.item(), 50.0)
 
-    # Save to a temp file (no empty file is left behind on failure)
+    # Save to a temp file (no empty file is left behind on failure, Ctrl-C included)
     temp_fd, temp_path = tempfile.mkstemp(suffix=".wav", prefix="vad_seg_")
     os.close(temp_fd)
     try:
         sf.write(temp_path, segment.T.numpy(), sample_rate, subtype="PCM_16")
-    except Exception:
+    except BaseException:
         if os.path.exists(temp_path):
             os.remove(temp_path)
         raise

@@ -2,6 +2,7 @@ import os
 import sys
 
 import numpy as np
+import pytest
 import soundfile as sf
 import torch
 
@@ -134,3 +135,25 @@ def test_installed_torch_can_load_the_silero_model():
     """silero-vad loads its model with torch.jit.load, which torch 2.16.0 removed; the
     other tests replace load_silero_vad, so they pass without it"""
     assert hasattr(torch.jit, "load")
+
+
+def test_extract_segment_interrupted_by_ctrl_c_leaves_no_temp_file(monkeypatch, tmp_path):
+    import tempfile
+
+    import src.vad as vad_mod
+
+    src = tmp_path / "in.wav"
+    sf.write(str(src), np.zeros(16_000, dtype="float32"), 16_000, subtype="PCM_16")
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(vad_mod.sf, "write", interrupted)
+
+    with pytest.raises(KeyboardInterrupt):
+        vad_mod.extract_segment(str(src), 0.2, 0.6)
+
+    assert list(temp.iterdir()) == []

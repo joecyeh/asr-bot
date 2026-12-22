@@ -1296,3 +1296,24 @@ def test_every_read_of_the_users_file_goes_through_a_link_in_a_folder_of_its_own
         assert target == os.path.realpath(src) and folder == [os.path.basename(source)]
         assert not os.path.exists(os.path.dirname(source))
     assert reads[2][0].endswith(".nut")
+
+
+def test_separate_vocals_interrupted_by_ctrl_c_leaves_no_temp_files(monkeypatch, tmp_path):
+    import tempfile
+
+    import src.audio_utils as au
+
+    hq = _silent_wav(tmp_path / "hq.wav", 44_100, 3.0)
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+
+    def interrupted(cmd, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(au.subprocess, "run", interrupted)
+
+    with pytest.raises(KeyboardInterrupt):
+        au.separate_vocals(hq, "python")
+
+    assert list(temp.iterdir()) == []
