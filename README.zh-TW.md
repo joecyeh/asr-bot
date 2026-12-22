@@ -2,31 +2,31 @@
 
 [![lang-en](https://img.shields.io/badge/lang-en-lightgrey.svg)](README.md) [![lang-zh--TW](https://img.shields.io/badge/lang-zh--TW-red.svg)](README.zh-TW.md)
 
-針對台灣國語日常對話自架的語音轉文字工具，特別處理人聲偏小、背景吵雜與長錄音情境。每個檔案都在 [Modal](https://modal.com) 的雲端 GPU 上由 **MOSS-Transcribe-Diarize** 轉錄，一次同時產生文字與說話者。可選的 **Demucs 人聲增強**與 **Silero VAD** 也在同一個 GPU 容器內執行。本機只跑 Telegram Bot 或命令列：收音檔或影片（影片先在本機抽出音軌）、上傳、追蹤進度、整理逐字稿，不需要 GPU。
+針對台灣國語日常對話自架的語音轉文字工具，特別處理人聲偏小、背景吵雜與長錄音情境。每個檔案都由 **MOSS-Transcribe-Diarize** 轉錄，一次同時產生文字與說話者；前面可以加 **Demucs 人聲增強**，並用 **Silero VAD** 找出語音。模型跑在哪個 GPU 由你選：[Modal](https://modal.com) 的雲端 GPU，或你電腦裡的 NVIDIA 顯示卡。不論哪一種，Telegram Bot 或命令列都跑在你自己的電腦上：收音檔或影片（影片先在本機抽出音軌）、追蹤進度、整理逐字稿。
 
 這個專案還有一個用途。只要我對[怎麼和 AI 協作開發](#開發方式)有新點子，就會在這裡試。
 
 ## 雲端 GPU 與本機 GPU
 
-跑模型需要 GPU，來源有兩種：
+跑模型需要 GPU，來源有兩種，用 `.env` 的 `ASR_ENGINE` 選：
 
-- **雲端 GPU**：向 [Modal](https://modal.com) 租用，用多少時間付多少錢，自己的電腦不需要顯示卡。目前這一版就是這種做法：部署到你自己的 Modal 帳號，費用由 Modal 直接向你收取。
-- **本機 GPU**：模型跑在你電腦裡的 NVIDIA 顯示卡上，沒有雲端費用。目前這一版不支援，只有舊版（git tag [`multi-engine-final`](https://github.com/joecyeh/asr-bot/tree/multi-engine-final)）可以，但舊版已經停止更新，也不會再有安全性修正。
+- **雲端 GPU**（`ASR_ENGINE=modal`，預設）：向 [Modal](https://modal.com) 租用，用多少時間付多少錢，自己的電腦不需要顯示卡。GPU 端部署到你自己的 Modal 帳號，費用由 Modal 直接向你收取；每個錄音都會上傳到那裡轉錄。
+- **本機 GPU**（`ASR_ENGINE=local`）：模型跑在你電腦裡的 NVIDIA 顯示卡上，沒有雲端費用，錄音也不會為了轉錄而上傳。但顯示卡的記憶體要夠（實際跑過最小的是 8 GB），而且 bot 開著的期間這些記憶體會一直被佔用。
 
-請使用目前這一版，舊版只留作參考。不論哪一種，Telegram Bot 和命令列都跑在你自己的電腦上。安裝方式見[快速開始](#快速開始)。
+兩種模式跑的是同一套流程，產生的逐字稿格式也相同。兩者不會互相頂替：選定的那一種起不來時，程式會報錯停下，不會悄悄改用另一種，也就不會在你不知情下開始付 GPU 費用。安裝方式見[快速開始](#快速開始)，兩種模式只有步驟 2 不同。
 
-> **從舊版升級：**把 `.env` 的 `ASR_ENGINE` 改成 `modal`（或整行刪掉）。其他值現在會讓 bot 啟動即報錯，避免在不知情下開始付 GPU 費用。
+> **從舊版升級**（git tag [`multi-engine-final`](https://github.com/joecyeh/asr-bot/tree/multi-engine-final)，只留作參考、已停止更新）：把 `.env` 的 `ASR_ENGINE` 改成 `modal` 或 `local`。舊的引擎名稱（`firered`、`breeze`、`moss`）現在會讓 bot 啟動即報錯。如果還留著舊版的 `envs/`，執行安裝腳本前先刪掉 `envs/venv_moss` 與 `envs/venv_diar`：腳本遇到已經存在的環境會保留、不重建。
 
 ---
 
 ## 特色
 
 - **MOSS-Transcribe-Diarize**：[OpenMOSS 的 0.9B 模型](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize)一次產生逐字稿、語者標籤與時間戳；長錄音在靜音處切成互相重疊的視窗，整份檔案的語者編號保持一致，輸出以 OpenCC `s2twp` 轉成台灣正體
-- **雲端 GPU，本機免顯卡**：容器優先用 L40S，排不到依序改用 A100-40GB、A10；有總時限、取消與殘檔清理，見[在 Modal 上執行](#在-modal-上執行)
+- **雲端 GPU 或自己的顯示卡**：在 Modal 上，容器優先用 L40S，排不到依序改用 A100-40GB、A10，有總時限、取消與殘檔清理，見[在 Modal 上執行](#在-modal-上執行)；用本機的 NVIDIA 顯示卡時，同一套流程直接跑在 bot 旁邊，見[在本機 GPU 上執行](#在本機-gpu-上執行)
 - **人聲增強（可選）**：Demucs 估計 vocal stem，再與原音混合，以降低人聲分離造成的失真；預設為 80% vocals + 20% original
 - **VAD 前處理**：Silero VAD 只跑一次，MOSS 依其中的靜音切窗
 - **穩健性**：重複幻覺過濾、人聲增強把大部分語音濾掉時改用原音、視窗 GPU 記憶體不足時減半重試，以及依生命週期清除暫存檔
-- **Telegram Bot**：收音檔或影片（含 iPhone .mov）、可選自架 Bot API、使用者白名單、FIFO 轉錄佇列、逐步顯示的進度清單、`/status` 顯示目前步驟與 GPU 容器狀態，以及附音檔時長與處理時間的 `.txt` 逐字稿
+- **Telegram Bot**：收音檔或影片（含 iPhone .mov）、可選自架 Bot API、使用者白名單、FIFO 轉錄佇列、逐步顯示的進度清單、`/status` 顯示目前步驟與負責轉錄的 GPU 狀態，以及附音檔時長與處理時間的 `.txt` 逐字稿
 
 ---
 
@@ -56,7 +56,7 @@ pyannote 語者標籤的效果不好，Breeze-ASR-26 則慢、也沒有公開的
 
 ## 處理流程
 
-以下全部在 GPU 容器內執行；bot 只上傳檔案並輪詢進度。影片先在本機抽出一條音軌（串流複製、不重新編碼），只上傳那條音軌。
+兩種模式的步驟相同。`modal` 模式下這些步驟在 GPU 容器內執行，bot 只上傳檔案並輪詢進度；`local` 模式下則在 bot 所在的這台電腦上執行。影片先在本機抽出一條音軌（串流複製、不重新編碼）；`modal` 模式只上傳那條音軌。
 
 ```mermaid
 flowchart TD
@@ -81,9 +81,21 @@ MOSS 把整檔切成不超過 `MOSS_WINDOW_SEC`（預設 600 秒）的視窗。�
 
 ## 系統需求
 
-- Linux 或 WSL2 主機，裝有 `uv`、Git 與 FFmpeg（bot 用 `ffprobe` 讀音檔長度，bot 與 CLI 用 `ffmpeg` 抽出影片的音軌）；不需要 GPU
-- **主環境**：Python 3.13（torch 是給容器側模組的單元測試用的）
-- 綁好付款方式的 [Modal](https://modal.com) 帳號，才能用 GPU
+兩種模式都需要：
+
+- Linux 或 WSL2 主機，裝有 `uv`、Git 與 FFmpeg（bot 用 `ffprobe` 讀音檔長度，bot 與 CLI 用 `ffmpeg` 抽出影片的音軌）
+- **主環境**：Python 3.13，torch 裝 CPU 版（`local` 模式用它跑 VAD；`modal` 模式只有容器側模組的單元測試會用到）
+
+雲端 GPU（`modal`）：
+
+- 綁好付款方式的 [Modal](https://modal.com) 帳號；主機不需要 GPU
+
+本機 GPU（`local`）：
+
+- `nvidia-smi` 看得到的 NVIDIA 顯示卡，驅動程式 580 以上：Demucs 環境裝的是 CUDA 13 的 torch。WSL2 用的是 Windows 的
+  驅動程式，不要在 WSL 裡另外安裝。實際跑過的只有 WSL2 上的 RTX 4060 8 GB
+- `gcc` 與 `libc6-dev`：快速解碼需要 C 編譯器（Triton 用它編譯 kernel 的啟動程式）
+- 這個模式的轉檔也用主機的 FFmpeg（Modal 的映像自帶 FFmpeg 9.1）。實際跑過的是 FFmpeg 6.1.1
 
 在 WSL2 中，請將 repository 與 Telegram API 資料放在 ext4 檔案系統，不要放在 `/mnt/*`。
 
@@ -106,17 +118,24 @@ curl -LsSf https://astral.sh/uv/0.14.0/install.sh | sh
 ### 1. 主環境
 
 ```bash
-uv venv --python 3.13.18 .venv
+uv venv --managed-python --python 3.13.18 .venv
 uv pip install --python .venv/bin/python \
     torch==2.15.0 torchaudio==2.11.1 \
     --index-url https://download.pytorch.org/whl/cpu
 uv pip install --python .venv/bin/python -r requirements.txt
 ```
 
-torch 從 CPU 版的索引安裝，因為這台主機不執行模型；其餘套件在 `requirements.txt`
-都釘確切版本，只有 certifi 設最低版本。
+torch 從 CPU 版的索引安裝，因為這個環境不跑 MOSS 與 Demucs：用本機 GPU 時，它們在步驟 2B 各有自己的環境。
+其餘套件在 `requirements.txt` 都釘確切版本，只有 certifi 設最低版本。
 
-### 2. 在 Modal 部署 GPU 端
+`--managed-python` 讓 uv 使用它自己放在 `~/.local/share/uv` 的 Python，而不是主機上別處找到的。步驟 5 的
+Docker 部署靠這一點：容器只掛載那個資料夾，看不到主機上其他的 Python。
+
+### 2. GPU 端
+
+雲端 GPU 做 2A，本機 GPU 做 2B。
+
+#### 2A. 雲端 GPU：部署到 Modal
 
 ```bash
 # 登入（會開瀏覽器）
@@ -136,6 +155,19 @@ Modal 1.7 起不再用 2024.10 或更早的 Image Builder 版本建映像；本�
 Demucs 4.1.0）。轉檔用 FFmpeg 9.1 的靜態建置（FFmpeg-Builds）；映像不裝 apt 的 FFmpeg，WAV 的讀寫用
 soundfile。
 
+#### 2B. 本機 GPU：建立模型環境
+
+```bash
+sudo apt install -y gcc libc6-dev
+nvidia-smi                                   # 要列得出你的顯示卡
+.venv/bin/python scripts/setup_local_gpu.py
+```
+
+腳本另外用 Python 3.13.18 建兩個環境：`envs/venv_moss`（CUDA 12.6 版的 torch 2.8.0、transformers 5.27.1、
+預編譯的 flash-attn 2.8.3.post2）與 `envs/venv_diar`（CUDA 13.2 版的 torch 2.16.0、Demucs 4.1.0），把固定 commit
+的 MOSS 權重與 Demucs 模型下載到 `envs/`，最後確認兩個環境都用得到 CUDA。安裝的內容和 Modal 映像出自同一份定義
+（`src/model_envs.py`），兩邊不會各走各的。下載到一半斷線時可以直接重跑。不需要 Modal 帳號。
+
 ### 3. 設定
 
 ```bash
@@ -147,16 +179,17 @@ cp .env.example .env
 - Bot 模式需設定 `TELEGRAM_BOT_TOKEN`。
 - 公開部署前應設定 `TELEGRAM_ALLOWED_USER_IDS`；留空代表任何找到 Bot 的人都能使用。
 - 設定 `ENABLE_VOCAL_SEPARATION=true` 可啟用 Demucs 人聲增強。
-- Docker 裡的 bot 要設 `MODAL_TOKEN_ID` 與 `MODAL_TOKEN_SECRET`（可從主機 `~/.modal.toml` 的 `token_id`／`token_secret` 複製）：容器沒有掛那個檔案。
-- `ASR_ENGINE` 一律是 `modal`。前處理與 VAD 參數（`ENABLE_VOCAL_SEPARATION`、`VAD_*` 等）與 `MOSS_WINDOW_SEC` 每件工作都會送到 GPU 端；其他 MOSS 設定固定在 `modal_app.py` 裡。
+- `ASR_ENGINE` 設成 `modal`（預設）或 `local`。
+- `modal` 模式：前處理與 VAD 參數（`ENABLE_VOCAL_SEPARATION`、`VAD_*` 等）與 `MOSS_WINDOW_SEC` 每件工作都會送到 GPU 端；其他 MOSS 設定固定在 `modal_app.py` 裡。Docker 裡的 bot 要設 `MODAL_TOKEN_ID` 與 `MODAL_TOKEN_SECRET`（可從主機 `~/.modal.toml` 的 `token_id`／`token_secret` 複製）：容器沒有掛那個檔案。
+- `local` 模式：所有設定都從 `.env` 讀，包含 MOSS 的各項設定；預設值與安裝腳本裝出來的位置一致。不需要 Modal 憑證。
 
 ### 4. 使用
 
 ```bash
-# CLI：轉錄音檔（在 Modal 的 GPU 上跑）
+# CLI：轉錄音檔（在 ASR_ENGINE 選的 GPU 上跑）
 .venv/bin/python main.py -i 會議錄音.m4a -o 逐字稿.txt
 
-# CLI：轉錄影片（先在本機抽出音軌，只上傳音軌）
+# CLI：轉錄影片（先抽出音軌）
 .venv/bin/python main.py -i 錄影.mov
 
 # 在主機執行 Telegram Bot
@@ -174,6 +207,14 @@ docker compose up -d --build
 docker compose logs -f asr-bot
 ```
 
+Docker 裡的 bot 要用本機 GPU 時，先在主機完成步驟 2B，之後每個 `docker compose` 指令都加上疊加檔：
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.local-gpu.yml up -d --build
+```
+
+疊加檔把 GPU 交給容器、改建一個帶 C 編譯器的映像，並且自己設定 `ASR_ENGINE=local`：用了它就是本機模式，不管 `.env` 怎麼寫。Docker 要能把 GPU 交給容器（NVIDIA Container Toolkit，或 WSL2 上 Docker Desktop 內建的 GPU 支援）。MOSS 與 Demucs 在容器裡從掛載進來的專案的 `envs/` 執行，所以三個環境都必須用 uv 管理的 Python 建立：步驟 1 加了 `--managed-python`，安裝腳本建那兩個環境時也一樣。
+
 請勿使用同一個 token 同時執行 Docker Bot 與主機 Bot，否則兩個 polling loop 會互搶更新。
 
 **CLI 參數：**
@@ -190,7 +231,7 @@ docker compose logs -f asr-bot
 |------|------|
 | `/start` | 歡迎訊息與功能簡介 |
 | `/help` | 使用說明 |
-| `/status` | 目前檔案與步驟、佇列、模型，以及跑轉錄那個容器的 GPU 與 RAM |
+| `/status` | 目前檔案與步驟、佇列、模型，以及負責轉錄那台電腦的 GPU 與 RAM |
 | `/stop` | 停止轉錄（按鈕，或 `/stop all` 停止全部） |
 
 ### 自架 Telegram Bot API
@@ -205,11 +246,11 @@ docker compose up -d telegram-bot-api
 
 從雲端 API 切換至 local server 前，需依官方文件呼叫 `logOut`。切回雲端 API 後，需等待 10 分鐘才能重新登入。
 
-影片（以「影片」或「檔案」傳都可以）在 bot 主機先抽出音軌再上傳，只上傳幾 MB（58 秒、30 MB 的 iPhone 影片只上傳 1.29 MB）。自架模式直接從共用目錄的原檔抽取，不先整支複製一份；原檔在工作結束時刪除。
+影片（以「影片」或「檔案」傳都可以）在 bot 主機先抽出音軌，所以 `modal` 模式只上傳幾 MB（58 秒、30 MB 的 iPhone 影片只上傳 1.29 MB）。自架模式直接從共用目錄的原檔抽取，不先整支複製一份；原檔在工作結束時刪除。
 
 ### 在 Modal 上執行
 
-bot 照常收檔，把原始音檔（影片則是抽出的音軌）上傳到 GPU 容器並輪詢結果；上面的步驟都在那裡執行。
+`ASR_ENGINE=modal` 時，bot 照常收檔，把原始音檔（影片則是抽出的音軌）上傳到 GPU 容器並輪詢結果；上面的步驟都在那裡執行。
 
 - **GPU**：依序備援 L40S → A100-40GB → A10，前一種排不到就自動用下一種；同時最多
   5 個容器。實際拿到的型號記在 bot 日誌。
@@ -236,6 +277,42 @@ bot 照常收檔，把原始音檔（影片則是抽出的音軌）上傳到 GPU
   超過 24 小時的。自架模式下，bot 在共用目錄裡自己那個資料夾的媒體子目錄（`voice`、`music`、
   `documents`、`videos`）也會掃：啟動時全部清掉，每日清理只刪超過 24 小時的檔；不碰其他 bot
   的資料夾、伺服器下載中的 `temp/` 與 binlog。
+
+### 在本機 GPU 上執行
+
+`ASR_ENGINE=local` 時，整套流程由 bot 或命令列自己執行：FFmpeg 與 VAD 直接跑，Demucs 是子行程，MOSS 也是
+子行程、在多檔之間常駐。不會送任何東西到 Modal。
+
+- **啟動檢查**：開始收檔之前，程式先確認 `nvidia-smi` 看得到 GPU、MOSS 的環境與權重都在，開了人聲增強時
+  還要有 Demucs 的環境；錯誤訊息會指出缺哪一項、該執行哪個指令。MOSS 行程如果跑在 CPU 上，算啟動失敗。
+  開了人聲增強時 MOSS 延到第一個檔案才啟動，讓 Demucs 先拿到空的顯示卡；這時最後那項檢查會讓第一個檔案
+  失敗，而不是在啟動時擋下。
+- **進度**：步驟清單沒有「上傳」與「啟動 GPU」，只有轉檔、人聲分離（有開才列）、語音辨識。
+- **/status**：顯示這台電腦。每張 NVIDIA 顯示卡各列一段（型號、VRAM、使用率、溫度，都是當下的數字），
+  之後是這台電腦的 RAM；沒有「啟動中」「閒置中」「未開機」這些狀態。
+- **停止**：/stop 會結束正在跑的轉檔或人聲分離，語音辨識則在視窗中途停下。只有 VAD 是在 bot 行程裡跑的，
+  要等它跑完。MOSS 行程會跟著 bot 或命令列一起結束：正常結束、按 Ctrl-C、被 `kill`（SIGTERM）停止、關掉終端機
+  都算。只有被強制結束（`kill -9`）時 MOSS 會留下；下次啟動會停在錯誤訊息，裡面有它的 PID，照著手動結束即可。
+- **顯示記憶體**：bot 開著的期間 MOSS 的權重一直留在顯示卡上，閒置時不會自動釋放；要拿顯示卡做別的事，
+  先停掉 bot。Demucs 執行前 MOSS 會丟掉 cache，視窗記憶體不足時減半重試。在 WSL2 的 RTX 4060 8 GB 上，
+  開人聲增強轉 76 分鐘的錄音花了 11 分鐘，顯示記憶體峰值 5.4 GB（2026 年 12 月量測）；關閉人聲增強轉 30 分鐘的
+  錄音，峰值也一樣。
+- **FFmpeg**：轉檔用主機的 FFmpeg（Docker 部署則是映像裡的），不是 Modal 映像裡固定版本的 FFmpeg 9.1。
+- **檔案**：環境、權重，以及模型行程的快取（Demucs 模型、Transformers 的快取、編譯好的 kernel）都放在
+  `envs/` 底下；已經設定 `TORCH_HOME`、`HF_HOME`、`TRITON_CACHE_DIR` 或 `TORCHINDUCTOR_CACHE_DIR` 的就照你的
+  設定。暫存檔在工作結束時刪除，殘檔由啟動時與每日清理掃掉。
+
+本機模式的已知限制：
+
+- **同一時間只能有一個在轉錄。**要用命令列就先停掉 bot。兩邊都在主機上時，第二個 MOSS 會因為埠已被佔用而
+  被擋下，而且 bot 啟動時會清掉命令列正在用的暫存檔。bot 在 Docker 裡、命令列在主機上時，兩邊看不到對方的埠，
+  會各載入一份 MOSS、搶同一張顯示卡的記憶體。
+- **只適合單人使用、可信任的電腦。**MOSS 行程聽 `127.0.0.1`（預設埠 8083），沒有任何驗證：它收檔案路徑、
+  回傳逐字稿，前面沒有 bot 的白名單，同一台電腦上的其他使用者連得到。不要把這個埠對外開放。
+- **沒有整體時限**：沒有費用要擋。
+- **多張顯示卡**：MOSS 用第一張，`/status` 全部列出。
+- **排隊超過一天的檔案**可能被每日清理刪掉，清理只看檔案時間（24 小時）。
+- **安裝之後 CUDA 壞掉時**（例如驅動程式出問題），人聲分離會先用 CPU 跑完，之後才輪到 MOSS 報錯。
 
 ---
 
@@ -298,6 +375,7 @@ flowchart TD
 │   ├── asr_model.py            # 引擎載入
 │   ├── sidecar_client.py       # sidecar 共用生命週期（啟動／健康檢查／重啟）
 │   ├── moss_model.py           # MOSS sidecar client：切窗＋跨窗語者對位
+│   ├── model_envs.py           # MOSS 與 Demucs 環境裝什麼（Modal 映像與本機安裝共用）
 │   ├── modal_remote.py         # bot 端：上傳、提交、輪詢、取消、清理
 │   ├── remote_pipeline.py      # Modal 容器內執行的轉錄本體
 │   ├── remote_contract.py      # 本機與雲端共用的名稱與資料格式
@@ -310,14 +388,15 @@ flowchart TD
 │   ├── telegram_text.py        # bot 傳給 Telegram 使用者的文字
 │   └── telegram_bot.py         # Telegram Bot
 ├── tests/                      # pytest 單元測試（純 CPU，不需模型權重）
-├── scripts/                    # 基準測試工具（見 scripts/README.md）
+├── scripts/                    # 本機 GPU 安裝腳本與基準測試工具（見 scripts/README.md）
 ├── .github/workflows/ci.yml    # push／PR 自動跑單元測試
 ├── Dockerfile                  # WSL2／Linux 薄運行時映像
 ├── docker-compose.yml          # Local Telegram API + ASR Bot
+├── docker-compose.local-gpu.yml  # 疊加檔：Docker 裡的 bot 用本機的 NVIDIA 顯示卡
 └── requirements.txt            # 主環境依賴
 ```
 
-不在版控內：`envs/`（本機環境與權重，只有 MOSS 基準測試工具會用到）、`data/`（你的錄音、
+不在版控內：`envs/`（本機 GPU 模式的模型環境、權重與快取，基準測試工具也會用到）、`data/`（你的錄音、
 逐字稿與基準輸出）與 `.env`。`.gitignore` 另外排除所有音訊與影片格式與 `逐字稿*.txt`，
 避免私人錄音、錄影被誤 commit。
 

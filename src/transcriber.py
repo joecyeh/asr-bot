@@ -214,9 +214,9 @@ def transcribe_file(
     Transcribe an audio file.
 
     The remote engine gets the original file as is. Otherwise (inside the GPU
-    container) the file is converted, vocal-separated when enabled, and handed
-    whole to the engine's transcribe_long, which segments it and labels speakers
-    itself, together with the speech segments already found.
+    container, or with the local engine) the file is converted, vocal-separated
+    when enabled, and handed whole to the engine's transcribe_long, which segments
+    it and labels speakers itself, together with the speech segments already found.
 
     Args:
         model: The loaded ASR model (ASRModelBase interface).
