@@ -4,47 +4,55 @@
 
 A self-hosted speech-to-text tool tuned for everyday Taiwan Mandarin, including
 quiet voices, noisy backgrounds, and long recordings. Every file is transcribed
-on a [Modal](https://modal.com) cloud GPU by **MOSS-Transcribe-Diarize**,
-which writes the text and labels the speakers in a single pass. Optional
-**Demucs-based vocal enhancement** and **Silero VAD** run in the same GPU
-container. The host only runs the Telegram Bot or the command line: it takes
-audio or video files (extracting a video's audio track locally), uploads the
-audio, follows the progress and formats the transcript, so it needs no GPU.
+by **MOSS-Transcribe-Diarize**, which writes the text and labels the speakers
+in a single pass, after optional **Demucs-based vocal enhancement** and
+**Silero VAD**. The models run on a GPU of your choice: a
+[Modal](https://modal.com) cloud GPU, or the NVIDIA card in your own computer.
+Either way the Telegram Bot or the command line runs on your computer: it takes
+audio or video files (extracting a video's audio track locally), follows the
+progress and formats the transcript.
 
 I also use this project to try out new ideas for
 [how I work with AI coding agents](#development-process).
 
 ## Cloud GPU and local GPU
 
-The models need a GPU, and there are two ways to provide one:
+The models need a GPU, and there are two ways to provide one. You choose with
+`ASR_ENGINE` in `.env`:
 
-- **Cloud GPU**: you rent one from [Modal](https://modal.com) and pay for the
-  time you use, so your computer needs no graphics card. This version works
-  this way: you deploy it to your own Modal account and Modal bills you
-  directly.
-- **Local GPU**: the models run on the NVIDIA card in your computer, with no
-  cloud bill. This version does not support it. Only the older version at git
-  tag [`multi-engine-final`](https://github.com/joecyeh/asr-bot/tree/multi-engine-final)
-  does, and it no longer gets updates, not even security fixes.
+- **Cloud GPU** (`ASR_ENGINE=modal`, the default): you rent one from
+  [Modal](https://modal.com) and pay for the time you use, so your computer
+  needs no graphics card. You deploy the GPU side to your own Modal account and
+  Modal bills you directly; each recording is uploaded there to be transcribed.
+- **Local GPU** (`ASR_ENGINE=local`): the models run on the NVIDIA card in your
+  computer. There is no cloud bill and nothing is uploaded for transcription,
+  but the card needs enough memory (8 GB is the smallest it has been run on),
+  and that memory stays in use for as long as the bot runs.
 
-Please use this version; the older one is kept for reference only. Either way,
-the Telegram Bot and the command line run on your own computer. To install,
-follow the [Quick Start](#quick-start).
+Both run the same pipeline and give the same kind of transcript. Neither ever
+stands in for the other: if the one you chose cannot start, the program stops
+with an error instead of quietly using the other, so it never starts billing
+GPU time behind your back. To install, follow the [Quick Start](#quick-start);
+only step 2 differs between the two.
 
-> **Upgrading from the older version:** set `ASR_ENGINE=modal` in `.env` (or remove the line).
-> Any other value now stops the bot at startup, so it never silently starts
-> billing GPU time.
+> **Upgrading from the older version** (git tag
+> [`multi-engine-final`](https://github.com/joecyeh/asr-bot/tree/multi-engine-final),
+> kept for reference only and no longer updated): set `ASR_ENGINE` to `modal` or
+> `local`. The old engine names (`firered`, `breeze`, `moss`) now stop the bot at
+> startup. If you still have `envs/` from that version, delete `envs/venv_moss`
+> and `envs/venv_diar` before running the setup script, which keeps
+> environments that already exist.
 
 ---
 
 ## Features
 
 - **MOSS-Transcribe-Diarize**: [OpenMOSS's 0.9B model](https://huggingface.co/OpenMOSS-Team/MOSS-Transcribe-Diarize) produces the transcript, speaker labels and timestamps in a single pass; long recordings are windowed at silences with overlapping windows so speaker numbers stay consistent across the file, and the output is converted to Taiwan Traditional Chinese with OpenCC `s2twp`
-- **Cloud GPU, no local GPU**: the container tries L40S first and falls back to A100-40GB and then A10; jobs have a deadline, cancellation and upload cleanup, see [Running on Modal](#running-on-modal)
+- **Cloud GPU or your own**: on Modal the container tries L40S first and falls back to A100-40GB and then A10, and jobs have a deadline, cancellation and upload cleanup, see [Running on Modal](#running-on-modal); on a local NVIDIA card the same pipeline runs next to the bot, see [Running on a local GPU](#running-on-a-local-gpu)
 - **Vocal enhancement (optional)**: Demucs estimates the vocal stem, then mixes it with the original signal (80% vocals + 20% original by default) to reduce separation artifacts
 - **VAD pre-processing**: Silero VAD finds speech once, and MOSS windows the file at its silences
 - **Robustness**: repetitive-hallucination filtering, falling back to the original audio when vocal enhancement removes most of the speech, retrying a window that runs out of GPU memory at half the size, and lifecycle-based temporary-file cleanup
-- **Telegram Bot**: audio and video input (including iPhone .mov), optional self-hosted Bot API, user whitelist, FIFO processing queue, a progress list of the steps, `/status` with the current step and the GPU container, and transcript delivery as `.txt` files with duration and processing-time statistics
+- **Telegram Bot**: audio and video input (including iPhone .mov), optional self-hosted Bot API, user whitelist, FIFO processing queue, a progress list of the steps, `/status` with the current step and the GPU doing the work, and transcript delivery as `.txt` files with duration and processing-time statistics
 
 ---
 
@@ -82,9 +90,11 @@ The measuring tool, `scripts/benchmark_engines.py`, is in the same tag.
 
 ## Processing Pipeline
 
-Everything below runs in the GPU container; the bot only uploads the file and
-polls for progress. A video first has one audio track extracted locally (stream
-copy, no re-encoding), and only that track is uploaded.
+The steps are the same in both modes. With `modal` they run in the GPU
+container, and the bot only uploads the file and polls for progress; with
+`local` they run on the bot's own machine. A video first has one audio track
+extracted locally (stream copy, no re-encoding); with `modal`, only that track
+is uploaded.
 
 ```mermaid
 flowchart TD
@@ -113,12 +123,30 @@ drops its caches but keeps its weights on the GPU.
 
 ## Requirements
 
+Both modes:
+
 - A Linux or WSL2 host with `uv`, Git, and FFmpeg (the bot uses `ffprobe` to
   read audio length, and the bot and the CLI use `ffmpeg` to extract a video's
-  audio track); no GPU is needed
-- **Main environment**: Python 3.13 (torch is installed for the unit tests of
-  the container-side modules)
-- A [Modal](https://modal.com) account with a payment method on file, for GPUs
+  audio track)
+- **Main environment**: Python 3.13 with the CPU build of torch (with `local`
+  it runs VAD; with `modal` only the unit tests of the container-side modules
+  use it)
+
+Cloud GPU (`modal`):
+
+- A [Modal](https://modal.com) account with a payment method on file; the host
+  needs no GPU
+
+Local GPU (`local`):
+
+- An NVIDIA GPU that `nvidia-smi` can see, with driver 580 or later: the
+  Demucs environment installs torch for CUDA 13. On WSL2 this is the Windows
+  driver; do not install one inside WSL. The only card this has been run on is
+  an RTX 4060 8 GB under WSL2
+- `gcc` and `libc6-dev`: the fast decode path needs a C compiler (Triton
+  builds its kernel launchers with it)
+- The host's FFmpeg also converts the audio in this mode (the Modal image
+  brings its own FFmpeg 9.1). It has been run with FFmpeg 6.1.1
 
 On WSL2, keep the repository and the Telegram API data on the ext4 filesystem
 rather than under `/mnt/*`.
@@ -143,18 +171,28 @@ uv 0.14.0 or later, the first release that offers Python 3.13.18.
 ### 1. Main environment
 
 ```bash
-uv venv --python 3.13.18 .venv
+uv venv --managed-python --python 3.13.18 .venv
 uv pip install --python .venv/bin/python \
     torch==2.15.0 torchaudio==2.11.1 \
     --index-url https://download.pytorch.org/whl/cpu
 uv pip install --python .venv/bin/python -r requirements.txt
 ```
 
-torch comes from the CPU index because this host runs no model. `requirements.txt`
-pins every other package to an exact version, except certifi, which has a
-minimum version.
+torch comes from the CPU index because this environment never runs MOSS or
+Demucs: on a local GPU they get environments of their own in step 2B.
+`requirements.txt` pins every other package to an exact version, except
+certifi, which has a minimum version.
 
-### 2. Deploy the GPU side on Modal
+`--managed-python` makes uv use a Python it keeps under `~/.local/share/uv`
+instead of one it finds elsewhere on the host. The Docker deployment in step 5
+relies on this: the container mounts that folder and sees no other Python of
+the host.
+
+### 2. The GPU side
+
+Do 2A for a cloud GPU or 2B for a local one.
+
+#### 2A. Cloud GPU: deploy on Modal
 
 ```bash
 # Log in (opens a browser)
@@ -180,6 +218,23 @@ Demucs 4.1.0). A static FFmpeg 9.1 build (FFmpeg-Builds) converts the audio;
 the image has no apt FFmpeg package, and WAV files are read and written with
 soundfile.
 
+#### 2B. Local GPU: build the model environments
+
+```bash
+sudo apt install -y gcc libc6-dev
+nvidia-smi                                   # must list your card
+.venv/bin/python scripts/setup_local_gpu.py
+```
+
+The script builds two more environments with Python 3.13.18, `envs/venv_moss`
+(torch 2.8.0 for CUDA 12.6, transformers 5.27.1, prebuilt flash-attn
+2.8.3.post2) and `envs/venv_diar` (torch 2.16.0 for CUDA 13.2, Demucs 4.1.0),
+downloads the MOSS weights at a pinned commit and the Demucs model into
+`envs/`, and ends by checking that both environments can use CUDA. What it
+installs comes from the same definition as the Modal image
+(`src/model_envs.py`), so the two cannot drift apart. It is safe to run again,
+for example after a download broke off. No Modal account is needed.
+
 ### 3. Configuration
 
 ```bash
@@ -191,16 +246,17 @@ Edit `.env` as needed:
 - Set `TELEGRAM_BOT_TOKEN` for Bot mode.
 - Set `TELEGRAM_ALLOWED_USER_IDS` before a public deployment. Leaving it empty allows anyone who finds the bot to use it.
 - Set `ENABLE_VOCAL_SEPARATION=true` to enable Demucs-based vocal enhancement.
-- For the Docker bot, set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` (copy `token_id` / `token_secret` from the host's `~/.modal.toml`): the container does not mount that file.
-- `ASR_ENGINE` is always `modal`. Pre-processing and VAD settings (`ENABLE_VOCAL_SEPARATION`, `VAD_*`, ...) and `MOSS_WINDOW_SEC` are sent with every job; the other MOSS settings are fixed in `modal_app.py`.
+- Set `ASR_ENGINE` to `modal` (the default) or `local`.
+- With `modal`: pre-processing and VAD settings (`ENABLE_VOCAL_SEPARATION`, `VAD_*`, ...) and `MOSS_WINDOW_SEC` are sent with every job; the other MOSS settings are fixed in `modal_app.py`. For the Docker bot, set `MODAL_TOKEN_ID` and `MODAL_TOKEN_SECRET` (copy `token_id` / `token_secret` from the host's `~/.modal.toml`): the container does not mount that file.
+- With `local`: every setting is read from `.env`, the MOSS ones included, and the defaults match what the setup script installs. No Modal credentials are needed.
 
 ### 4. Usage
 
 ```bash
-# CLI: transcribe an audio file (on the Modal GPU)
+# CLI: transcribe an audio file (on the GPU that ASR_ENGINE selects)
 .venv/bin/python main.py -i meeting.m4a -o transcript.txt
 
-# CLI: transcribe a video (its audio track is extracted locally and uploaded)
+# CLI: transcribe a video (its audio track is extracted first)
 .venv/bin/python main.py -i recording.mov
 
 # Telegram Bot on the host
@@ -223,6 +279,22 @@ docker compose up -d --build
 docker compose logs -f asr-bot
 ```
 
+To run the Docker bot on a local GPU, do step 2B on the host and add the
+overlay file to every `docker compose` command:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.local-gpu.yml up -d --build
+```
+
+The overlay gives the container the GPU, builds an image that has the C
+compiler, and sets `ASR_ENGINE=local` itself: using it means local mode,
+whatever `.env` says. Docker must be able to hand the GPU to containers (the
+NVIDIA Container Toolkit, or Docker Desktop's GPU support on WSL2). MOSS and
+Demucs run inside the container from the `envs/` folder of the mounted
+project, which is why all three environments have to be built with
+uv-managed Pythons: step 1 passes `--managed-python`, and the setup script
+does the same for its two.
+
 Do not run the Docker bot and a host-run bot with the same token at the same
 time: their polling loops will compete for updates.
 
@@ -240,7 +312,7 @@ time: their polling loops will compete for updates.
 |---------|-------------|
 | `/start` | Welcome message and feature overview |
 | `/help` | Usage instructions |
-| `/status` | Current file and step, queue, model, and the GPU and RAM of the container doing the transcription |
+| `/status` | Current file and step, queue, model, and the GPU and RAM of the machine doing the transcription |
 | `/stop` | Stop a transcription (buttons, or `/stop all`) |
 
 ### Self-hosted Telegram Bot API
@@ -263,14 +335,14 @@ described in the official documentation. After switching back, the cloud API
 has a 10-minute login wait.
 
 Videos (sent as a video or as a file) have their audio track extracted on the
-bot host before upload, so only a few MB go up (a 58-second, 30 MB iPhone video
-uploads 1.29 MB). In self-hosted mode the track is read straight from the
+bot host first, so with `modal` only a few MB go up (a 58-second, 30 MB iPhone
+video uploads 1.29 MB). In self-hosted mode the track is read straight from the
 original in the shared directory, without copying the whole video first; the
 original is deleted when the job ends.
 
 ### Running on Modal
 
-The bot receives files as usual, uploads the original audio (for a video, the
+With `ASR_ENGINE=modal` the bot receives files as usual, uploads the original audio (for a video, the
 extracted audio track) to the GPU container and polls for the result; the steps
 above run there.
 
@@ -310,6 +382,65 @@ above run there.
   `documents`, `videos`) of its own folder in the shared directory: everything
   at startup, and files older than 24 hours in the daily cleanup. Other bots'
   folders, the server's in-progress `temp/` and the binlogs are left alone.
+
+### Running on a local GPU
+
+With `ASR_ENGINE=local` the bot or the CLI runs the pipeline itself: FFmpeg and
+VAD directly, Demucs as a child process, and MOSS as a child process that
+stays loaded between files. Nothing is sent to Modal.
+
+- **Startup checks**: before it takes any file, the program checks that
+  `nvidia-smi` sees a GPU, that the MOSS environment and weights are there,
+  and, with vocal enhancement on, that the Demucs environment is there. The
+  error names what is missing and the command that installs it. A MOSS process
+  that comes up on the CPU counts as a failed start. With vocal enhancement on,
+  MOSS starts with the first file, so that Demucs gets an empty card first;
+  that last check then fails the first file instead of the startup.
+- **Progress**: the step list has no upload and no GPU start-up: conversion,
+  vocal separation (when on), speech recognition.
+- **/status**: shows this machine. Every NVIDIA card is listed with its model,
+  VRAM, utilisation and temperature as they are at that moment, followed by the
+  machine's RAM. There is no "starting", "idle" or "off" state.
+- **Stopping**: /stop ends the conversion or vocal separation that is running
+  and stops recognition in the middle of a window. Only VAD, which runs inside
+  the bot process, finishes first. The MOSS process ends with the bot or the
+  CLI: on a normal exit, on Ctrl-C, on `kill` (SIGTERM), and when the terminal
+  is closed. Only a forced kill (`kill -9`) leaves it running; the next start
+  then stops with an error that names its PID, so you can end it by hand.
+- **GPU memory**: MOSS keeps its weights on the card for as long as the bot
+  runs; there is no idle unload, so stop the bot to use the card for something
+  else. Before Demucs runs, MOSS drops its caches, and a window that runs out
+  of memory is retried at half the size. On the RTX 4060 8 GB under WSL2, a
+  76-minute recording with vocal enhancement on took 11 minutes and the card
+  peaked at 5.4 GB (December 2026); with vocal enhancement off, a 30-minute
+  one reached the same peak.
+- **FFmpeg**: conversion uses the host's FFmpeg, or the Docker image's, rather
+  than the pinned FFmpeg 9.1 of the Modal image.
+- **Files**: the environments, the weights and the caches of the model
+  processes (the Demucs model, the Transformers cache, compiled kernels) all
+  live under `envs/`, unless `TORCH_HOME`, `HF_HOME`, `TRITON_CACHE_DIR` or
+  `TORCHINDUCTOR_CACHE_DIR` is already set. Temporary files are deleted when a
+  job ends; leftovers are swept at startup and by the daily cleanup.
+
+Known limits of local mode:
+
+- **One transcriber at a time.** Stop the bot before you use the CLI. On the
+  same host a second MOSS is refused because its port is taken, and a bot that
+  starts clears the temporary files a running CLI is using. With the bot in
+  Docker and the CLI on the host, neither sees the other's port, so two copies
+  of MOSS load and compete for the card's memory.
+- **A single-user, trusted machine only.** The MOSS process listens on
+  `127.0.0.1` (port 8083 by default) without authentication: it takes a file
+  path and returns the transcript, with none of the bot's whitelist in front
+  of it, so other users of the same machine can reach it. Never expose that
+  port.
+- **No overall time limit** per job: there is no bill to cap.
+- **Several GPUs**: MOSS uses the first card; `/status` lists all of them.
+- **A file that waits in the queue for more than a day** may be deleted by
+  the daily cleanup, which goes by file age (24 hours).
+- **If CUDA stops working after installation** (a broken driver, say), vocal
+  separation first runs to its end on the CPU, and only then does MOSS report
+  the error.
 
 ---
 
@@ -379,6 +510,7 @@ behaviour is clear.
 │   ├── asr_model.py            # Engine loading
 │   ├── sidecar_client.py       # Shared sidecar lifecycle (start / health / restart)
 │   ├── moss_model.py           # MOSS sidecar client: windowing + speaker reconciliation
+│   ├── model_envs.py           # What the MOSS and Demucs environments install (Modal image and local setup)
 │   ├── modal_remote.py         # Bot side: upload, submit, poll, cancel, cleanup
 │   ├── remote_pipeline.py      # Transcription body run inside the Modal container
 │   ├── remote_contract.py      # Names and data format shared by bot and cloud
@@ -391,15 +523,16 @@ behaviour is clear.
 │   ├── telegram_text.py        # Text the bot sends to Telegram users
 │   └── telegram_bot.py         # Telegram Bot
 ├── tests/                      # pytest unit tests (CPU only, no model weights needed)
-├── scripts/                    # Benchmark tools (see scripts/README.md)
+├── scripts/                    # Local GPU setup script and benchmark tools (see scripts/README.md)
 ├── .github/workflows/ci.yml    # Unit tests on push / pull request
 ├── Dockerfile                  # Thin WSL2/Linux runtime image
 ├── docker-compose.yml          # Local Telegram API + ASR bot
+├── docker-compose.local-gpu.yml  # Overlay: the Docker bot on a local NVIDIA GPU
 └── requirements.txt            # Main-environment dependencies
 ```
 
-Not in the repository: `envs/` (local environments and weights, used only by
-the MOSS benchmark tools), `data/` (your recordings, transcripts and benchmark
+Not in the repository: `envs/` (the model environments, weights and caches of
+local GPU mode, also used by the benchmark tools), `data/` (your recordings, transcripts and benchmark
 output) and `.env`. `.gitignore` also excludes every audio and video format and `transcript*.txt`
 so a private recording or video cannot be committed by accident.
 
