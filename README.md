@@ -279,8 +279,8 @@ above run there.
 - **Time limit and cost**: each job has a local deadline of
   max(20 minutes, 0.5 × audio length), covering queueing and crash retries;
   when it expires the cloud job is cancelled. Containers scale to zero after
-  2 idle minutes; that idle wait is billed as GPU time too. /stop, bot shutdown
-  and Ctrl-C in the CLI all terminate the cloud job.
+  2 idle minutes; that idle wait is billed as GPU time too. /stop, bot shutdown,
+  and Ctrl-C or `kill` (SIGTERM) in the CLI all terminate the cloud job.
 - **Progress**: the processing message is a step list (upload, GPU start-up,
   conversion, vocal separation, speech recognition); finished steps are ticked
   with their duration and recognition shows a part progress bar. If the

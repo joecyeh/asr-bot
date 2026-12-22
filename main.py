@@ -9,6 +9,7 @@ Two modes:
 import argparse
 import os
 import shutil
+import signal
 import sys
 import tempfile
 
@@ -202,6 +203,12 @@ def run_bot():
 
 
 def main():
+    # SIGTERM (`kill`, `docker stop`) ends the program the way Ctrl-C does: Python's
+    # default action would skip every cleanup, leaving the local MOSS process and the
+    # temp files behind and a submitted cloud job running. The bot's run_polling
+    # installs its own handler once it starts
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+
     parser = argparse.ArgumentParser(
         description="ASR speech-to-text tool (MOSS-Transcribe-Diarize, on a Modal GPU or a local NVIDIA GPU)",
         formatter_class=argparse.RawDescriptionHelpFormatter,
