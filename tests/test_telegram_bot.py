@@ -1956,7 +1956,7 @@ def _status_in_slot(monkeypatch, stages=(), name="voice.ogg", waiting=()):
 
 def test_cmd_status_before_any_stage_shows_preparing_step(monkeypatch):
     lines = _status_in_slot(monkeypatch)
-    assert lines[3:6] == ["🔴 轉錄中：voice.ogg", "⏳ 步驟：準備中", "📚 排隊：沒有其他檔案"]
+    assert lines[2:5] == ["🔴 轉錄中：voice.ogg", "⏳ 步驟：準備中", "📚 排隊：沒有其他檔案"]
 
 
 def test_cmd_status_preparing_step_in_the_slot_is_not_a_queued_file(monkeypatch):
@@ -1970,16 +1970,16 @@ def test_cmd_status_step_line_for_each_step(monkeypatch):
     steps = ["上傳 12.34 MB", "啟動 GPU", "轉檔", "人聲分離", "語音辨識", "語音辨識 3／8"]
     for count, step in enumerate(steps, start=1):
         lines = _status_in_slot(monkeypatch, stages[:count])
-        assert lines[3:5] == ["🔴 轉錄中：voice.ogg", f"⏳ 步驟：{step}"]
+        assert lines[2:4] == ["🔴 轉錄中：voice.ogg", f"⏳ 步驟：{step}"]
 
 
 def test_cmd_status_voice_message_upload_size(monkeypatch):
-    assert _status_in_slot(monkeypatch, ["上傳中（38 KB）"])[4] == "⏳ 步驟：上傳 38 KB"
+    assert _status_in_slot(monkeypatch, ["上傳中（38 KB）"])[3] == "⏳ 步驟：上傳 38 KB"
 
 
 def test_cmd_status_keeps_the_last_step_between_steps(monkeypatch):
     lines = _status_in_slot(monkeypatch, ["轉檔"])
-    assert lines[4] == "⏳ 步驟：轉檔"
+    assert lines[3] == "⏳ 步驟：轉檔"
     assert not any("完成" in line or "等待中" in line for line in lines)
 
 

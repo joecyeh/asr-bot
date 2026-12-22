@@ -324,16 +324,18 @@ def status_state(name: str | None, active: bool = False, step: str | None = None
 
 def render_status(engine: str, state: str, waiting: int | None, gpu_text: str) -> str:
     """
-    /status: model and job in one group, the GPU block in another; no queue line when
-    waiting is None (no job).
+    /status: the title, model and job, and the GPU block; no queue line when waiting
+    is None (no job).
 
-    gpu_text is the GPU container's block, with its RAM line when there is one.
+    gpu_text is the GPU container's block, with its RAM line when there is one. Blank
+    lines set the parts apart only when that block has several lines; around a single
+    line they just leave gaps.
     """
-    lines = [title_line("📊", "目前狀態"), "", f"🤖 模型：{engine}", state]
+    job = [f"🤖 模型：{engine}", state]
     if waiting is not None:
-        lines.append(f"📚 排隊：{waiting} 件" if waiting else "📚 排隊：沒有其他檔案")
-    lines += ["", gpu_text]
-    return "\n".join(lines)
+        job.append(f"📚 排隊：{waiting} 件" if waiting else "📚 排隊：沒有其他檔案")
+    separator = "\n\n" if "\n" in gpu_text else "\n"
+    return separator.join([title_line("📊", "目前狀態"), "\n".join(job), gpu_text])
 
 
 # --- /stop ---
