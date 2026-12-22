@@ -1204,3 +1204,95 @@ def test_cleanup_stale_temp_files_leaves_cli_track_directories_alone(monkeypatch
     cli = _aged_dir(tmp_path, "asrcli_old", "z.mov", 25)
     au.cleanup_stale_temp_files(0.0)
     assert (cli / "z.mov").exists()
+
+
+# ---------- Conversions: no stdin, an isolated input ----------
+
+def _audio(path, seconds):
+    """A real audio file of the given length, encoded as the extension says."""
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+         "-t", str(seconds), str(path)],
+        check=True,
+    )
+    return path
+
+
+@pytest.mark.parametrize("convert", [convert_to_wav, convert_to_wav_hq])
+def test_conversion_ignores_a_q_waiting_on_stdin(tmp_path, convert):
+    """ffmpeg reads keys from stdin and q ends it early; a conversion must not see this process's stdin."""
+    src = _audio(tmp_path / "talk.m4a", 3)
+    read_end, write_end = os.pipe()
+    os.write(write_end, b"q")
+    os.close(write_end)
+    saved_stdin = os.dup(0)
+    os.dup2(read_end, 0)
+    try:
+        out = convert(str(src))
+    finally:
+        os.dup2(saved_stdin, 0)
+        os.close(saved_stdin)
+        os.close(read_end)
+
+    try:
+        assert _wav_props(out)["duration"] == pytest.approx(3.0, abs=0.2)
+    finally:
+        cleanup_temp_files(out)
+
+
+def test_an_ffconcat_list_named_as_audio_cannot_read_its_neighbours(monkeypatch, tmp_path):
+    """
+    ffmpeg picks the demuxer by content: a list sent as a.mp3 would pull in the file
+    next to it, which then comes back to the sender as a transcript.
+    """
+    import tempfile
+
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    _audio(inbox / "other.wav", 5)
+    _audio(inbox / "ok.m4a", 3)
+    (inbox / "a.mp3").write_text("ffconcat version 1.0\nfile other.wav\n")
+    before = {p.name: p.read_bytes() for p in inbox.iterdir()}
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp))
+
+    for convert in (convert_to_wav, convert_to_wav_hq):
+        with pytest.raises(Exception):
+            convert(str(inbox / "a.mp3"))
+    assert list(temp.iterdir()) == []  # no WAV written, nothing left of the isolation
+
+    outputs = [convert(str(inbox / "ok.m4a")) for convert in (convert_to_wav, convert_to_wav_hq)]
+
+    for out in outputs:
+        assert _wav_props(out)["duration"] == pytest.approx(3.0, abs=0.2)
+    assert {p.name: p.read_bytes() for p in inbox.iterdir()} == before
+    left = {str(p) for p in temp.rglob("*")}
+    assert left == set(outputs) | {os.path.dirname(out) for out in outputs}
+
+
+def test_every_read_of_the_users_file_goes_through_a_link_in_a_folder_of_its_own(monkeypatch, tmp_path):
+    """The first run and the decoding run after damage read the same lone link; the last run reads the temp file."""
+    import src.audio_utils as au
+
+    src = _not_a_wav(tmp_path)
+    (tmp_path / "other.wav").write_bytes(b"a neighbour")
+    _fake_ffmpeg(monkeypatch, (0, "Header missing"))
+    fake_run = au.subprocess.run
+    reads = []
+
+    def spy_run(cmd, **kw):
+        source = cmd[cmd.index("-i") + 1]
+        reads.append((source, os.path.realpath(source), os.listdir(os.path.dirname(source))))
+        return fake_run(cmd, **kw)
+
+    monkeypatch.setattr(au.subprocess, "run", spy_run)
+
+    (tmp_path / "out").mkdir()
+    out = convert_to_wav(src, output_dir=str(tmp_path / "out"))
+
+    assert out.damage and len(reads) == 3
+    for source, target, folder in reads[:2]:
+        assert target == os.path.realpath(src) and folder == [os.path.basename(source)]
+        assert not os.path.exists(os.path.dirname(source))
+    assert reads[2][0].endswith(".nut")
