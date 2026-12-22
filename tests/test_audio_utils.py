@@ -348,25 +348,26 @@ def _packets(path):
     return [(int(packet["pos"]), int(packet["size"])) for packet in json.loads(proc.stdout)["packets"]]
 
 
-def _quiet_times(path):
-    """Start seconds of the 10 ms blocks of a 16-bit WAV that hold no sound."""
+def _silences(path):
+    """(start, end) seconds of each stretch of a 16-bit WAV with no sound for 0.1 s or more."""
     with wave.open(path, "rb") as w:
-        block = w.getframerate() * w.getnchannels() // 100
+        block = w.getframerate() * w.getnchannels() // 100  # 10 ms
         samples = np.frombuffer(w.readframes(w.getnframes()), dtype="<i2")
-    peaks = np.abs(samples[: len(samples) // block * block].reshape(-1, block)).max(axis=1)
-    return np.flatnonzero(peaks < 300) / 100
+    loud = np.abs(samples[: len(samples) // block * block].reshape(-1, block)).max(axis=1) >= 300
+    edges = [-1, *np.flatnonzero(loud), len(loud)]
+    return [((a + 1) / 100, b / 100) for a, b in zip(edges, edges[1:]) if b - a > 10]
 
 
-def _m4a_with_another_layout_in_a_hole(tmp_path, channels, first):
+def _mono_m4a_with_a_stereo_packet_in_a_hole(tmp_path, first):
     """
-    A 12-second m4a of a steady tone with 60 packets (1.4 s) zeroed, one of them replaced
-    by a packet with the other channel count (mono or stereo). Returns (intact, damaged).
+    A 12-second mono m4a of a steady tone with 60 packets (1.4 s) zeroed, one of them
+    replaced by a stereo packet. Returns (intact, damaged).
     """
-    intact = _synth_audio(tmp_path / "intact.m4a", 12, "-ar", "44100", "-ac", str(channels), "-c:a", "aac")
+    intact = _synth_audio(tmp_path / "intact.m4a", 12, "-ar", "44100", "-ac", "1", "-c:a", "aac")
     other = str(tmp_path / "other.m4a")  # silence: its packets are small enough to fit in
     subprocess.run(
-        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-t", "1"]
-        + ["-ac", str(3 - channels), "-c:a", "aac", other],
+        ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo", "-t", "1"]
+        + ["-c:a", "aac", other],
         check=True,
     )
     data = bytearray(open(intact, "rb").read())
@@ -386,33 +387,17 @@ def _m4a_with_another_layout_in_a_hole(tmp_path, channels, first):
 @pytest.mark.parametrize("convert", [convert_to_wav, convert_to_wav_hq])
 def test_sound_after_a_hole_with_a_stereo_frame_in_it_keeps_its_time(tmp_path, convert, first):
     """Silence fills the hole, at the start or from 5.0 s, and nothing else: the tone after it is where it was."""
-    intact, damaged = _m4a_with_another_layout_in_a_hole(tmp_path, 1, first)
+    intact, damaged = _mono_m4a_with_a_stereo_packet_in_a_hole(tmp_path, first)
     start = first * 1024 / 44100  # a packet holds 1024 samples
 
     out = convert(damaged)
     try:
-        quiet = _quiet_times(out)
         # Filling while decoding starts from 0 again at the stereo frame: the hole from
         # 5.0 s got 5 more seconds of silence
-        assert len(quiet) > 100 and start - 0.1 <= quiet[0] and quiet[-1] <= start + 1.5
+        assert _silences(out) == [pytest.approx((start, start + 1.4), abs=0.1)]
         assert out.gaps == [pytest.approx((start, start + 1.4), abs=0.1)]
         assert _wav_props(out)["duration"] == pytest.approx(_converted_duration(convert, intact), abs=0.1)
         assert os.listdir(os.path.dirname(out)) == [os.path.basename(out)]  # the temp file is gone
-    finally:
-        cleanup_temp_files(out)
-
-
-@pytest.mark.parametrize("convert", [convert_to_wav, convert_to_wav_hq])
-def test_sound_the_decoder_loses_after_a_hole_is_listed_too(tmp_path, convert):
-    """
-    After a mono frame in a stereo m4a ffmpeg's AAC decoder can go on with frames of exact
-    zeros up to the end of the file. That sound is lost as well, so the span runs to the end.
-    """
-    _, damaged = _m4a_with_another_layout_in_a_hole(tmp_path, 2, 215)
-
-    out = convert(damaged)
-    try:
-        assert out.gaps == [pytest.approx((5.0, 12.0), abs=0.1)]
     finally:
         cleanup_temp_files(out)
 
@@ -451,6 +436,8 @@ def test_gaps_are_merged_and_short_ones_dropped(monkeypatch, tmp_path):
 @pytest.mark.parametrize(
     "frames, gaps",
     [
+        # After the hole ffmpeg's AAC decoder can go on with zeros: that sound is lost too
+        ([(0, 5000), (6400, 5600, "zeros")], [(5.0, 12.0)]),
         # A pause of true digital silence, with sound after it, is not damage
         ([(0, 2000), (2000, 3000, "zeros"), (5000, 1000)], []),
         # Two holes under 1 s with little sound between them, the second one zeros to the end
