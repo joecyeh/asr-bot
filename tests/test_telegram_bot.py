@@ -1471,21 +1471,25 @@ def test_failed_stage_edit_still_delivers_transcript(monkeypatch):
     assert message.documents == ["a_逐字稿.txt"]
 
 
-def test_modal_engine_display_name_and_completion_tag(monkeypatch):
+@pytest.mark.parametrize("engine", ["modal", "local"])
+def test_engine_display_name_and_completion_tag(monkeypatch, engine):
     from src.transcriber import TranscriptResult
 
-    assert tb._engine_display("modal") == "MOSS"
+    assert tb._engine_display(engine) == "MOSS"
 
     def fake_transcribe(model, path, config, cancel_event=None, on_progress=None):
         return TranscriptResult(text="你好", formatted_text="你好", language="zh")
 
+    model = _RemoteModel() if engine == "modal" else object()
     message = _run_audio(
-        monkeypatch, _RemoteModel(), fake_transcribe, config=AppConfig(asr_engine="modal")
+        monkeypatch, model, fake_transcribe, config=AppConfig(asr_engine=engine),
+        file_name="local.m4a",
     )
 
     done = message.sent[0].edits[-1]
-    assert "🤖 模型：MOSS" in done
-    assert "Modal" not in done and "雲端" not in done
+    assert "🤖 模型：MOSS" in done and "local.m4a" in done  # the user's file name stays as it is
+    fixed_text = done.replace("local.m4a", "")
+    assert not any(term in fixed_text for term in ("Modal", "雲端", "local"))
 
 
 def test_static_texts_have_no_internal_terms():
@@ -1504,11 +1508,11 @@ def test_static_texts_have_no_internal_terms():
         )
     ]
     texts = [tt.START_TEXT, tt.HELP_TEXT, *(desc for _, desc in tb.BOT_COMMANDS)]
-    texts += tt.progress_plan(True) + gpu_texts
+    texts += tt.progress_plan(True) + tt.progress_plan(True, "local") + gpu_texts
     texts.append(tt.no_audio_track("x.mov").replace("x.mov", ""))
 
     for text in texts:
-        for term in ("Modal", "雲端", "視窗", "modal"):
+        for term in ("Modal", "雲端", "視窗", "modal", "local"):
             assert term not in text, (term, text)
 
 
@@ -1650,14 +1654,14 @@ class _GpuStatusModel:
         return self._status
 
 
-def _status_reply(monkeypatch, model, engine="modal", queue=()):
+def _status_reply(monkeypatch, model, engine="modal", queue=(), active=None):
     async def immediate_to_thread(func, *args, **kwargs):
         return func(*args, **kwargs)
 
     monkeypatch.setattr(tb, "_config", AppConfig(asr_engine=engine))
     monkeypatch.setattr(tb, "_model", model)
     monkeypatch.setattr(tb, "_transcription_queue", tb.deque(tb._QueuedTranscription(n) for n in queue))
-    monkeypatch.setattr(tb, "_active_transcription_name", None)
+    monkeypatch.setattr(tb, "_active_transcription_name", active)
     monkeypatch.setattr(tb.asyncio, "to_thread", immediate_to_thread)
     update = _fake_update()
     asyncio.run(tb.cmd_status(update, None))
@@ -1747,6 +1751,110 @@ def test_cmd_status_preparing_with_no_other_files_has_no_step_line(monkeypatch):
 
     assert "🟡 準備中：voice.ogg" in text and "📚 排隊：沒有其他檔案" in text
     assert "⏳ 步驟：" not in text
+
+
+# --- Local engine: /status shows this machine ---
+
+_RTX_4060 = "NVIDIA GeForce RTX 4060, 2100, 8188, 3, 45"
+_RTX_3060 = "NVIDIA GeForce RTX 3060, 512, 12288, 0, 40"
+
+
+def _local_hardware(monkeypatch, gpu=_RTX_4060, ram=(3072, 7168)):
+    """Stand-ins for this machine's nvidia-smi query and /proc/meminfo read; an exception is raised."""
+    import src.gpu_status as gpu_status
+
+    def answer(value):
+        def fake(*args, **kwargs):
+            if isinstance(value, Exception):
+                raise value
+            return value
+
+        return fake
+
+    for name, value in (("query_nvidia_smi", gpu), ("read_meminfo_mb", ram)):
+        monkeypatch.setattr(gpu_status, name, answer(value))
+        monkeypatch.setattr(tb, name, answer(value), raising=False)
+
+
+def test_cmd_status_local_idle_shows_this_machines_gpu_and_ram(monkeypatch):
+    _local_hardware(monkeypatch)
+
+    # Like the real MOSS engine, the model has neither active_job_id nor remote_gpu_status
+    text = _status_reply(monkeypatch, object(), engine="local")
+
+    assert text.splitlines() == [
+        "📊 <b>目前狀態</b>",
+        "",
+        "🤖 模型：MOSS",
+        "🟢 閒置中",
+        "",
+        "🖥️ GPU：NVIDIA GeForce RTX 4060",
+        "📈 VRAM：2.1 / 8.0 GB（26%）",
+        "⚙️ 使用率：3%｜🌡️ 溫度：45°C",
+        "💾 RAM：3.0 / 7.0 GB（43%）",
+    ]
+    for term in ("秒前更新", "啟動中", "自動關機", "未開機", "不計費", "Modal", "雲端", "視窗", "local"):
+        assert term not in text
+
+
+def test_cmd_status_local_while_transcribing_lists_every_card(monkeypatch):
+    _local_hardware(monkeypatch, gpu=f"{_RTX_4060}\n{_RTX_3060}")
+    remote_queries = []
+
+    class _Model:
+        active_job_id = "job-1"
+
+        def remote_gpu_status(self, job_id):
+            remote_queries.append(job_id)
+
+    text = _status_reply(monkeypatch, _Model(), engine="local", queue=["a.ogg"], active="a.ogg")
+
+    lines = text.splitlines()
+    assert "🔴 轉錄中：a.ogg" in lines
+    gpu_block = lines[lines.index("🖥️ GPU：NVIDIA GeForce RTX 4060"):]
+    assert gpu_block[3] == "🖥️ GPU：NVIDIA GeForce RTX 3060"
+    assert gpu_block[6:] == ["💾 RAM：3.0 / 7.0 GB（43%）"]
+    assert remote_queries == []
+
+
+def test_cmd_status_local_gpu_query_failure_still_replies_with_ram(monkeypatch):
+    _local_hardware(monkeypatch, gpu=FileNotFoundError("nvidia-smi"))
+
+    text = _status_reply(monkeypatch, object(), engine="local")
+
+    assert text.splitlines()[-2:] == [
+        "🖥️ GPU：狀態查詢失敗（FileNotFoundError）",
+        "💾 RAM：3.0 / 7.0 GB（43%）",
+    ]
+
+
+def test_cmd_status_local_ram_read_failure_leaves_out_the_ram_line(monkeypatch):
+    _local_hardware(monkeypatch, ram=OSError("no /proc"))
+
+    text = _status_reply(monkeypatch, object(), engine="local")
+
+    assert "🖥️ GPU：NVIDIA GeForce RTX 4060" in text.splitlines()
+    assert "💾" not in text
+
+
+def test_local_engine_progress_message_has_no_upload_or_gpu_start(monkeypatch):
+    from src.transcriber import TranscriptResult
+
+    def fake_transcribe(model, path, config, cancel_event=None, on_progress=None):
+        for stage in ("轉檔", "語音辨識 第 1／3 段"):
+            _send_stage(on_progress, stage)
+        return TranscriptResult(text="你好", formatted_text="你好", language="zh")
+
+    message = _run_audio(
+        monkeypatch, object(), fake_transcribe,
+        config=AppConfig(asr_engine="local", enable_vocal_separation=False),
+    )
+
+    edits = message.sent[0].edits
+    progress = [e for e in edits if e.startswith("🎙️ <b>轉錄中</b>")]
+    assert len(progress) == 3  # the list laid out at the start, then one edit per stage
+    assert not any("上傳" in e or "啟動 GPU" in e for e in edits)
+    assert progress[-1].splitlines()[-1] == "⏳ 語音辨識　▱▱▱ 1／3"
 
 
 def test_cmd_status_idle_has_no_queue_or_step_line(monkeypatch):

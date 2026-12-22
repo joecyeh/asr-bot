@@ -88,6 +88,22 @@ def test_progress_skipped_steps_count_as_done_without_time():
     assert lines[-5:] == ["✅ 上傳 5.00 MB　0:09", "✅ 啟動 GPU", "✅ 轉檔", "⏳ 人聲分離", "▫️ 語音辨識"]
 
 
+def test_local_engine_list_has_no_upload_or_gpu_start():
+    text = _render(
+        [("轉檔", 0), ("語音辨識 第 1／3 段", 4)], plan=tt.progress_plan(False, "local"), duration=200
+    )
+
+    steps = text.split("\n\n", 1)[1].splitlines()
+    assert steps == ["✅ 轉檔　0:04", "⏳ 語音辨識　▱▱▱ 1／3"]
+    assert "上傳" not in text and "啟動 GPU" not in text
+
+
+def test_progress_plan_by_engine():
+    assert tt.progress_plan(True, "local") == ["轉檔", "人聲分離", "語音辨識"]
+    assert tt.progress_plan(True, "modal") == ["上傳", "啟動 GPU", "轉檔", "人聲分離", "語音辨識"]
+    assert tt.progress_plan(True) == tt.progress_plan(True, "modal")
+
+
 def test_progress_step_label_for_status():
     assert tt.progress_step_label(_FULL_EVENTS) == "人聲分離"
     assert tt.progress_step_label(_FULL_EVENTS + [("語音辨識 第 3／8 段", 1)]) == "語音辨識 3／8"

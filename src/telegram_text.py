@@ -121,9 +121,13 @@ _ALL_STEPS = (_STEP_UPLOAD, _STEP_GPU, _STEP_CONVERT, _STEP_VOCAL, _STEP_ASR)
 _ASR_PART = re.compile(r"^語音辨識 第 (\d+)／(\d+) 段$")
 
 
-def progress_plan(enable_vocal_separation: bool) -> list[str]:
-    """Steps the remote engine goes through; 人聲分離 is left out when vocal separation is off."""
-    plan = [_STEP_UPLOAD, _STEP_GPU, _STEP_CONVERT]
+def progress_plan(enable_vocal_separation: bool, engine: str = "modal") -> list[str]:
+    """
+    Steps the engine goes through; 人聲分離 is left out when vocal separation is off.
+
+    The local engine has no upload and no GPU start; listed, they would be drawn as done.
+    """
+    plan = [_STEP_CONVERT] if engine == "local" else [_STEP_UPLOAD, _STEP_GPU, _STEP_CONVERT]
     if enable_vocal_separation:
         plan.append(_STEP_VOCAL)
     return plan + [_STEP_ASR]
@@ -353,7 +357,8 @@ def render_status(engine: str, state: str, waiting: int | None, gpu_text: str) -
     /status: the title, model and job, and the GPU block; no queue line when waiting
     is None (no job).
 
-    gpu_text is the GPU container's block, with its RAM line when there is one. Blank
+    gpu_text is the block of the computer that transcribes (the GPU container, or this
+    machine with the local engine), with its RAM line when there is one. Blank
     lines set the parts apart only when that block has several lines; around a single
     line they just leave gaps.
     """

@@ -43,7 +43,7 @@ from .audio_utils import (
     is_video_file,
 )
 from .config import AppConfig
-from .gpu_status import format_gpu_rows, format_ram_line
+from .gpu_status import format_gpu_rows, format_ram_line, query_nvidia_smi, read_meminfo_mb
 from .logger import get_logger
 from . import telegram_text as tt
 from .remote_contract import CONTAINER_MEMORY_MB, SCALEDOWN_WINDOW_SEC
@@ -210,13 +210,13 @@ class _TranscriptionStatus:
         """The current step for the /status step line; None before any stage."""
         return tt.progress_step_label(self._events)
 
-    async def begin(self, enable_vocal_separation: bool) -> None:
-        """Take the transcription slot and lay out the step list."""
+    async def begin(self, enable_vocal_separation: bool, engine: str = "modal") -> None:
+        """Take the transcription slot and lay out the step list of the engine."""
         self.started_at = monotonic()
         async with self._lock:
             if self._finished:
                 return
-            self._plan = tt.progress_plan(enable_vocal_separation)
+            self._plan = tt.progress_plan(enable_vocal_separation, engine)
             await _edit_transcription_status(self._message, self._render())
 
     async def stage(self, text: str, run=None, at: float | None = None) -> None:
@@ -323,6 +323,7 @@ async def _transcription_slot(status: _TranscriptionStatus, entry: _QueuedTransc
         _active_status = status
         await status.begin(
             enable_vocal_separation=bool(_config and _config.enable_vocal_separation),
+            engine=_config.asr_engine if _config else "modal",
         )
         yield
     finally:
@@ -440,8 +441,8 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 BOT_COMMANDS = tt.BOT_COMMANDS
 
 
-# Engine names shown to users; what they see never mentions Modal or the cloud
-_ENGINE_DISPLAY = {"modal": "MOSS"}
+# Engine names shown to users; what they see never mentions Modal, the cloud or "local"
+_ENGINE_DISPLAY = {"modal": "MOSS", "local": "MOSS"}
 
 
 def _engine_display(engine: str) -> str:
@@ -466,12 +467,35 @@ def _remote_gpu_status_text(query) -> str:
     return "🖥️ GPU：未開機（不計費）"
 
 
-def _hardware_status_text(job_id) -> str:
-    """
-    The /status GPU block (with the container's RAM line) for job_id, always from the GPU container.
+_LOCAL_GPU_QUERY_TIMEOUT_SEC = 10
 
-    The bot host runs no model, so its own GPU and RAM are never shown or read.
+
+def _local_hardware_status_text() -> str:
     """
+    The local engine's GPU lines and RAM line: this machine as it is now, one block per
+    card, the same whether a file is running or not. No "N 秒前更新" and none of the
+    remote states (starting, idle, off).
+    """
+    try:
+        text = format_gpu_rows(query_nvidia_smi(timeout_sec=_LOCAL_GPU_QUERY_TIMEOUT_SEC))
+    except Exception as e:
+        text = f"🖥️ GPU：狀態查詢失敗（{escape(type(e).__name__)}）"
+    try:
+        used_mb, total_mb = read_meminfo_mb()
+    except Exception:
+        return text
+    return text + "\n" + format_ram_line(used_mb, total_mb)
+
+
+def _hardware_status_text(engine: str, job_id) -> str:
+    """
+    The /status GPU block and RAM line, always of the computer that transcribes the audio.
+
+    local: this machine. Otherwise the GPU container that runs job_id; the bot host
+    then runs no model, so its own GPU and RAM are never shown or read.
+    """
+    if engine == "local":
+        return _local_hardware_status_text()
     return _remote_gpu_status_text(lambda: _model.remote_gpu_status(job_id))
 
 
@@ -483,8 +507,9 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     engine = _config.asr_engine if _config else "(未知)"
     # Read the job with the lines below, with no await in between: the GPU query
     # starts later on a worker thread, when the slot may already hold another file.
+    # The local engine has no remote job (its model has no active_job_id).
     active_name = _active_transcription_name
-    job_id = _model.active_job_id
+    job_id = None if engine == "local" else _model.active_job_id
     queue_size = len(_transcription_queue)
 
     if active_name:
@@ -498,9 +523,9 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         state = tt.status_state(None)
         waiting = None
 
-    # The query runs on a worker thread so the event loop is not blocked; it reads
-    # the job taken above, so the GPU block belongs to the file shown.
-    gpu_text = await asyncio.to_thread(_hardware_status_text, job_id)
+    # The query runs on a worker thread so the event loop is not blocked; the remote
+    # one reads the job taken above, so the GPU block belongs to the file shown.
+    gpu_text = await asyncio.to_thread(_hardware_status_text, engine, job_id)
 
     await update.message.reply_text(
         tt.render_status(_engine_display(engine), state, waiting, gpu_text)
