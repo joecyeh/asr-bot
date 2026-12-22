@@ -9,6 +9,7 @@ runs the vocal separation subprocess, and cleans up temp files and leftovers.
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 from itertools import chain
@@ -188,6 +189,12 @@ def _ffmpeg_convert(input_path: str, output_path: str, channels: int, rate: int)
     """
     Stream a PCM WAV out of an ffmpeg subprocess; the audio itself is never held in RAM.
 
+    Both conversions go through here, so both read the input in isolation: a playlist-like
+    input (an ffconcat list sent as a.mp3) names other files relative to its own folder.
+    The format whitelist refuses the lists ffmpeg knows today; the input is also read
+    through a link in a new folder that holds nothing else, and the file itself is not
+    touched.
+
     Returns (damage, gaps). ffmpeg skips data it cannot decode, prints an error and still
     exits 0, which leaves the output short and every later timestamp early. So when it
     printed anything, the conversion is done again in two runs: one decodes to a temp
@@ -195,42 +202,55 @@ def _ffmpeg_convert(input_path: str, output_path: str, channels: int, rate: int)
     the other fills what could not be read with silence. The list is held in RAM, about
     9 MB for an hour of AAC; the temp file is up to about the size of the output.
     """
-    source = [
-        # -nostdin: ffmpeg otherwise touches the terminal, and a CLI run in the background is stopped
-        "ffmpeg", "-nostdin", "-v", "error", "-y",
-        "-format_whitelist", AUDIO_INPUT_FORMATS,
-        "-i", input_path,
-    ]
     pcm = ["-ac", str(channels), "-ar", str(rate), "-c:a", "pcm_s16le"]
     # Past 4 GB the RIFF length fields overflow (44.1 kHz stereo gets there in
     # about 6.7 hours) and readers lose the tail, so such output becomes RF64
     wav_output = pcm + ["-rf64", "auto", output_path]
-    damage = _stderr_tail(_run_conversion(source + wav_output).stderr)
-    if not damage:
-        return "", []
-    # The silence is not filled in while decoding: a damaged AAC frame can decode with
-    # another channel count, ffmpeg then rebuilds the filters, and a new aresample fills
-    # from 0 again, which moves all later sound. NUT keeps each frame's timestamp, and
-    # the fixed format read back from it never rebuilds the filter
-    fd, decoded = tempfile.mkstemp(suffix=".nut", dir=os.path.dirname(output_path))
-    os.close(fd)
+    isolated_dir = tempfile.mkdtemp(prefix="asr_in_")
     try:
-        # The second output prints each decoded frame of the same track as framecrc text
-        proc = _run_conversion(
-            source
-            + pcm
-            + ["-vn", "-sn", "-dn", "-f", "nut", decoded]
-            + ["-vn", "-sn", "-dn", "-f", "framecrc", "-"]
-        )
-        # async=1 inserts silence wherever the timestamps jump (first_pts=0: at the start
-        # too; -copyts keeps ffmpeg from moving the first frame it reads back to 0)
-        _run_conversion(
-            ["ffmpeg", "-nostdin", "-v", "error", "-y", "-copyts", "-f", "nut", "-i", decoded]
-            + ["-af", "aresample=async=1:first_pts=0"]
-            + wav_output
-        )
+        # The link keeps the extension, which ffmpeg uses as a hint for the format; its
+        # name is the folder's random one, so a list cannot name the link itself either
+        link = os.path.join(isolated_dir, os.path.basename(isolated_dir) + Path(input_path).suffix)
+        # realpath, not abspath: a ".." after a linked folder must lead where opening the
+        # path itself leads
+        os.symlink(os.path.realpath(input_path), link)
+        # Every run that reads the user's file: the first one and the decode to NUT
+        source = [
+            # -nostdin: ffmpeg otherwise reads keys from this process's terminal (q
+            # ends it early with exit code 0), and stops a CLI run in the background
+            "ffmpeg", "-nostdin", "-v", "error", "-y",
+            "-format_whitelist", AUDIO_INPUT_FORMATS,
+            "-i", link,
+        ]
+        damage = _stderr_tail(_run_conversion(source + wav_output).stderr)
+        if not damage:
+            return "", []
+        # The silence is not filled in while decoding: a damaged AAC frame can decode with
+        # another channel count, ffmpeg then rebuilds the filters, and a new aresample fills
+        # from 0 again, which moves all later sound. NUT keeps each frame's timestamp, and
+        # the fixed format read back from it never rebuilds the filter
+        fd, decoded = tempfile.mkstemp(suffix=".nut", dir=os.path.dirname(output_path))
+        os.close(fd)
+        try:
+            # The second output prints each decoded frame of the same track as framecrc text
+            proc = _run_conversion(
+                source
+                + pcm
+                + ["-vn", "-sn", "-dn", "-f", "nut", decoded]
+                + ["-vn", "-sn", "-dn", "-f", "framecrc", "-"]
+            )
+            # async=1 inserts silence wherever the timestamps jump (first_pts=0: at the start
+            # too; -copyts keeps ffmpeg from moving the first frame it reads back to 0)
+            _run_conversion(
+                ["ffmpeg", "-nostdin", "-v", "error", "-y", "-copyts", "-f", "nut", "-i", decoded]
+                + ["-af", "aresample=async=1:first_pts=0"]
+                + wav_output
+            )
+        finally:
+            os.remove(decoded)
     finally:
-        os.remove(decoded)
+        # Every way out, Ctrl-C included; rmtree removes the link, never its target
+        shutil.rmtree(isolated_dir, ignore_errors=True)
     return damage, _gaps_from_framecrc(proc.stdout)
 
 
@@ -581,7 +601,7 @@ def cleanup_temp_files(*paths: str) -> None:
 # Prefixes of every temp artifact of this project (keep in sync when adding one; the
 # leftover cleanup relies on this list)
 _STALE_FILE_PATTERNS = ("tg_audio_*", "transcript_*", "vocmix_*", "vocorig_*", "vad_seg_*")
-_STALE_DIR_PATTERN = "asr_*"  # covers both the asr_ and asr_hq_ temp directories
+_STALE_DIR_PATTERN = "asr_*"  # covers the asr_, asr_hq_, asr_track_ and asr_in_ temp directories
 
 
 def cleanup_stale_temp_files(max_age_hours: float = 24.0) -> None:
