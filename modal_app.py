@@ -9,8 +9,11 @@ src/config.py derives from its own location hold as they are; the code is added 
 run time, so code changes need no image rebuild.
 """
 
+import shlex
+
 import modal
 
+from src.model_envs import DEMUCS_ENV_INSTALLS, MOSS_ENV_INSTALLS, PYTHON_VERSION, TORCH_CU132
 from src.remote_contract import (
     APP_NAME,
     CACHE_MOUNT,
@@ -29,16 +32,10 @@ REPO = "/root/asr_bot"
 MOSS_PY = f"{REPO}/envs/venv_moss/bin/python"
 DIAR_PY = f"{REPO}/envs/venv_diar/bin/python"
 MOSS_WEIGHTS = f"{MODELS_MOUNT}/MOSS-Transcribe-Diarize"
-# The Demucs environment takes the current torch build. The main one stays on 2.15.0:
-# torch 2.16.0 removed torch.jit.load, which silero-vad 6.3 loads its model with. The
-# MOSS one stays on 2.8.0, the newest release that has a prebuilt flash-attn wheel
-TORCH_CU132 = "https://download.pytorch.org/whl/cu132"
-TORCH_CU126 = "https://download.pytorch.org/whl/cu126"
-# One Python version for the image's three environments, written out in full so a
-# rebuild does not pick up a newer patch release
-PYTHON_VERSION = "3.13.18"
 # The main environment's packages. Those that requirements.txt also lists carry the
 # same versions there (tests/test_dependency_pins.py compares the two)
+# torch stays on 2.15.0: 2.16.0 removed torch.jit.load, which silero-vad 6.3 loads its
+# model with
 MAIN_ENV_TORCH = ["torch==2.15.0", "torchaudio==2.11.1"]
 MAIN_ENV_PACKAGES = [
     "silero-vad==6.3",
@@ -49,14 +46,6 @@ MAIN_ENV_PACKAGES = [
     "huggingface_hub==2.8.0",
     "certifi>=2026.10.19",
 ]
-# The kvcache kernel of fast decoding needs flash-attn; without it the sidecar silently
-# falls back to hf (twice as slow). uv checks the downloaded wheel against the
-# #sha256= fragment and fails the build when they differ
-FLASH_ATTN_WHEEL = (
-    "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3.post2/"
-    "flash_attn-2.8.3.post2%2Bcu12torch2.8cxx11abiTRUE-cp313-cp313-linux_x86_64.whl"
-    "#sha256=9d5bcc61b3251b0a9a9ccea6dc75fd002e0fcaaf2edc48df7d981bb114f5b4c7"
-)
 # Conversions run this static FFmpeg build, checked against the SHA-256 below. The
 # image has no apt ffmpeg: nothing in the container calls ffprobe, and WAV files are
 # read and written with soundfile, which needs no FFmpeg libraries. FFmpeg-Builds
@@ -67,6 +56,17 @@ FFMPEG_URL = (
 )
 FFMPEG_SHA256 = "bf268ec74d429d326b1aabcce78012d463f383ada0a2d1c438f9343a753cb1d6"
 FFMPEG_DIR = "ffmpeg-n9.1-7-gb19b76de55-linux64-lgpl-9.1"
+
+
+def _env_commands(env_dir: str, python: str, installs) -> list[str]:
+    """Shell commands that create one environment and run its installs."""
+    return [
+        f"uv venv --python {PYTHON_VERSION} {env_dir}",
+        # shlex.join quotes what the shell would otherwise read (the >= of a minimum
+        # version, the #sha256= fragment of a wheel URL)
+        *(f"uv pip install --python {python} {shlex.join(step.args())}" for step in installs),
+    ]
+
 
 image = (
     modal.Image.debian_slim(python_version=PYTHON_VERSION)
@@ -86,24 +86,11 @@ image = (
     # newer than the versions picked for the 2026-10-20 eMudhra/emSign CA advisory
     .run_commands("pip install 'pip==26.3.1'")
     .pip_install("uv==0.14.0")
+    # The MOSS and Demucs environments, from the definition the local setup script
+    # shares (src/model_envs.py)
     .run_commands(
-        # MOSS sidecar environment, with a prebuilt flash-attn
-        f"uv venv --python {PYTHON_VERSION} {REPO}/envs/venv_moss",
-        f"uv pip install --python {MOSS_PY} torch==2.8.0 torchaudio==2.8.0 --index-url {TORCH_CU126}",
-        # transformers 5.27.1 needs safetensors>=0.8, tokenizers<0.24 and
-        # huggingface-hub>=2.4
-        f"uv pip install --python {MOSS_PY} transformers==5.27.1 safetensors==0.8.0 "
-        "tokenizers==0.23.3 huggingface-hub==2.8.0 numpy==2.5.5 soundfile==0.14.0 "
-        "'certifi>=2026.10.19'",
-        # Quoted: the URL carries a #sha256= fragment
-        f"uv pip install --python {MOSS_PY} '{FLASH_ATTN_WHEEL}'",
-        # Demucs environment: only what vocal separation needs
-        f"uv venv --python {PYTHON_VERSION} {REPO}/envs/venv_diar",
-        f"uv pip install --python {DIAR_PY} torch==2.16.0 torchaudio==2.11.1 --index-url {TORCH_CU132}",
-        # demucs 4.1.0 imports numpy on Linux without declaring it as a dependency;
-        # soundfile reads and writes the WAV files of sidecar/vocal_separate.py
-        f"uv pip install --python {DIAR_PY} demucs==4.1.0 numpy==2.5.5 soundfile==0.14.0 "
-        "'certifi>=2026.10.19'",
+        *_env_commands(f"{REPO}/envs/venv_moss", MOSS_PY, MOSS_ENV_INSTALLS),
+        *_env_commands(f"{REPO}/envs/venv_diar", DIAR_PY, DEMUCS_ENV_INSTALLS),
     )
     # Last in the chain so a new ffmpeg version rebuilds only these two layers
     .apt_install("curl", "xz-utils")

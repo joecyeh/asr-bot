@@ -15,6 +15,7 @@ from itertools import chain
 from pathlib import Path
 
 from .logger import get_logger
+from .model_envs import DEMUCS_MODEL
 
 logger = get_logger(__name__)
 
@@ -480,7 +481,7 @@ def _validate_wav_output(path: str, expect_duration_sec: float) -> None:
 def separate_vocals(
     hq_wav_path: str,
     tool_python: str,
-    model: str = "04573f0d",
+    model: str = DEMUCS_MODEL,
     mix_ratio: float = 0.8,
 ) -> tuple[str, str]:
     """

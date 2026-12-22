@@ -11,12 +11,8 @@ modal_app.py does not add another deployed function.
 import modal
 
 from modal_app import DIAR_PY, MOSS_WEIGHTS, image, models_volume
+from src.model_envs import DEMUCS_MODEL, MOSS_REPO, MOSS_REVISION
 from src.remote_contract import MODELS_MOUNT
-
-# The sidecar loads this repository with trust_remote_code, so it runs the Python
-# files downloaded here. A full commit names fixed content; a branch or tag name can
-# be moved to something else upstream.
-MOSS_REVISION = "10304d926740cf5a5cee05a268086e3265197910"
 
 # Modal brings only the file being run into the container; the imported modal_app
 # must be added explicitly to be importable there
@@ -30,13 +26,11 @@ def download_weights_remote() -> None:
 
     from huggingface_hub import snapshot_download
 
-    snapshot_download(
-        "OpenMOSS-Team/MOSS-Transcribe-Diarize", revision=MOSS_REVISION, local_dir=MOSS_WEIGHTS
-    )
+    snapshot_download(MOSS_REPO, revision=MOSS_REVISION, local_dir=MOSS_WEIGHTS)
     # Demucs stores its checkpoint under TORCH_HOME (an image environment variable that
     # points at the models Volume)
     subprocess.run(
-        [DIAR_PY, "-c", "from demucs.pretrained import get_model; get_model('04573f0d')"],
+        [DIAR_PY, "-c", f"from demucs.pretrained import get_model; get_model('{DEMUCS_MODEL}')"],
         check=True,
     )
     models_volume.commit()
