@@ -285,9 +285,9 @@ def test_cmd_stop_shows_keyboard_with_states(monkeypatch):
     markup = update.message.reply_markups[0]
     labels = [btn.text for row in markup.inline_keyboard for btn in row]
     data = [btn.callback_data for row in markup.inline_keyboard for btn in row]
-    assert labels[0] == "⏹ a.m4a（轉錄中）"
-    assert labels[1] == "⏹ b.m4a（排隊中）"
-    assert labels[2] == "⏹ 全部停止"
+    assert labels[0] == "a.m4a（轉錄中）"
+    assert labels[1] == "b.m4a（排隊中）"
+    assert labels[2] == "全部停止"
     n = tb._STOP_MENU_NONCE
     assert data == [
         f"stop:{n}:{e1.seq}", f"stop:{n}:{e2.seq}", f"stop:{n}:all:{e2.seq}"
@@ -336,7 +336,7 @@ def test_stop_callback_rejects_unauthorized_user(monkeypatch):
     asyncio.run(tb.handle_stop_callback(update, _fake_context()))
 
     text, show_alert = update.callback_query.answers[0]
-    assert "🚫" in text
+    assert "沒有使用這個 Bot 的權限" in text
     assert show_alert is True
     assert not entry.cancel_event.is_set()
 
@@ -523,7 +523,7 @@ def test_queue_notices_are_sent_in_fifo_position_order(monkeypatch):
         release_first.set()
         await asyncio.gather(first, second, third)
         assert calls == ["A", "B", "C"]
-        assert texts["A"] == "📥 <b>接收中</b>　A.m4a\n正在下載並檢查檔案…"
+        assert texts["A"] == "<b>接收中</b>　A.m4a\n正在下載並檢查檔案…"
         assert "前面還有 1 件" in texts["B"]
         assert "前面還有 2 件" in texts["C"]
 
@@ -580,17 +580,17 @@ def test_transcription_queue_uses_receive_order_not_ready_order(monkeypatch):
         tasks.append(asyncio.create_task(run_one(0)))
         await entered[0].wait()
         assert tb._active_transcription_name == "A.m4a"
-        assert [e.split("\n")[0] for e in messages[0].edits] == ["🎙️ <b>轉錄中</b>　A.m4a"]
+        assert [e.split("\n")[0] for e in messages[0].edits] == ["<b>轉錄中</b>　A.m4a"]
 
         release[0].set()
         await entered[1].wait()
         assert tb._active_transcription_name == "B.m4a"
-        assert [e.split("\n")[0] for e in messages[1].edits] == ["🎙️ <b>轉錄中</b>　B.m4a"]
+        assert [e.split("\n")[0] for e in messages[1].edits] == ["<b>轉錄中</b>　B.m4a"]
 
         release[1].set()
         await entered[2].wait()
         assert tb._active_transcription_name == "C.m4a"
-        assert [e.split("\n")[0] for e in messages[2].edits] == ["🎙️ <b>轉錄中</b>　C.m4a"]
+        assert [e.split("\n")[0] for e in messages[2].edits] == ["<b>轉錄中</b>　C.m4a"]
 
         release[2].set()
         await asyncio.gather(*tasks)
@@ -782,13 +782,13 @@ def test_process_audio_splits_processing_time_from_queue_wait(monkeypatch):
         await process_task
 
         assert update.message.documents == ["meeting_逐字稿.txt"]
-        assert update.message.sent.edits[0].startswith("🎙️ <b>轉錄中</b>　meeting.m4a")
+        assert update.message.sent.edits[0].startswith("<b>轉錄中</b>　meeting.m4a")
         # Processing time counts from its turn (200 → 225.4); queueing counts only from
         # download done to its turn (150 → 200), not the download (100 → 150)
-        assert "⏱️ 處理時間：25 秒" in update.message.sent.edits[-1].splitlines()
-        assert "⏳ 排隊：50 秒" in update.message.sent.edits[-1]
+        assert "處理時間：25 秒" in update.message.sent.edits[-1].splitlines()
+        assert "排隊：50 秒" in update.message.sent.edits[-1]
         # The character count covers only the recognized text, not timestamps / speaker labels
-        assert "📝 字數：3 字" in update.message.sent.edits[-1]
+        assert "字數：3 字" in update.message.sent.edits[-1]
         assert not tb._transcription_queue
 
     asyncio.run(scenario())
@@ -978,10 +978,10 @@ def test_cmd_status_shows_active_file_and_waiting_count(monkeypatch):
         update = _fake_update()
         await tb.cmd_status(update, None)
         text = update.message.replies[-1]
-        assert "🔴 轉錄中" in text
-        assert "🔴 轉錄中：active.m4a" in text
-        assert "📚 排隊：2 件" in text
-        assert "🖥️ GPU：啟動中" in text
+        assert "轉錄中" in text
+        assert "轉錄中：active.m4a" in text
+        assert "排隊：2 件" in text
+        assert "GPU：啟動中" in text
 
     asyncio.run(scenario())
 
@@ -1009,9 +1009,9 @@ def test_cmd_status_shows_head_file_during_download(monkeypatch):
         update = _fake_update()
         await tb.cmd_status(update, None)
         text = update.message.replies[-1]
-        assert "🟡 準備中" in text
-        assert "🟡 準備中：downloading.m4a" in text
-        assert "📚 排隊：1 件" in text
+        assert "準備中" in text
+        assert "準備中：downloading.m4a" in text
+        assert "排隊：1 件" in text
 
     asyncio.run(scenario())
 
@@ -1024,7 +1024,7 @@ def test_duration_limit_message_rejects_overlong():
     msg = tb._duration_limit_message("voice.ogg", 18120.0, AppConfig())
     assert msg == (
         "⚠️ <b>音檔太長</b>　voice.ogg\n長度 5 小時 2 分，上限 4 小時。\n"
-        "💡 請切成較短的檔案分次上傳，或在主機上用 CLI 處理。"
+        "請切成較短的檔案分次上傳，或在主機上用 CLI 處理。"
     )
 
 
@@ -1253,12 +1253,12 @@ def test_remote_engine_shows_each_new_stage_once(monkeypatch):
     message = _run_audio(monkeypatch, _RemoteModel(), fake_transcribe)
 
     edits = message.sent[0].edits
-    separation = [e for e in edits if "⏳ 人聲分離" in e]
-    window = [e for e in edits if "⏳ 語音辨識" in e]
+    separation = [e for e in edits if "→ 人聲分離" in e]
+    window = [e for e in edits if "→ 語音辨識" in e]
     assert len(separation) == 1 and len(window) == 1
-    assert separation[0].startswith("🎙️ <b>轉錄中</b>　a.m4a")
-    assert window[0].startswith("🎙️ <b>轉錄中</b>　a.m4a")
-    assert "✅ 人聲分離" in window[0] and "1／2" in window[0]
+    assert separation[0].startswith("<b>轉錄中</b>　a.m4a")
+    assert window[0].startswith("<b>轉錄中</b>　a.m4a")
+    assert "✓ 人聲分離" in window[0] and "1／2" in window[0]
 
 
 def test_progress_callback_accepts_the_clients_run_keyword(monkeypatch):
@@ -1273,8 +1273,8 @@ def test_progress_callback_accepts_the_clients_run_keyword(monkeypatch):
     message = _run_audio(monkeypatch, _RemoteModel(), fake_transcribe)
 
     edits = message.sent[0].edits
-    assert any("⏳ 人聲分離" in e for e in edits)
-    assert any("✅ 人聲分離" in e and "⏳ 語音辨識" in e for e in edits)
+    assert any("→ 人聲分離" in e for e in edits)
+    assert any("✓ 人聲分離" in e and "→ 語音辨識" in e for e in edits)
 
 
 def test_remote_engine_shows_a_repeated_stage_again_after_a_new_run(monkeypatch):
@@ -1288,7 +1288,7 @@ def test_remote_engine_shows_a_repeated_stage_again_after_a_new_run(monkeypatch)
     message = _run_audio(monkeypatch, _RemoteModel(), fake_transcribe)
 
     # Once for r1 (its repeat is dropped) and once more for r2's first stage
-    assert len([e for e in message.sent[0].edits if "⏳ 人聲分離" in e]) == 2
+    assert len([e for e in message.sent[0].edits if "→ 人聲分離" in e]) == 2
 
 
 def _steps_after_polls(monkeypatch, polls):
@@ -1339,8 +1339,8 @@ def test_rerun_after_a_crash_during_conversion_times_the_new_conversion(monkeypa
         (130, _item("r2", "人聲分離")),
         (140, _item("r2", "語音辨識 第 1／9 段")),
     ])
-    assert "✅ 轉檔　0:30" in lines
-    assert "✅ 人聲分離　0:10" in lines
+    assert "✓ 轉檔　0:30" in lines
+    assert "✓ 人聲分離　0:10" in lines
 
 
 def test_rerun_whose_conversion_was_missed_drops_the_old_times(monkeypatch):
@@ -1351,8 +1351,8 @@ def test_rerun_whose_conversion_was_missed_drops_the_old_times(monkeypatch):
         (130, _item("r2", "人聲分離")),
         (140, _item("r2", "語音辨識 第 1／9 段")),
     ])
-    assert "✅ 轉檔" in lines  # nothing from the first run's 轉檔
-    assert "✅ 人聲分離　0:10" in lines
+    assert "✓ 轉檔" in lines  # nothing from the first run's 轉檔
+    assert "✓ 人聲分離　0:10" in lines
 
 
 def test_rerun_after_the_first_run_missed_conversion(monkeypatch):
@@ -1366,8 +1366,8 @@ def test_rerun_after_the_first_run_missed_conversion(monkeypatch):
         (140, _item("r2", "語音辨識")),
     ])
     assert lines[-5:] == [
-        "✅ 上傳 5.00 MB　0:01", "✅ 啟動 GPU　0:11", "✅ 轉檔　0:30", "✅ 人聲分離　0:10",
-        "⏳ 語音辨識",
+        "✓ 上傳 5.00 MB　0:01", "✓ 啟動 GPU　0:11", "✓ 轉檔　0:30", "✓ 人聲分離　0:10",
+        "→ 語音辨識",
     ]
 
 
@@ -1388,7 +1388,7 @@ class _GatedMessage:
 def test_end_message_waits_for_in_flight_stage_edit_and_blocks_later_ones():
     async def scenario():
         gate = asyncio.Event()
-        message = _GatedMessage(gate, "⏳ 人聲分離")
+        message = _GatedMessage(gate, "→ 人聲分離")
         status = tb._TranscriptionStatus(message, "a.m4a")
         await status.begin(enable_vocal_separation=True)
 
@@ -1446,7 +1446,7 @@ class _FlakyStageMessage(_FakeSentMessage):
     """Processing-message stand-in: stage edits always fail (a transient Telegram error); other edits work."""
 
     async def edit_text(self, text):
-        if "⏳ 人聲分離" in text:
+        if "→ 人聲分離" in text:
             raise RuntimeError("telegram 429")
         return await super().edit_text(text)
 
@@ -1489,7 +1489,7 @@ def test_engine_display_name_and_completion_tag(monkeypatch, engine):
     )
 
     done = message.sent[0].edits[-1]
-    assert "🤖 模型：MOSS" in done and "local.m4a" in done  # the user's file name stays as it is
+    assert "模型：MOSS" in done and "local.m4a" in done  # the user's file name stays as it is
     fixed_text = done.replace("local.m4a", "")
     assert not any(term in fixed_text for term in ("Modal", "雲端", "local"))
 
@@ -1703,11 +1703,11 @@ def test_cmd_status_shows_remote_gpu_snapshot_with_age(monkeypatch):
     )
     text = _status_reply(monkeypatch, _GpuStatusModel(status))
 
-    assert text.splitlines()[:3] == ["📊 <b>目前狀態</b>", "", "🤖 模型：MOSS"]
-    assert "🖥️ GPU：NVIDIA L40S（12 秒前更新）" in text
+    assert text.splitlines()[:3] == ["<b>目前狀態</b>", "", "模型：MOSS"]
+    assert "GPU：NVIDIA L40S（12 秒前更新）" in text
     assert "2.0 / 45.0 GB" in text and "37%" in text and "41°C" in text
     # The RAM also belongs to the machine running this audio (16 GB container), not the bot host
-    assert text.splitlines()[-1] == "💾 RAM：6.0 / 16.0 GB（38%）"
+    assert text.splitlines()[-1] == "RAM：6.0 / 16.0 GB（38%）"
     assert "本機" not in text
     assert "雲端" not in text and "Modal" not in text and "視窗" not in text
 
@@ -1718,16 +1718,16 @@ def test_cmd_status_remote_snapshot_without_ram_has_no_ram_line(monkeypatch):
     status = RemoteGpuStatus("snapshot", csv_row="NVIDIA L40S, 2048, 46068, 37, 41", age_sec=3)
     text = _status_reply(monkeypatch, _GpuStatusModel(status))
 
-    assert "🖥️ GPU：NVIDIA L40S（3 秒前更新）" in text.splitlines()
-    assert "💾" not in text
+    assert "GPU：NVIDIA L40S（3 秒前更新）" in text.splitlines()
+    assert "\nRAM：" not in text
 
 
 @pytest.mark.parametrize(
     "kind, containers, expected",
     [
-        ("starting", None, "🖥️ GPU：啟動中"),
-        ("idle", 1, "🖥️ GPU：閒置中（滿 2 分鐘自動關機）"),
-        ("idle", 0, "🖥️ GPU：未開機（不計費）"),
+        ("starting", None, "GPU：啟動中"),
+        ("idle", 1, "GPU：閒置中（滿 2 分鐘自動關機）"),
+        ("idle", 0, "GPU：未開機（不計費）"),
     ],
 )
 def test_cmd_status_remote_gpu_fixed_texts(monkeypatch, kind, containers, expected):
@@ -1736,14 +1736,14 @@ def test_cmd_status_remote_gpu_fixed_texts(monkeypatch, kind, containers, expect
     text = _status_reply(monkeypatch, _GpuStatusModel(RemoteGpuStatus(kind, containers=containers)))
 
     assert expected in text.splitlines()
-    assert "💾" not in text  # no computer is running this audio, so there is no RAM to show
+    assert "\nRAM：" not in text  # no computer is running this audio, so there is no RAM to show
 
 
 def test_cmd_status_remote_gpu_query_failure_still_replies(monkeypatch):
     text = _status_reply(monkeypatch, _GpuStatusModel(error=ConnectionError("down")))
 
-    assert "🖥️ GPU：狀態查詢失敗（ConnectionError）" in text
-    assert "💾" not in text
+    assert "GPU：狀態查詢失敗（ConnectionError）" in text
+    assert "\nRAM：" not in text
 
 
 def test_cmd_status_preparing_with_no_other_files_has_no_step_line(monkeypatch):
@@ -1751,8 +1751,8 @@ def test_cmd_status_preparing_with_no_other_files_has_no_step_line(monkeypatch):
 
     text = _status_reply(monkeypatch, _GpuStatusModel(RemoteGpuStatus("starting")), queue=["voice.ogg"])
 
-    assert "🟡 準備中：voice.ogg" in text and "📚 排隊：沒有其他檔案" in text
-    assert "⏳ 步驟：" not in text
+    assert "準備中：voice.ogg" in text and "排隊：沒有其他檔案" in text
+    assert "步驟：" not in text
 
 
 # --- Local engine: /status shows this machine ---
@@ -1785,15 +1785,15 @@ def test_cmd_status_local_idle_shows_this_machines_gpu_and_ram(monkeypatch):
     text = _status_reply(monkeypatch, object(), engine="local")
 
     assert text.splitlines() == [
-        "📊 <b>目前狀態</b>",
+        "<b>目前狀態</b>",
         "",
-        "🤖 模型：MOSS",
-        "🟢 閒置中",
+        "模型：MOSS",
+        "閒置中",
         "",
-        "🖥️ GPU：NVIDIA GeForce RTX 4060",
-        "📈 VRAM：2.1 / 8.0 GB（26%）",
-        "⚙️ 使用率：3%｜🌡️ 溫度：45°C",
-        "💾 RAM：3.0 / 7.0 GB（43%）",
+        "GPU：NVIDIA GeForce RTX 4060",
+        "VRAM：2.1 / 8.0 GB（26%）",
+        "使用率：3%｜溫度：45°C",
+        "RAM：3.0 / 7.0 GB（43%）",
     ]
     for term in ("秒前更新", "啟動中", "自動關機", "未開機", "不計費", "Modal", "雲端", "視窗", "local"):
         assert term not in text
@@ -1812,10 +1812,10 @@ def test_cmd_status_local_while_transcribing_lists_every_card(monkeypatch):
     text = _status_reply(monkeypatch, _Model(), engine="local", queue=["a.ogg"], active="a.ogg")
 
     lines = text.splitlines()
-    assert "🔴 轉錄中：a.ogg" in lines
-    gpu_block = lines[lines.index("🖥️ GPU：NVIDIA GeForce RTX 4060"):]
-    assert gpu_block[3] == "🖥️ GPU：NVIDIA GeForce RTX 3060"
-    assert gpu_block[6:] == ["💾 RAM：3.0 / 7.0 GB（43%）"]
+    assert "轉錄中：a.ogg" in lines
+    gpu_block = lines[lines.index("GPU：NVIDIA GeForce RTX 4060"):]
+    assert gpu_block[3] == "GPU：NVIDIA GeForce RTX 3060"
+    assert gpu_block[6:] == ["RAM：3.0 / 7.0 GB（43%）"]
     assert remote_queries == []
 
 
@@ -1825,8 +1825,8 @@ def test_cmd_status_local_gpu_query_failure_still_replies_with_ram(monkeypatch):
     text = _status_reply(monkeypatch, object(), engine="local")
 
     assert text.splitlines()[-2:] == [
-        "🖥️ GPU：狀態查詢失敗（FileNotFoundError）",
-        "💾 RAM：3.0 / 7.0 GB（43%）",
+        "GPU：狀態查詢失敗（FileNotFoundError）",
+        "RAM：3.0 / 7.0 GB（43%）",
     ]
 
 
@@ -1835,8 +1835,8 @@ def test_cmd_status_local_ram_read_failure_leaves_out_the_ram_line(monkeypatch):
 
     text = _status_reply(monkeypatch, object(), engine="local")
 
-    assert "🖥️ GPU：NVIDIA GeForce RTX 4060" in text.splitlines()
-    assert "💾" not in text
+    assert "GPU：NVIDIA GeForce RTX 4060" in text.splitlines()
+    assert "\nRAM：" not in text
 
 
 def test_local_engine_progress_message_has_no_upload_or_gpu_start(monkeypatch):
@@ -1853,10 +1853,10 @@ def test_local_engine_progress_message_has_no_upload_or_gpu_start(monkeypatch):
     )
 
     edits = message.sent[0].edits
-    progress = [e for e in edits if e.startswith("🎙️ <b>轉錄中</b>")]
+    progress = [e for e in edits if e.startswith("<b>轉錄中</b>")]
     assert len(progress) == 3  # the list laid out at the start, then one edit per stage
     assert not any("上傳" in e or "啟動 GPU" in e for e in edits)
-    assert progress[-1].splitlines()[-1] == "⏳ 語音辨識　▱▱▱ 1／3"
+    assert progress[-1].splitlines()[-1] == "→ 語音辨識　▱▱▱ 1／3"
 
 
 def test_cmd_status_idle_has_no_queue_or_step_line(monkeypatch):
@@ -1864,8 +1864,8 @@ def test_cmd_status_idle_has_no_queue_or_step_line(monkeypatch):
 
     text = _status_reply(monkeypatch, _GpuStatusModel(RemoteGpuStatus("idle", containers=0)))
 
-    assert "🟢 閒置中" in text
-    assert "📚 排隊" not in text and "⏳ 步驟：" not in text
+    assert "閒置中" in text
+    assert "排隊" not in text and "步驟：" not in text
 
 
 # --- telegram-ui-polish: layout and HTML ---
@@ -1925,14 +1925,14 @@ def test_completion_summary_and_caption(monkeypatch):
 
     assert message.sent[0].edits[-1] == (
         "✅ <b>轉錄完成</b>　a.m4a\n\n"
-        "🎧 音檔長度：1 小時 9 分\n"
-        "⏱️ 處理時間：7 分 43 秒\n"
-        "📝 字數：15,826 字\n"
-        "👥 語者：2 位\n"
-        "🌐 語言：繁體中文\n"
-        "🤖 模型：MOSS"
+        "音檔長度：1 小時 9 分\n"
+        "處理時間：7 分 43 秒\n"
+        "字數：15,826 字\n"
+        "語者：2 位\n"
+        "語言：繁體中文\n"
+        "模型：MOSS"
     )
-    assert message.captions == ["📄 逐字稿：a.m4a"]
+    assert message.captions == ["逐字稿：a.m4a"]
 
 
 def test_malicious_file_name_is_escaped_in_progress_completion_and_cancel(monkeypatch):
@@ -1952,7 +1952,7 @@ def test_malicious_file_name_is_escaped_in_progress_completion_and_cancel(monkey
         assert edits and all(evil not in e for e in edits)
         assert all("a&lt;b&gt;&amp;c.m4a" in e for e in edits[-2:])
         if ending == "result":
-            assert message.captions == ["📄 逐字稿：a&lt;b&gt;&amp;c.m4a"]
+            assert message.captions == ["逐字稿：a&lt;b&gt;&amp;c.m4a"]
 
 
 def test_stop_result_escapes_file_name(monkeypatch):
@@ -1965,7 +1965,7 @@ def test_stop_result_escapes_file_name(monkeypatch):
     asyncio.run(tb.handle_stop_callback(update, _fake_context()))
 
     assert update.callback_query.edits[-1] == (
-        "⏹️ 已送出停止：a&lt;b&gt;&amp;c.m4a\n轉錄中的檔案會在幾秒內停止。"
+        "已送出停止：a&lt;b&gt;&amp;c.m4a\n轉錄中的檔案會在幾秒內停止。"
     )
 
 
@@ -1976,27 +1976,27 @@ def test_start_help_and_command_menu_texts(monkeypatch):
     asyncio.run(tb.cmd_help(help_, _fake_context()))
 
     assert start.message.replies == [
-        "👋 <b>嗨，我是語音轉文字機器人</b>\n\n"
+        "<b>嗨，我是語音轉文字機器人</b>\n\n"
         "傳語音訊息、音檔或影片給我，我會把逐字稿整理成 .txt 傳回來。\n\n"
-        "✨ <b>我會幫你</b>\n"
+        "<b>我會幫你</b>\n"
         "• 標註每一段的時間\n"
         "• 分出不同的說話者\n"
         "• 輸出繁體中文\n\n"
-        "📋 <b>指令</b>\n"
+        "<b>指令</b>\n"
         "/status　目前狀態\n"
         "/stop　停止轉錄\n"
         "/help　使用說明"
     ]
     assert help_.message.replies == [
-        "📖 <b>使用說明</b>\n\n"
+        "<b>使用說明</b>\n\n"
         "<b>怎麼傳</b>\n"
-        "1️⃣ 按住 🎤 錄音，放開就送出\n"
-        "2️⃣ 或用 📎 上傳音檔或影片（m4a、mp3、wav、ogg、mov、mp4…）\n"
-        "3️⃣ 等處理完成，我會傳回逐字稿 .txt\n\n"
+        "1. 按住麥克風錄音，放開就送出\n"
+        "2. 或用迴紋針上傳音檔或影片（m4a、mp3、wav、ogg、mov、mp4…）\n"
+        "3. 等處理完成，我會傳回逐字稿 .txt\n\n"
         "<b>指令</b>\n"
         "/status　目前檔案、排隊件數與 GPU 狀態\n"
         "/stop　選擇要停止的檔案；/stop all 全部停止\n\n"
-        "💡 逐字稿會附上音檔長度、處理時間與語言。"
+        "逐字稿會附上音檔長度、處理時間與語言。"
     ]
     assert tb.BOT_COMMANDS == [
         ("start", "開始使用"),
@@ -2034,15 +2034,15 @@ def test_cmd_status_full_layout_with_current_step(monkeypatch):
     asyncio.run(tb.cmd_status(update, None))
 
     assert update.message.replies[-1] == (
-        "📊 <b>目前狀態</b>\n\n"
-        "🤖 模型：MOSS\n"
-        "🔴 轉錄中：voice.ogg\n"
-        "⏳ 步驟：語音辨識 3／8\n"
-        "📚 排隊：2 件\n\n"
-        "🖥️ GPU：NVIDIA L40S（12 秒前更新）\n"
-        "📈 VRAM：18.2 / 45.0 GB（40%）\n"
-        "⚙️ 使用率：87%｜🌡️ 溫度：41°C\n"
-        "💾 RAM：6.0 / 16.0 GB（38%）"
+        "<b>目前狀態</b>\n\n"
+        "模型：MOSS\n"
+        "轉錄中：voice.ogg\n"
+        "步驟：語音辨識 3／8\n"
+        "排隊：2 件\n\n"
+        "GPU：NVIDIA L40S（12 秒前更新）\n"
+        "VRAM：18.2 / 45.0 GB（40%）\n"
+        "使用率：87%｜溫度：41°C\n"
+        "RAM：6.0 / 16.0 GB（38%）"
     )
 
 
@@ -2076,13 +2076,13 @@ def _status_in_slot(monkeypatch, stages=(), name="voice.ogg", waiting=()):
 
 def test_cmd_status_before_any_stage_shows_preparing_step(monkeypatch):
     lines = _status_in_slot(monkeypatch)
-    assert lines[2:5] == ["🔴 轉錄中：voice.ogg", "⏳ 步驟：準備中", "📚 排隊：沒有其他檔案"]
+    assert lines[2:5] == ["轉錄中：voice.ogg", "步驟：準備中", "排隊：沒有其他檔案"]
 
 
 def test_cmd_status_preparing_step_in_the_slot_is_not_a_queued_file(monkeypatch):
     text = "\n".join(_status_in_slot(monkeypatch, name="a.ogg", waiting=("b.ogg",)))
-    assert "🔴 轉錄中：a.ogg" in text and "⏳ 步驟：準備中" in text and "📚 排隊：1 件" in text
-    assert "🟡 準備中" not in text
+    assert "轉錄中：a.ogg" in text and "步驟：準備中" in text and "排隊：1 件" in text
+    assert "準備中：a.ogg" not in text
 
 
 def test_cmd_status_step_line_for_each_step(monkeypatch):
@@ -2090,16 +2090,16 @@ def test_cmd_status_step_line_for_each_step(monkeypatch):
     steps = ["上傳 12.34 MB", "啟動 GPU", "轉檔", "人聲分離", "語音辨識", "語音辨識 3／8"]
     for count, step in enumerate(steps, start=1):
         lines = _status_in_slot(monkeypatch, stages[:count])
-        assert lines[2:4] == ["🔴 轉錄中：voice.ogg", f"⏳ 步驟：{step}"]
+        assert lines[2:4] == ["轉錄中：voice.ogg", f"步驟：{step}"]
 
 
 def test_cmd_status_voice_message_upload_size(monkeypatch):
-    assert _status_in_slot(monkeypatch, ["上傳中（38 KB）"])[3] == "⏳ 步驟：上傳 38 KB"
+    assert _status_in_slot(monkeypatch, ["上傳中（38 KB）"])[3] == "步驟：上傳 38 KB"
 
 
 def test_cmd_status_keeps_the_last_step_between_steps(monkeypatch):
     lines = _status_in_slot(monkeypatch, ["轉檔"])
-    assert lines[3] == "⏳ 步驟：轉檔"
+    assert lines[3] == "步驟：轉檔"
     assert not any("完成" in line or "等待中" in line for line in lines)
 
 
@@ -2143,9 +2143,9 @@ def test_cmd_status_switch_during_gpu_query_keeps_the_queried_file(monkeypatch):
     asyncio.run(scenario())
 
     text = update.message.replies[-1]
-    assert "🔴 轉錄中：a.ogg" in text.splitlines()
+    assert "轉錄中：a.ogg" in text.splitlines()
     assert "b.ogg" not in text
-    assert "🖥️ GPU：NVIDIA L40S（12 秒前更新）" in text
+    assert "GPU：NVIDIA L40S（12 秒前更新）" in text
 
 
 def test_stop_menu_title(monkeypatch):
@@ -2156,7 +2156,7 @@ def test_stop_menu_title(monkeypatch):
     update = _fake_update()
     asyncio.run(tb.cmd_stop(update, _fake_context([])))
 
-    assert update.message.replies[0] == "⏹️ <b>要停止哪一個？</b>"
+    assert update.message.replies[0] == "<b>要停止哪一個？</b>"
 
 
 def test_rejections_before_download(monkeypatch):
@@ -2167,12 +2167,12 @@ def test_rejections_before_download(monkeypatch):
     lines = big.message.replies[0].splitlines()
     assert lines[0] == "⚠️ <b>檔案太大</b>（約 2100 MB）"
     assert lines[1] == "超過目前 2000 MB 的下載上限。"
-    assert lines[-1].startswith("💡") and "CLI" in lines[-1]
+    assert "CLI" in lines[-1]
 
     monkeypatch.setattr(tb, "_config", None)
     not_ready = _fake_update()
     asyncio.run(tb._process_audio(not_ready, SimpleNamespace(), "f", "a.m4a", 5))
-    assert not_ready.message.replies == ["⏳ 系統還在啟動，請稍後再試。"]
+    assert not_ready.message.replies == ["系統還在啟動，請稍後再試。"]
 
 
 def test_unsupported_and_unknown_documents(monkeypatch):
@@ -2197,7 +2197,7 @@ def test_unauthorized_popup_is_plain_text(monkeypatch):
     update = _fake_callback_update(f"stop:{tb._STOP_MENU_NONCE}:1", user_id=999)
     asyncio.run(tb.handle_stop_callback(update, _fake_context()))
 
-    assert update.callback_query.answers[0] == ("🚫 你沒有使用這個 Bot 的權限。", True)
+    assert update.callback_query.answers[0] == ("你沒有使用這個 Bot 的權限。", True)
 
 
 def test_stage_time_is_taken_before_waiting_for_the_previous_edit(monkeypatch):
@@ -2207,7 +2207,7 @@ def test_stage_time_is_taken_before_waiting_for_the_previous_edit(monkeypatch):
 
     async def scenario():
         gate = asyncio.Event()
-        message = _GatedMessage(gate, "⏳ 上傳")
+        message = _GatedMessage(gate, "→ 上傳")
         status = tb._TranscriptionStatus(message, "a.m4a")
         await status.begin(enable_vocal_separation=False)
         first = asyncio.create_task(status.stage("上傳中（1 MB）"))
@@ -2220,7 +2220,7 @@ def test_stage_time_is_taken_before_waiting_for_the_previous_edit(monkeypatch):
         await asyncio.gather(first, second)
         return message.edits[-1]
 
-    assert "✅ 上傳 1 MB　0:00" in asyncio.run(scenario()).splitlines()
+    assert "✓ 上傳 1 MB　0:00" in asyncio.run(scenario()).splitlines()
 
 
 def test_stage_time_is_taken_when_the_progress_callback_is_called(monkeypatch):
@@ -2240,7 +2240,7 @@ def test_stage_time_is_taken_when_the_progress_callback_is_called(monkeypatch):
         await asyncio.wrap_future(pending)
         return message.edits[-1]
 
-    assert "✅ 轉檔　0:04" in asyncio.run(scenario()).splitlines()
+    assert "✓ 轉檔　0:04" in asyncio.run(scenario()).splitlines()
 
 
 def test_html_validator_rejects_stray_brackets():
@@ -2474,7 +2474,7 @@ def test_video_cancelled_during_download_removes_the_track(monkeypatch, tmp_path
     message = _run_local_video(
         monkeypatch, tmp_path, lambda *a, **k: pytest.fail("must not transcribe"), probe=False,
     )
-    assert message.sent[0].edits[-1] == "⏹️ <b>已取消</b>　IMG_9269.mov"
+    assert message.sent[0].edits[-1] == "<b>已取消</b>　IMG_9269.mov"
     assert not (tmp_path / "asr_track_x").exists()
 
 
@@ -2969,7 +2969,7 @@ def test_stopped_job_with_unreadable_audio_ends_as_cancelled(monkeypatch, bot_lo
     message = _run_audio(monkeypatch, _RemoteModel(), stop_then_fail)
 
     edits = message.sent[0].edits
-    assert edits[-1] == "⏹️ <b>已取消</b>　a.m4a"
+    assert edits[-1] == "<b>已取消</b>　a.m4a"
     assert not any("音檔有損壞" in e or "轉錄失敗" in e for e in edits)
     assert message.documents == []
     assert not tb._transcription_queue
@@ -3047,7 +3047,7 @@ def test_summary_names_the_damaged_spans_and_the_transcript_marks_them(monkeypat
         "", "⚠️ 這個音檔有損壞，00:31～00:37 的聲音讀不到，逐字稿可能缺這一段。",
     ]
     assert "可能有損壞" not in summary
-    assert "📝 字數：2 字" in summary and "👥 語者：1 位" in summary
+    assert "字數：2 字" in summary and "語者：1 位" in summary
     assert message.contents == [marked + "\n"]
     assert message.documents == ["a_逐字稿.txt"]
 

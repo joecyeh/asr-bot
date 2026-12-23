@@ -267,8 +267,8 @@ docker compose up -d telegram-bot-api
   附段數：
 
   ```text
-  🔴 轉錄中：voice.ogg
-  ⏳ 步驟：語音辨識 3／8
+  轉錄中：voice.ogg
+  步驟：語音辨識 3／8
   ```
 
   下方的 GPU 區塊顯示 GPU 型號、VRAM、使用率與溫度，以及容器的 RAM（已用量對配置的 16 GB；

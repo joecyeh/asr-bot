@@ -368,8 +368,8 @@ above run there.
   the upload with its size, then each step, with recognition's part count:
 
   ```text
-  🔴 轉錄中：voice.ogg
-  ⏳ 步驟：語音辨識 3／8
+  轉錄中：voice.ogg
+  步驟：語音辨識 3／8
   ```
 
   The GPU block below shows the GPU model, VRAM, utilisation and temperature

@@ -19,7 +19,7 @@ def test_format_gpu_rows_formats_each_row():
     text = gpu_status.format_gpu_rows(
         "NVIDIA L40S, 2048, 46068, 37, 41\nNVIDIA A10, 1024, 23028, 5, 30\n"
     )
-    assert text.count("🖥️ GPU：") == 2
+    assert text.count("GPU：") == 2
     assert "NVIDIA A10" in text
 
 
@@ -27,7 +27,7 @@ def test_format_gpu_rows_appends_suffix_to_name_line():
     text = gpu_status.format_gpu_rows(
         "NVIDIA L40S, 2048, 46068, 37, 41", name_suffix="（12 秒前更新）"
     )
-    assert text.splitlines()[0] == "🖥️ GPU：NVIDIA L40S（12 秒前更新）"
+    assert text.splitlines()[0] == "GPU：NVIDIA L40S（12 秒前更新）"
 
 
 def test_query_nvidia_smi_returns_raw_csv(monkeypatch):
@@ -65,4 +65,4 @@ def test_read_meminfo_uses_available_not_free(tmp_path):
 
 
 def test_format_ram_line():
-    assert gpu_status.format_ram_line(6144, 16384) == "💾 RAM：6.0 / 16.0 GB（38%）"
+    assert gpu_status.format_ram_line(6144, 16384) == "RAM：6.0 / 16.0 GB（38%）"
