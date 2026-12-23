@@ -128,3 +128,9 @@ def test_extract_segment_copies_exactly_the_padded_range(tmp_path):
     assert (info.samplerate, info.channels, info.subtype) == (sr, 2, "PCM_16")
     start, end = int(0.75 * sr), int(2.5 * sr)
     assert np.array_equal(segment, source[start:end])
+
+
+def test_installed_torch_can_load_the_silero_model():
+    """silero-vad loads its model with torch.jit.load, which torch 2.16.0 removed; the
+    other tests replace load_silero_vad, so they pass without it"""
+    assert hasattr(torch.jit, "load")

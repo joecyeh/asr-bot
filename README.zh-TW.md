@@ -108,7 +108,7 @@ curl -LsSf https://astral.sh/uv/0.14.0/install.sh | sh
 ```bash
 uv venv --python 3.13.18 .venv
 uv pip install --python .venv/bin/python \
-    torch==2.6.0 torchaudio==2.6.0 \
+    torch==2.15.0 torchaudio==2.11.1 \
     --index-url https://download.pytorch.org/whl/cpu
 uv pip install --python .venv/bin/python -r requirements.txt
 ```
@@ -131,8 +131,8 @@ Modal 1.7 起不再用 2024.10 或更早的 Image Builder 版本建映像；本�
 部署前先確認目標環境的建置版本：看 `.venv/bin/modal environment list --json` 裡的 `image_builder_version`；
 是 `null` 時沿用工作區的預設，用 `.venv/bin/modal workspace settings list` 看。
 
-映像裡的三個環境都用 Python 3.13.18：主環境（torch 2.6.0、Silero VAD 6.2.1）、MOSS 環境
-（torch 2.8.0、transformers 5.16.1、預編譯的 flash-attn 2.8.3.post1）與 Demucs 環境（torch 2.8.0、
+映像裡的三個環境都用 Python 3.13.18：主環境（torch 2.15.0、Silero VAD 6.3）、MOSS 環境
+（torch 2.8.0、transformers 5.16.1、預編譯的 flash-attn 2.8.3.post1）與 Demucs 環境（torch 2.16.0、
 Demucs 4.1.0）。轉檔用 FFmpeg 9.1 的靜態建置（FFmpeg-Builds）；映像不裝 apt 的 FFmpeg，WAV 的讀寫用
 soundfile。
 
