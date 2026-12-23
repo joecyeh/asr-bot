@@ -66,6 +66,13 @@ ARGS = parse_args()
 # (torch ≥ 2.4). A PYTORCH_CUDA_ALLOC_CONF the user set is respected
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
+# The weights, the processor and the model's own code all load from --model-dir, so
+# nothing here needs the Hub. Offline mode turns any Hub request into an error instead
+# of a download: transformers can fetch and run Hub code by default (from 5.25 on, a
+# flash-attn replacement kernel that use_kernels does not cover), and an upgrade can
+# add another such path without any error. Set before huggingface_hub is imported
+os.environ["HF_HUB_OFFLINE"] = "1"
+
 import numpy as np  # noqa: E402
 import soundfile as sf  # noqa: E402
 import torch  # noqa: E402
@@ -178,6 +185,12 @@ def _load_model() -> None:
         trust_remote_code=True,
         dtype=dtype,
         attn_implementation=attn,
+        # From transformers 5.25 on, loading fetches kernel code from the Hub (by a
+        # version number, not a commit) and swaps it into RMSNorm, RoPE and the
+        # activations unless told not to. Keep the torch layers, so the compiled decode
+        # step stays the one that was measured; what blocks Hub downloads is
+        # HF_HUB_OFFLINE, set above
+        use_kernels=False,
     )
     MODEL = model.to(device).eval()
     PROCESSOR = AutoProcessor.from_pretrained(ARGS.model_dir, trust_remote_code=True)

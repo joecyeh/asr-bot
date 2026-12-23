@@ -48,6 +48,8 @@ def server(tmp_path, monkeypatch):
     monkeypatch.setattr(
         sys, "argv", ["moss_server.py", "--model-dir", str(tmp_path), "--attn", "auto"],
     )
+    # The server sets this on import; registered here so it is undone after the test
+    monkeypatch.setenv("HF_HUB_OFFLINE", "0")
     spec = importlib.util.spec_from_file_location("moss_server_under_test", _SERVER)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -144,6 +146,37 @@ def test_resolve_attn(server, monkeypatch):
     # FA2 supports only CUDA: on CPU even an explicit choice falls back to sdpa
     assert server.resolve_attn("flash_attention_2", use_gpu=False) == "sdpa"
     assert server.resolve_attn("sdpa", use_gpu=True) == "sdpa"
+
+
+def test_model_loads_without_hub_kernels(server, monkeypatch):
+    """The model keeps its torch layers: from transformers 5.25 on, loading swaps in kernel code fetched from the Hub unless told not to."""
+    seen = {}
+
+    class _Loaded:
+        def to(self, device):
+            return self
+
+        def eval(self):
+            return self
+
+    class _AutoModel:
+        @staticmethod
+        def from_pretrained(model_dir, **kwargs):
+            seen.update(kwargs)
+            return _Loaded()
+
+    class _AutoProcessor:
+        @staticmethod
+        def from_pretrained(model_dir, **kwargs):
+            return object()
+
+    monkeypatch.setattr(server, "AutoModelForCausalLM", _AutoModel)
+    monkeypatch.setattr(server, "AutoProcessor", _AutoProcessor)
+    monkeypatch.setattr(server.torch.cuda, "is_available", lambda: False)
+
+    server._load_model()
+
+    assert seen["use_kernels"] is False
 
 
 def test_decode_flag_defaults_to_fast(server):

@@ -53,9 +53,9 @@ MAIN_ENV_PACKAGES = [
 # falls back to hf (twice as slow). uv checks the downloaded wheel against the
 # #sha256= fragment and fails the build when they differ
 FLASH_ATTN_WHEEL = (
-    "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3.post1/"
-    "flash_attn-2.8.3.post1%2Bcu12torch2.8cxx11abiTRUE-cp313-cp313-linux_x86_64.whl"
-    "#sha256=4e98777b43758707554bae4b29c611545a0456b64fe8b9dfe5ccc619e687a203"
+    "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3.post2/"
+    "flash_attn-2.8.3.post2%2Bcu12torch2.8cxx11abiTRUE-cp313-cp313-linux_x86_64.whl"
+    "#sha256=9d5bcc61b3251b0a9a9ccea6dc75fd002e0fcaaf2edc48df7d981bb114f5b4c7"
 )
 # Conversions run this static FFmpeg build, checked against the SHA-256 below. The
 # image has no apt ffmpeg: nothing in the container calls ffprobe, and WAV files are
@@ -90,10 +90,10 @@ image = (
         # MOSS sidecar environment, with a prebuilt flash-attn
         f"uv venv --python {PYTHON_VERSION} {REPO}/envs/venv_moss",
         f"uv pip install --python {MOSS_PY} torch==2.8.0 torchaudio==2.8.0 --index-url {TORCH_CU126}",
-        # A set of versions known to run together (transformers 5.16.1 needs
-        # safetensors>=0.8)
-        f"uv pip install --python {MOSS_PY} transformers==5.16.1 safetensors==0.8.0 "
-        "tokenizers==0.23.1 huggingface-hub==1.29.0 numpy==2.5.2 soundfile==0.14.0 "
+        # transformers 5.27.1 needs safetensors>=0.8, tokenizers<0.24 and
+        # huggingface-hub>=2.4
+        f"uv pip install --python {MOSS_PY} transformers==5.27.1 safetensors==0.8.0 "
+        "tokenizers==0.23.3 huggingface-hub==2.8.0 numpy==2.5.5 soundfile==0.14.0 "
         "'certifi>=2026.10.19'",
         # Quoted: the URL carries a #sha256= fragment
         f"uv pip install --python {MOSS_PY} '{FLASH_ATTN_WHEEL}'",
