@@ -488,7 +488,7 @@ def separate_vocals(
 
     Args:
         hq_wav_path: 44.1kHz stereo high-quality WAV (from convert_to_wav_hq).
-        tool_python: Python interpreter of venv_diar (with demucs and torch cu126).
+        tool_python: Python interpreter of venv_diar (with demucs and torch cu132).
         model: Demucs model (default: the vocals specialist of htdemucs_ft).
         mix_ratio: Vocals mix ratio (asr_input = ratio*vocals + (1-ratio)*original).
 

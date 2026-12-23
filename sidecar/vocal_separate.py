@@ -1,7 +1,7 @@
 """
 Vocal separation runner (Demucs htdemucs_ft vocals specialist).
 
-Runs as a subprocess in venv_diar (torch 2.8.0 cu126). Current design:
+Runs as a subprocess in venv_diar (torch 2.16.0 cu132). Current design:
 - Model: the vocals specialist of htdemucs_ft (signature 04573f0d), avoiding 4x the
   cost of the full bag
 - Input: 44.1kHz stereo high-quality WAV (not downsampled to 16k mono first: that

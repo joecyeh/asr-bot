@@ -29,15 +29,19 @@ REPO = "/root/asr_bot"
 MOSS_PY = f"{REPO}/envs/venv_moss/bin/python"
 DIAR_PY = f"{REPO}/envs/venv_diar/bin/python"
 MOSS_WEIGHTS = f"{MODELS_MOUNT}/MOSS-Transcribe-Diarize"
+# The Demucs environment takes the current torch build. The main one stays on 2.15.0:
+# torch 2.16.0 removed torch.jit.load, which silero-vad 6.3 loads its model with. The
+# MOSS one stays on 2.8.0, the newest release that has a prebuilt flash-attn wheel
+TORCH_CU132 = "https://download.pytorch.org/whl/cu132"
 TORCH_CU126 = "https://download.pytorch.org/whl/cu126"
 # One Python version for the image's three environments, written out in full so a
 # rebuild does not pick up a newer patch release
 PYTHON_VERSION = "3.13.18"
 # The main environment's packages. Those that requirements.txt also lists carry the
 # same versions there (tests/test_dependency_pins.py compares the two)
-MAIN_ENV_TORCH = ["torch==2.6.0", "torchaudio==2.6.0"]
+MAIN_ENV_TORCH = ["torch==2.15.0", "torchaudio==2.11.1"]
 MAIN_ENV_PACKAGES = [
-    "silero-vad==6.2.1",
+    "silero-vad==6.3",
     "numpy==2.5.5",
     "soundfile==0.14.0",
     "opencc-python-reimplemented==0.1.7",
@@ -74,7 +78,7 @@ image = (
     # latest when unset); the uv installed below is a separate binary
     .uv_pip_install(
         *MAIN_ENV_TORCH,
-        index_url="https://download.pytorch.org/whl/cu124",
+        index_url=TORCH_CU132,
         uv_version="0.14.0",
     )
     .uv_pip_install(*MAIN_ENV_PACKAGES, uv_version="0.14.0")
@@ -95,10 +99,10 @@ image = (
         f"uv pip install --python {MOSS_PY} '{FLASH_ATTN_WHEEL}'",
         # Demucs environment: only what vocal separation needs
         f"uv venv --python {PYTHON_VERSION} {REPO}/envs/venv_diar",
-        f"uv pip install --python {DIAR_PY} torch==2.8.0 torchaudio==2.8.0 --index-url {TORCH_CU126}",
+        f"uv pip install --python {DIAR_PY} torch==2.16.0 torchaudio==2.11.1 --index-url {TORCH_CU132}",
         # demucs 4.1.0 imports numpy on Linux without declaring it as a dependency;
         # soundfile reads and writes the WAV files of sidecar/vocal_separate.py
-        f"uv pip install --python {DIAR_PY} demucs==4.1.0 numpy==2.4.6 soundfile==0.14.0 "
+        f"uv pip install --python {DIAR_PY} demucs==4.1.0 numpy==2.5.5 soundfile==0.14.0 "
         "'certifi>=2026.10.19'",
     )
     # Last in the chain so a new ffmpeg version rebuilds only these two layers

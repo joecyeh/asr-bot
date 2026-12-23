@@ -145,7 +145,7 @@ uv 0.14.0 or later, the first release that offers Python 3.13.18.
 ```bash
 uv venv --python 3.13.18 .venv
 uv pip install --python .venv/bin/python \
-    torch==2.6.0 torchaudio==2.6.0 \
+    torch==2.15.0 torchaudio==2.11.1 \
     --index-url https://download.pytorch.org/whl/cpu
 uv pip install --python .venv/bin/python -r requirements.txt
 ```
@@ -174,8 +174,8 @@ falls back to the workspace default, listed by
 `.venv/bin/modal workspace settings list`.
 
 The image runs Python 3.13.18 in all three of its environments: the main one
-(torch 2.6.0, Silero VAD 6.2.1), the MOSS one (torch 2.8.0, transformers
-5.16.1, prebuilt flash-attn 2.8.3.post1) and the Demucs one (torch 2.8.0,
+(torch 2.15.0, Silero VAD 6.3), the MOSS one (torch 2.8.0, transformers
+5.16.1, prebuilt flash-attn 2.8.3.post1) and the Demucs one (torch 2.16.0,
 Demucs 4.1.0). A static FFmpeg 9.1 build (FFmpeg-Builds) converts the audio;
 the image has no apt FFmpeg package, and WAV files are read and written with
 soundfile.
