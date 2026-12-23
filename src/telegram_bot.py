@@ -459,12 +459,12 @@ def _remote_gpu_status_text(query) -> str:
                 text += "\n" + format_ram_line(status.ram_used_mb, CONTAINER_MEMORY_MB)
             return text
     except Exception as e:
-        return f"🖥️ GPU：狀態查詢失敗（{escape(type(e).__name__)}）"
+        return f"GPU：狀態查詢失敗（{escape(type(e).__name__)}）"
     if status.kind == "starting":
-        return "🖥️ GPU：啟動中"
+        return "GPU：啟動中"
     if status.containers:
-        return f"🖥️ GPU：閒置中（滿 {SCALEDOWN_WINDOW_SEC // 60} 分鐘自動關機）"
-    return "🖥️ GPU：未開機（不計費）"
+        return f"GPU：閒置中（滿 {SCALEDOWN_WINDOW_SEC // 60} 分鐘自動關機）"
+    return "GPU：未開機（不計費）"
 
 
 _LOCAL_GPU_QUERY_TIMEOUT_SEC = 10
@@ -479,7 +479,7 @@ def _local_hardware_status_text() -> str:
     try:
         text = format_gpu_rows(query_nvidia_smi(timeout_sec=_LOCAL_GPU_QUERY_TIMEOUT_SEC))
     except Exception as e:
-        text = f"🖥️ GPU：狀態查詢失敗（{escape(type(e).__name__)}）"
+        text = f"GPU：狀態查詢失敗（{escape(type(e).__name__)}）"
     try:
         used_mb, total_mb = read_meminfo_mb()
     except Exception:

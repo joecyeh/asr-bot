@@ -710,7 +710,7 @@ def test_rerun_reports_keep_the_step_list_in_sync(modal_credentials, audio, monk
     )
 
     text = tt.render_progress("a.m4a", tt.progress_plan(True), events, None)
-    assert text.splitlines()[-3:] == ["⏳ 轉檔", "▫️ 人聲分離", "▫️ 語音辨識"]
+    assert text.splitlines()[-3:] == ["→ 轉檔", "· 人聲分離", "· 語音辨識"]
     assert "3／8" not in text
     assert tt.progress_step_label(events) == "轉檔"
 

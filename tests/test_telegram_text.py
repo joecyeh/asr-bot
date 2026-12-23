@@ -26,11 +26,11 @@ def test_format_step_time(sec, expected):
 
 
 def test_title_line_escapes_file_name():
-    assert tt.title_line("🎙️", "轉錄中", "a<b>&c.m4a") == "🎙️ <b>轉錄中</b>　a&lt;b&gt;&amp;c.m4a"
+    assert tt.title_line("轉錄中", "a<b>&c.m4a") == "<b>轉錄中</b>　a&lt;b&gt;&amp;c.m4a"
 
 
 def test_title_line_without_name_has_no_separator():
-    assert tt.title_line("📊", "目前狀態") == "📊 <b>目前狀態</b>"
+    assert tt.title_line("目前狀態") == "<b>目前狀態</b>"
 
 
 # --- Progress list ---
@@ -44,48 +44,48 @@ def _render(events, plan=None, duration=4158):
 
 def test_progress_full_list_up_to_vocal_separation():
     assert _render(_FULL_EVENTS) == (
-        "🎙️ <b>轉錄中</b>　voice.ogg\n"
-        "🎧 音檔長度：1 小時 9 分\n"
+        "<b>轉錄中</b>　voice.ogg\n"
+        "音檔長度：1 小時 9 分\n"
         "\n"
-        "✅ 上傳 12.34 MB　0:03\n"
-        "✅ 啟動 GPU　0:19\n"
-        "✅ 轉檔　0:04\n"
-        "⏳ 人聲分離\n"
-        "▫️ 語音辨識"
+        "✓ 上傳 12.34 MB　0:03\n"
+        "✓ 啟動 GPU　0:19\n"
+        "✓ 轉檔　0:04\n"
+        "→ 人聲分離\n"
+        "· 語音辨識"
     )
 
 
 def test_progress_bar_for_recognition_parts():
     text = _render(_FULL_EVENTS + [("語音辨識 第 3／8 段", 100)])
-    assert "✅ 人聲分離　1:14" in text.splitlines()
-    assert text.splitlines()[-1] == "⏳ 語音辨識　▰▰▱▱▱▱▱▱ 3／8"
+    assert "✓ 人聲分離　1:14" in text.splitlines()
+    assert text.splitlines()[-1] == "→ 語音辨識　▰▰▱▱▱▱▱▱ 3／8"
 
 
 def test_progress_bar_scales_to_ten_cells():
     text = _render([("語音辨識 第 11／20 段", 0)])
-    assert text.splitlines()[-1] == "⏳ 語音辨識　▰▰▰▰▰▱▱▱▱▱ 11／20"
+    assert text.splitlines()[-1] == "→ 語音辨識　▰▰▰▰▰▱▱▱▱▱ 11／20"
 
 
 def test_progress_unknown_stage_is_appended():
     lines = _render(_FULL_EVENTS[:3] + [("壓縮快取", 30)]).splitlines()
-    assert "⏳ 轉檔" in lines and "▫️ 語音辨識" in lines
-    assert lines[-1] == "⏳ 壓縮快取"
+    assert "→ 轉檔" in lines and "· 語音辨識" in lines
+    assert lines[-1] == "→ 壓縮快取"
 
 
 def test_progress_without_vocal_separation_or_duration():
     assert _render([("上傳中（5.00 MB）", 0)], plan=tt.progress_plan(False), duration=None) == (
-        "🎙️ <b>轉錄中</b>　voice.ogg\n"
+        "<b>轉錄中</b>　voice.ogg\n"
         "\n"
-        "⏳ 上傳 5.00 MB\n"
-        "▫️ 啟動 GPU\n"
-        "▫️ 轉檔\n"
-        "▫️ 語音辨識"
+        "→ 上傳 5.00 MB\n"
+        "· 啟動 GPU\n"
+        "· 轉檔\n"
+        "· 語音辨識"
     )
 
 
 def test_progress_skipped_steps_count_as_done_without_time():
     lines = _render([("上傳中（5.00 MB）", 0), ("人聲分離", 9)]).splitlines()
-    assert lines[-5:] == ["✅ 上傳 5.00 MB　0:09", "✅ 啟動 GPU", "✅ 轉檔", "⏳ 人聲分離", "▫️ 語音辨識"]
+    assert lines[-5:] == ["✓ 上傳 5.00 MB　0:09", "✓ 啟動 GPU", "✓ 轉檔", "→ 人聲分離", "· 語音辨識"]
 
 
 def test_local_engine_list_has_no_upload_or_gpu_start():
@@ -94,7 +94,7 @@ def test_local_engine_list_has_no_upload_or_gpu_start():
     )
 
     steps = text.split("\n\n", 1)[1].splitlines()
-    assert steps == ["✅ 轉檔　0:04", "⏳ 語音辨識　▱▱▱ 1／3"]
+    assert steps == ["✓ 轉檔　0:04", "→ 語音辨識　▱▱▱ 1／3"]
     assert "上傳" not in text and "啟動 GPU" not in text
 
 
@@ -116,47 +116,47 @@ def test_summary_full():
     assert text == (
         "✅ <b>轉錄完成</b>　voice.ogg\n"
         "\n"
-        "🎧 音檔長度：1 小時 9 分\n"
-        "⏱️ 處理時間：7 分 43 秒\n"
-        "📝 字數：15,826 字\n"
-        "👥 語者：2 位\n"
-        "🌐 語言：繁體中文\n"
-        "🤖 模型：moss"
+        "音檔長度：1 小時 9 分\n"
+        "處理時間：7 分 43 秒\n"
+        "字數：15,826 字\n"
+        "語者：2 位\n"
+        "語言：繁體中文\n"
+        "模型：moss"
     )
 
 
 def test_summary_missing_duration():
     text = tt.render_summary("a", None, 300, 1, 0, "", "moss")
-    assert "⏱️ 處理時間：5 分" in text.splitlines()
+    assert "處理時間：5 分" in text.splitlines()
     assert "音檔長度" not in text
 
 
 def test_summary_omits_missing_speakers_and_language():
     text = tt.render_summary("a", 60, 30, 10, 0, "", "moss")
-    assert "👥" not in text and "🌐" not in text
-    assert "🤖 模型：moss" in text
+    assert "語者" not in text and "語言" not in text
+    assert "模型：moss" in text
 
 
 # --- Other screens ---
 
 
 def test_receiving_and_queued():
-    assert tt.receiving("voice.ogg") == "📥 <b>接收中</b>　voice.ogg\n正在下載並檢查檔案…"
-    assert tt.queued("voice.ogg", 2) == "⏳ <b>排隊中</b>　voice.ogg\n前面還有 2 件，輪到時會自動開始。"
+    assert tt.receiving("voice.ogg") == "<b>接收中</b>　voice.ogg\n正在下載並檢查檔案…"
+    assert tt.queued("voice.ogg", 2) == "<b>排隊中</b>　voice.ogg\n前面還有 2 件，輪到時會自動開始。"
 
 
 def test_end_states():
-    assert tt.cancelled("voice.ogg") == "⏹️ <b>已取消</b>　voice.ogg"
+    assert tt.cancelled("voice.ogg") == "<b>已取消</b>　voice.ogg"
     assert tt.no_speech("voice.ogg") == (
-        "🔇 <b>沒有偵測到語音</b>　voice.ogg\n請確認錄音裡有人聲，或靠近麥克風再錄一次。"
+        "<b>沒有偵測到語音</b>　voice.ogg\n請確認錄音裡有人聲，或靠近麥克風再錄一次。"
     )
     assert tt.failed("voice.ogg") == (
         "❌ <b>轉錄失敗</b>　voice.ogg\n處理時發生錯誤，請稍後再傳一次。\n"
-        "💡 一直失敗的話，請確認檔案能正常播放。"
+        "一直失敗的話，請確認檔案能正常播放。"
     )
     assert tt.too_long("voice.ogg", 18120, 14400) == (
         "⚠️ <b>音檔太長</b>　voice.ogg\n長度 5 小時 2 分，上限 4 小時。\n"
-        "💡 請切成較短的檔案分次上傳，或在主機上用 CLI 處理。"
+        "請切成較短的檔案分次上傳，或在主機上用 CLI 處理。"
     )
 
 
@@ -164,28 +164,28 @@ def test_rejections_before_download():
     lines = tt.too_large(2100, 2000, "請改用 CLI 模式處理此檔案。").splitlines()
     assert lines[0] == "⚠️ <b>檔案太大</b>（約 2100 MB）"
     assert lines[1] == "超過目前 2000 MB 的下載上限。"
-    assert lines[-1] == "💡 請改用 CLI 模式處理此檔案。"
+    assert lines[-1] == "請改用 CLI 模式處理此檔案。"
     assert tt.UNSUPPORTED_FILE == (
         "⚠️ <b>不支援這種檔案</b>\n請傳音檔（m4a、mp3、ogg、flac、wav、opus、aac）或影片（mov、mp4、m4v、mkv、webm…）"
     )
     assert tt.UNKNOWN_FILE_TYPE == "⚠️ <b>認不出檔案類型</b>\n請上傳音檔或影片。"
-    assert tt.UNAUTHORIZED == "🚫 你沒有使用這個 Bot 的權限。"
-    assert tt.NOT_READY == "⏳ 系統還在啟動，請稍後再試。"
+    assert tt.UNAUTHORIZED == "你沒有使用這個 Bot 的權限。"
+    assert tt.NOT_READY == "系統還在啟動，請稍後再試。"
 
 
 def test_stop_texts():
-    assert tt.STOP_MENU == "⏹️ <b>要停止哪一個？</b>"
-    assert tt.stop_button("a<b>.m4a", active=True) == "⏹ a<b>.m4a（轉錄中）"  # buttons do not parse HTML
-    assert tt.stop_button("b.m4a", active=False) == "⏹ b.m4a（排隊中）"
+    assert tt.STOP_MENU == "<b>要停止哪一個？</b>"
+    assert tt.stop_button("a<b>.m4a", active=True) == "a<b>.m4a（轉錄中）"  # buttons do not parse HTML
+    assert tt.stop_button("b.m4a", active=False) == "b.m4a（排隊中）"
     assert tt.stop_sent("a.m4a", active=True) == (
-        "⏹️ 已送出停止：a.m4a\n轉錄中的檔案會在幾秒內停止。"
+        "已送出停止：a.m4a\n轉錄中的檔案會在幾秒內停止。"
     )
-    assert tt.stop_sent("b.m4a", active=False) == "⏹️ 已送出停止：b.m4a"
-    assert tt.stop_sent_all(3) == "⏹️ 已送出停止：全部 3 件\n轉錄中的檔案會在幾秒內停止。"
-    assert tt.NOTHING_TO_STOP == "ℹ️ 目前沒有在處理的檔案。"
-    assert tt.STOP_MENU_EXPIRED == "ℹ️ 這個選單已過期，請重新輸入 /stop。"
-    assert tt.STOP_MENU_ALL_DONE == "ℹ️ 這個選單上的檔案都已經完成或取消。"
-    assert tt.STOP_ENTRY_GONE == "ℹ️ 這個檔案已經完成或不在佇列中。"
+    assert tt.stop_sent("b.m4a", active=False) == "已送出停止：b.m4a"
+    assert tt.stop_sent_all(3) == "已送出停止：全部 3 件\n轉錄中的檔案會在幾秒內停止。"
+    assert tt.NOTHING_TO_STOP == "目前沒有在處理的檔案。"
+    assert tt.STOP_MENU_EXPIRED == "這個選單已過期，請重新輸入 /stop。"
+    assert tt.STOP_MENU_ALL_DONE == "這個選單上的檔案都已經完成或取消。"
+    assert tt.STOP_ENTRY_GONE == "這個檔案已經完成或不在佇列中。"
 
 
 def test_status_layout():
@@ -193,33 +193,33 @@ def test_status_layout():
         engine="moss",
         state=tt.status_state("voice.ogg", active=True, step="語音辨識 3／8"),
         waiting=2,
-        gpu_text="🖥️ GPU：X\n💾 RAM：R",
+        gpu_text="GPU：X\nRAM：R",
     )
     assert text == (
-        "📊 <b>目前狀態</b>\n\n🤖 模型：moss\n🔴 轉錄中：voice.ogg\n⏳ 步驟：語音辨識 3／8\n"
-        "📚 排隊：2 件\n\n🖥️ GPU：X\n💾 RAM：R"
+        "<b>目前狀態</b>\n\n模型：moss\n轉錄中：voice.ogg\n步驟：語音辨識 3／8\n"
+        "排隊：2 件\n\nGPU：X\nRAM：R"
     )
-    assert tt.status_state("voice.ogg", True, "轉檔") == "🔴 轉錄中：voice.ogg\n⏳ 步驟：轉檔"
-    assert tt.status_state("voice.ogg", True, None) == "🔴 轉錄中：voice.ogg\n⏳ 步驟：準備中"
-    assert tt.status_state("v.ogg", active=False) == "🟡 準備中：v.ogg"
-    assert tt.status_state(None) == "🟢 閒置中"
-    idle = tt.render_status("moss", tt.status_state(None), None, "🖥️ GPU：X")
-    assert "📚" not in idle and not idle.endswith("\n")
-    assert "📚 排隊：沒有其他檔案" in tt.render_status("moss", "s", 0, "g")
+    assert tt.status_state("voice.ogg", True, "轉檔") == "轉錄中：voice.ogg\n步驟：轉檔"
+    assert tt.status_state("voice.ogg", True, None) == "轉錄中：voice.ogg\n步驟：準備中"
+    assert tt.status_state("v.ogg", active=False) == "準備中：v.ogg"
+    assert tt.status_state(None) == "閒置中"
+    idle = tt.render_status("moss", tt.status_state(None), None, "GPU：X")
+    assert "排隊" not in idle and not idle.endswith("\n")
+    assert "排隊：沒有其他檔案" in tt.render_status("moss", "s", 0, "g")
 
 
 @pytest.mark.parametrize(
     "state, waiting, gpu_text",
     [
-        (tt.status_state(None), None, "🖥️ GPU：未開機（不計費）"),
-        (tt.status_state("voice.ogg", active=False), 0, "🖥️ GPU：閒置中（滿 2 分鐘自動關機）"),
-        (tt.status_state("voice.ogg", active=True, step="上傳 38 KB"), 0, "🖥️ GPU：啟動中"),
+        (tt.status_state(None), None, "GPU：未開機（不計費）"),
+        (tt.status_state("voice.ogg", active=False), 0, "GPU：閒置中（滿 2 分鐘自動關機）"),
+        (tt.status_state("voice.ogg", active=True, step="上傳 38 KB"), 0, "GPU：啟動中"),
     ],
 )
 def test_status_has_no_blank_lines_when_the_gpu_block_is_one_line(state, waiting, gpu_text):
     lines = tt.render_status("MOSS", state, waiting, gpu_text).splitlines()
 
-    assert lines[:2] == ["📊 <b>目前狀態</b>", "🤖 模型：MOSS"]
+    assert lines[:2] == ["<b>目前狀態</b>", "模型：MOSS"]
     assert lines[-1] == gpu_text
     assert "" not in lines
 
@@ -317,12 +317,12 @@ def test_static_texts_have_no_html_special_chars():
 
 def test_progress_shows_a_received_step_even_if_not_planned():
     lines = _render([("上傳中（5.00 MB）", 0), ("人聲分離", 4)], plan=tt.progress_plan(False)).splitlines()
-    assert lines[-5:] == ["✅ 上傳 5.00 MB　0:04", "✅ 啟動 GPU", "✅ 轉檔", "⏳ 人聲分離", "▫️ 語音辨識"]
+    assert lines[-5:] == ["✓ 上傳 5.00 MB　0:04", "✓ 啟動 GPU", "✓ 轉檔", "→ 人聲分離", "· 語音辨識"]
 
 
 def test_unplanned_step_keeps_fixed_order_and_times_the_step_before_it():
     lines = _render([("轉檔", 0), ("人聲分離", 5)], plan=tt.progress_plan(False)).splitlines()
-    assert lines[-5:] == ["✅ 上傳", "✅ 啟動 GPU", "✅ 轉檔　0:05", "⏳ 人聲分離", "▫️ 語音辨識"]
+    assert lines[-5:] == ["✓ 上傳", "✓ 啟動 GPU", "✓ 轉檔　0:05", "→ 人聲分離", "· 語音辨識"]
 
 
 # --- Review round 1 ---
@@ -333,7 +333,7 @@ def test_progress_retry_clears_previous_part_count():
         ("語音辨識", 100), ("語音辨識 第 3／8 段", 160),
         ("轉檔", 200), ("人聲分離", 204), ("語音辨識", 280),  # rerun after a container crash
     ]
-    assert _render(events).splitlines()[-1] == "⏳ 語音辨識"
+    assert _render(events).splitlines()[-1] == "→ 語音辨識"
     assert tt.progress_step_label(events) == "語音辨識"
 
 
@@ -343,8 +343,8 @@ def test_too_long_rounds_minutes_up_so_length_exceeds_limit():
 
 def test_summary_lists_queue_wait_separately():
     text = tt.render_summary("a", 600, 60, 3000, 2, "繁體中文", "moss", queue_sec=1200)
-    assert "⏱️ 處理時間：1 分" in text.splitlines()
-    assert "⏳ 排隊：20 分" in text.splitlines()
+    assert "處理時間：1 分" in text.splitlines()
+    assert "排隊：20 分" in text.splitlines()
     assert "排隊" not in tt.render_summary("a", 600, 60, 3000, 2, "", "moss", queue_sec=9)
 
 
@@ -354,7 +354,7 @@ def test_too_long_rounds_seconds_up_below_an_hour():
 
 def test_plain_recognition_event_clears_part_count():
     events = [("語音辨識", 0), ("語音辨識 第 3／8 段", 5), ("語音辨識", 9)]  # on the rerun the polling missed the first two steps
-    assert _render(events).splitlines()[-1] == "⏳ 語音辨識"
+    assert _render(events).splitlines()[-1] == "→ 語音辨識"
     assert tt.progress_step_label(events) == "語音辨識"
 
 
@@ -374,7 +374,7 @@ def test_new_step_clears_part_count(runs):
     # With r1 → r2 the container reran; without runs it is a step change in one run
     events = [("語音辨識 第 3／8 段", 0, runs[0]), ("轉檔", 9, runs[1])]
     text = _render(events)
-    assert text.splitlines()[-3:] == ["⏳ 轉檔", "▫️ 人聲分離", "▫️ 語音辨識"]
+    assert text.splitlines()[-3:] == ["→ 轉檔", "· 人聲分離", "· 語音辨識"]
     assert "3／8" not in text
     assert tt.progress_step_label(events) == "轉檔"
 
@@ -387,8 +387,8 @@ def test_rerun_times_steps_with_the_new_run_only():
         ("轉檔", 100, "r2"), ("人聲分離", 130, "r2"), ("語音辨識", 140, "r2"),
     ]
     assert _render(events).splitlines()[3:] == [
-        "✅ 上傳 5.00 MB　0:01", "✅ 啟動 GPU　0:01", "✅ 轉檔　0:30", "✅ 人聲分離　0:10",
-        "⏳ 語音辨識",
+        "✓ 上傳 5.00 MB　0:01", "✓ 啟動 GPU　0:01", "✓ 轉檔　0:30", "✓ 人聲分離　0:10",
+        "→ 語音辨識",
     ]
 
 
@@ -401,6 +401,6 @@ def test_rerun_during_vocal_separation_starts_a_new_run():
     assert tt.progress_step_label(rerun) == "轉檔"
     events = rerun + [("人聲分離", 130, "r2"), ("語音辨識", 140, "r2")]
     assert _render(events).splitlines()[3:] == [
-        "✅ 上傳 5.00 MB　0:01", "✅ 啟動 GPU　0:01", "✅ 轉檔　0:30", "✅ 人聲分離　0:10",
-        "⏳ 語音辨識",
+        "✓ 上傳 5.00 MB　0:01", "✓ 啟動 GPU　0:01", "✓ 轉檔　0:30", "✓ 人聲分離　0:10",
+        "→ 語音辨識",
     ]

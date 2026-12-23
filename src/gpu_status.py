@@ -44,9 +44,9 @@ def format_gpu_rows(csv_text: str, name_suffix: str = "") -> str:
         used_gb, total_gb = int(used) / 1024, int(total) / 1024
         pct = int(used) / int(total) * 100
         lines.append(
-            f"🖥️ GPU：{escape(name)}{name_suffix}\n"
-            f"📈 VRAM：{used_gb:.1f} / {total_gb:.1f} GB（{pct:.0f}%）\n"
-            f"⚙️ 使用率：{util}%｜🌡️ 溫度：{temp}°C"
+            f"GPU：{escape(name)}{name_suffix}\n"
+            f"VRAM：{used_gb:.1f} / {total_gb:.1f} GB（{pct:.0f}%）\n"
+            f"使用率：{util}%｜溫度：{temp}°C"
         )
     return "\n".join(lines)
 
@@ -75,4 +75,4 @@ def read_used_ram_mb(meminfo_path: str = "/proc/meminfo") -> int:
 
 def format_ram_line(used_mb: float, total_mb: float) -> str:
     """The /status RAM line: the GPU container's memory (modal) or this machine's (local)."""
-    return f"💾 RAM：{used_mb / 1024:.1f} / {total_mb / 1024:.1f} GB（{used_mb / total_mb * 100:.0f}%）"
+    return f"RAM：{used_mb / 1024:.1f} / {total_mb / 1024:.1f} GB（{used_mb / total_mb * 100:.0f}%）"

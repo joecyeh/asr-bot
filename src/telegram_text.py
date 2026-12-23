@@ -3,9 +3,11 @@ Text the bot sends to Telegram users (pure functions, no Telegram API calls).
 
 Messages are sent as HTML (create_bot sets Defaults(parse_mode=HTML)): titles use <b>,
 all dynamic content (file names, user input, GPU model…) goes through html.escape, and
-static text has no < > &. Layout: the first line is "icon <b>title</b>" with the file
-name after a full-width space, then a blank line and "icon label：value" details; a tip
-goes on the last line and starts with 💡.
+static text has no < > &. Layout: the first line is "<b>title</b>" with the file name
+after a full-width space, then a blank line and "label：value" details; a tip goes on
+the last line. Icons mark only results and warnings, at the start of the line: ✅ on
+the completion title, ❌ on the failure titles, ⚠️ on the warning titles and on the
+damage notice that ends a completion message.
 """
 
 import math
@@ -33,9 +35,9 @@ def format_step_time(seconds: float) -> str:
     return f"{minutes}:{secs:02d}"
 
 
-def title_line(icon: str, title: str, name: str | None = None) -> str:
-    """First line: icon + bold title, then the file name after a full-width space when there is one."""
-    line = f"{icon} <b>{title}</b>"
+def title_line(title: str, name: str | None = None, icon: str | None = None) -> str:
+    """First line: bold title, after the icon if any, then the file name after a full-width space when there is one."""
+    line = f"{icon} <b>{title}</b>" if icon else f"<b>{title}</b>"
     return f"{line}　{escape(name)}" if name else line
 
 
@@ -43,32 +45,32 @@ def title_line(icon: str, title: str, name: str | None = None) -> str:
 
 
 def receiving(name: str) -> str:
-    return f"{title_line('📥', '接收中', name)}\n正在下載並檢查檔案…"
+    return f"{title_line('接收中', name)}\n正在下載並檢查檔案…"
 
 
 def queued(name: str, ahead: int) -> str:
-    return f"{title_line('⏳', '排隊中', name)}\n前面還有 {ahead} 件，輪到時會自動開始。"
+    return f"{title_line('排隊中', name)}\n前面還有 {ahead} 件，輪到時會自動開始。"
 
 
 def cancelled(name: str) -> str:
-    return title_line("⏹️", "已取消", name)
+    return title_line("已取消", name)
 
 
 def no_speech(name: str) -> str:
-    return f"{title_line('🔇', '沒有偵測到語音', name)}\n請確認錄音裡有人聲，或靠近麥克風再錄一次。"
+    return f"{title_line('沒有偵測到語音', name)}\n請確認錄音裡有人聲，或靠近麥克風再錄一次。"
 
 
 def failed(name: str) -> str:
     return (
-        f"{title_line('❌', '轉錄失敗', name)}\n處理時發生錯誤，請稍後再傳一次。\n"
-        "💡 一直失敗的話，請確認檔案能正常播放。"
+        f"{title_line('轉錄失敗', name, '❌')}\n處理時發生錯誤，請稍後再傳一次。\n"
+        "一直失敗的話，請確認檔案能正常播放。"
     )
 
 
 def damaged_audio(name: str) -> str:
     """The audio could not be read, or was partly damaged and gave no text: nothing was transcribed."""
     return (
-        f"{title_line('❌', '音檔有損壞', name)}\n"
+        f"{title_line('音檔有損壞', name, '❌')}\n"
         "為了避免逐字稿缺漏，這個檔案沒有轉錄。請換一個完整的檔案再傳。"
     )
 
@@ -78,36 +80,36 @@ def too_long(name: str, duration_sec: float, limit_sec: float) -> str:
     # below), so it never reads like "長度 4 小時，上限 4 小時" with no visible excess
     shown = math.ceil(duration_sec / 60) * 60 if duration_sec >= 3600 else math.ceil(duration_sec)
     return (
-        f"{title_line('⚠️', '音檔太長', name)}\n"
+        f"{title_line('音檔太長', name, '⚠️')}\n"
         f"長度 {format_duration_zh(shown)}，上限 {format_duration_zh(limit_sec)}。\n"
-        "💡 請切成較短的檔案分次上傳，或在主機上用 CLI 處理。"
+        "請切成較短的檔案分次上傳，或在主機上用 CLI 處理。"
     )
 
 
 def no_audio_track(name: str) -> str:
-    return f"{title_line('⚠️', '影片沒有可用的音軌', name)}\n找不到能處理的聲音，請確認影片有錄到聲音。"
+    return f"{title_line('影片沒有可用的音軌', name, '⚠️')}\n找不到能處理的聲音，請確認影片有錄到聲音。"
 
 
 def too_large(size_mb: float, limit_mb: int, hint: str) -> str:
     return (
-        f"{title_line('⚠️', '檔案太大')}（約 {size_mb:.0f} MB）\n"
-        f"超過目前 {limit_mb} MB 的下載上限。\n💡 {hint}"
+        f"{title_line('檔案太大', icon='⚠️')}（約 {size_mb:.0f} MB）\n"
+        f"超過目前 {limit_mb} MB 的下載上限。\n{hint}"
     )
 
 
 UNSUPPORTED_FILE = (
-    f"{title_line('⚠️', '不支援這種檔案')}\n"
+    f"{title_line('不支援這種檔案', icon='⚠️')}\n"
     "請傳音檔（m4a、mp3、ogg、flac、wav、opus、aac）或影片（mov、mp4、m4v、mkv、webm…）"
 )
-UNKNOWN_FILE_TYPE = f"{title_line('⚠️', '認不出檔案類型')}\n請上傳音檔或影片。"
+UNKNOWN_FILE_TYPE = f"{title_line('認不出檔案類型', icon='⚠️')}\n請上傳音檔或影片。"
 # Also used in callback pop-ups (no HTML parsing), so no tags
-UNAUTHORIZED = "🚫 你沒有使用這個 Bot 的權限。"
-NOT_READY = "⏳ 系統還在啟動，請稍後再試。"
+UNAUTHORIZED = "你沒有使用這個 Bot 的權限。"
+NOT_READY = "系統還在啟動，請稍後再試。"
 
 
 def caption(name: str) -> str:
     """Caption of the transcript file."""
-    return f"📄 逐字稿：{escape(name)}"
+    return f"逐字稿：{escape(name)}"
 
 
 # --- Progress list ---
@@ -215,8 +217,8 @@ def progress_step_label(events) -> str | None:
 
 def render_progress(name: str, plan: list[str], events, duration_sec: float | None) -> str:
     """
-    The remote engine's in-progress message: a list of steps (✅ done, ⏳ current,
-    ▫️ not started).
+    The remote engine's in-progress message: a list of steps (✓ done, → current,
+    · not started).
 
     events are (stage text, monotonic seconds), optionally with a run (see
     _progress_state). Steps before the current one count as done, without a time if
@@ -228,24 +230,24 @@ def render_progress(name: str, plan: list[str], events, duration_sec: float | No
     # separation but the remote reported it), inserted in the fixed order
     plan = [step for step in _ALL_STEPS if step in plan or step in starts]
     current_idx = plan.index(current) if current in plan else -1
-    lines = [title_line("🎙️", "轉錄中", name)]
+    lines = [title_line("轉錄中", name)]
     if duration_sec is not None:
-        lines.append(f"🎧 音檔長度：{format_duration_zh(duration_sec)}")
+        lines.append(f"音檔長度：{format_duration_zh(duration_sec)}")
     lines.append("")
     for idx, step in enumerate(plan):
         label = f"{step} {escape(details[step])}" if step in details else step
         if idx < current_idx:
             if step in starts and step in ends:
                 label += f"　{format_step_time(ends[step] - starts[step])}"
-            lines.append(f"✅ {label}")
+            lines.append(f"✓ {label}")
         elif idx == current_idx:
             if step == _STEP_ASR and part is not None:
                 label += f"　{_progress_bar(*part)} {part[0]}／{part[1]}"
-            lines.append(f"⏳ {label}")
+            lines.append(f"→ {label}")
         else:
-            lines.append(f"▫️ {label}")
+            lines.append(f"· {label}")
     if unknown is not None:
-        lines.append(f"⏳ {escape(unknown)}")
+        lines.append(f"→ {escape(unknown)}")
     return "\n".join(lines)
 
 
@@ -272,20 +274,20 @@ def render_summary(
     audio_damaged (True, or the unreadable spans as (start, end) seconds) adds a notice
     as the last line, after a blank line so it does not read as one more detail.
     """
-    lines = [title_line("✅", "轉錄完成", name), ""]
+    lines = [title_line("轉錄完成", name, "✅"), ""]
     if duration_sec is not None:
-        lines.append(f"🎧 音檔長度：{format_duration_zh(duration_sec)}")
+        lines.append(f"音檔長度：{format_duration_zh(duration_sec)}")
     if elapsed_sec is not None:
-        lines.append(f"⏱️ 處理時間：{format_duration_zh(elapsed_sec)}")
+        lines.append(f"處理時間：{format_duration_zh(elapsed_sec)}")
     if queue_sec is not None and queue_sec >= 10:
-        lines.append(f"⏳ 排隊：{format_duration_zh(queue_sec)}")
-    lines.append(f"📝 字數：{char_count:,} 字")
+        lines.append(f"排隊：{format_duration_zh(queue_sec)}")
+    lines.append(f"字數：{char_count:,} 字")
     if speaker_count:
-        lines.append(f"👥 語者：{speaker_count} 位")
+        lines.append(f"語者：{speaker_count} 位")
     if language:
-        lines.append(f"🌐 語言：{escape(language)}")
+        lines.append(f"語言：{escape(language)}")
     if engine:
-        lines.append(f"🤖 模型：{escape(engine)}")
+        lines.append(f"模型：{escape(engine)}")
     if audio_damaged:
         lines += ["", _damage_notice(audio_damaged)]
     return "\n".join(lines)
@@ -304,28 +306,28 @@ def _damage_notice(audio_damaged: bool | list) -> str:
 # --- /start, /help, command menu ---
 
 START_TEXT = (
-    "👋 <b>嗨，我是語音轉文字機器人</b>\n\n"
+    "<b>嗨，我是語音轉文字機器人</b>\n\n"
     "傳語音訊息、音檔或影片給我，我會把逐字稿整理成 .txt 傳回來。\n\n"
-    "✨ <b>我會幫你</b>\n"
+    "<b>我會幫你</b>\n"
     "• 標註每一段的時間\n"
     "• 分出不同的說話者\n"
     "• 輸出繁體中文\n\n"
-    "📋 <b>指令</b>\n"
+    "<b>指令</b>\n"
     "/status　目前狀態\n"
     "/stop　停止轉錄\n"
     "/help　使用說明"
 )
 
 HELP_TEXT = (
-    "📖 <b>使用說明</b>\n\n"
+    "<b>使用說明</b>\n\n"
     "<b>怎麼傳</b>\n"
-    "1️⃣ 按住 🎤 錄音，放開就送出\n"
-    "2️⃣ 或用 📎 上傳音檔或影片（m4a、mp3、wav、ogg、mov、mp4…）\n"
-    "3️⃣ 等處理完成，我會傳回逐字稿 .txt\n\n"
+    "1. 按住麥克風錄音，放開就送出\n"
+    "2. 或用迴紋針上傳音檔或影片（m4a、mp3、wav、ogg、mov、mp4…）\n"
+    "3. 等處理完成，我會傳回逐字稿 .txt\n\n"
     "<b>指令</b>\n"
     "/status　目前檔案、排隊件數與 GPU 狀態\n"
     "/stop　選擇要停止的檔案；/stop all 全部停止\n\n"
-    "💡 逐字稿會附上音檔長度、處理時間與語言。"
+    "逐字稿會附上音檔長度、處理時間與語言。"
 )
 
 BOT_COMMANDS = [
@@ -346,10 +348,10 @@ def status_state(name: str | None, active: bool = False, step: str | None = None
     arrives.
     """
     if name is None:
-        return "🟢 閒置中"
+        return "閒置中"
     if not active:
-        return f"🟡 準備中：{escape(name)}"
-    return f"🔴 轉錄中：{escape(name)}\n⏳ 步驟：{step or '準備中'}"
+        return f"準備中：{escape(name)}"
+    return f"轉錄中：{escape(name)}\n步驟：{step or '準備中'}"
 
 
 def render_status(engine: str, state: str, waiting: int | None, gpu_text: str) -> str:
@@ -362,33 +364,33 @@ def render_status(engine: str, state: str, waiting: int | None, gpu_text: str) -
     lines set the parts apart only when that block has several lines; around a single
     line they just leave gaps.
     """
-    job = [f"🤖 模型：{engine}", state]
+    job = [f"模型：{engine}", state]
     if waiting is not None:
-        job.append(f"📚 排隊：{waiting} 件" if waiting else "📚 排隊：沒有其他檔案")
+        job.append(f"排隊：{waiting} 件" if waiting else "排隊：沒有其他檔案")
     separator = "\n\n" if "\n" in gpu_text else "\n"
-    return separator.join([title_line("📊", "目前狀態"), "\n".join(job), gpu_text])
+    return separator.join([title_line("目前狀態"), "\n".join(job), gpu_text])
 
 
 # --- /stop ---
 
-STOP_MENU = title_line("⏹️", "要停止哪一個？")
-STOP_ALL_BUTTON = "⏹ 全部停止"
+STOP_MENU = title_line("要停止哪一個？")
+STOP_ALL_BUTTON = "全部停止"
 _STOP_LATER = "轉錄中的檔案會在幾秒內停止。"
-NOTHING_TO_STOP = "ℹ️ 目前沒有在處理的檔案。"
-STOP_MENU_EXPIRED = "ℹ️ 這個選單已過期，請重新輸入 /stop。"
-STOP_MENU_ALL_DONE = "ℹ️ 這個選單上的檔案都已經完成或取消。"
-STOP_ENTRY_GONE = "ℹ️ 這個檔案已經完成或不在佇列中。"
+NOTHING_TO_STOP = "目前沒有在處理的檔案。"
+STOP_MENU_EXPIRED = "這個選單已過期，請重新輸入 /stop。"
+STOP_MENU_ALL_DONE = "這個選單上的檔案都已經完成或取消。"
+STOP_ENTRY_GONE = "這個檔案已經完成或不在佇列中。"
 
 
 def stop_button(name: str, active: bool) -> str:
     """Button text is not parsed as HTML, so the file name goes in as is."""
-    return f"⏹ {name}（{'轉錄中' if active else '排隊中'}）"
+    return f"{name}（{'轉錄中' if active else '排隊中'}）"
 
 
 def stop_sent(name: str, active: bool) -> str:
-    line = f"⏹️ 已送出停止：{escape(name)}"
+    line = f"已送出停止：{escape(name)}"
     return f"{line}\n{_STOP_LATER}" if active else line
 
 
 def stop_sent_all(count: int) -> str:
-    return f"⏹️ 已送出停止：全部 {count} 件\n{_STOP_LATER}"
+    return f"已送出停止：全部 {count} 件\n{_STOP_LATER}"
