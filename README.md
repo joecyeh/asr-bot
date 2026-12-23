@@ -175,7 +175,7 @@ falls back to the workspace default, listed by
 
 The image runs Python 3.13.18 in all three of its environments: the main one
 (torch 2.15.0, Silero VAD 6.3), the MOSS one (torch 2.8.0, transformers
-5.16.1, prebuilt flash-attn 2.8.3.post1) and the Demucs one (torch 2.16.0,
+5.27.1, prebuilt flash-attn 2.8.3.post2) and the Demucs one (torch 2.16.0,
 Demucs 4.1.0). A static FFmpeg 9.1 build (FFmpeg-Builds) converts the audio;
 the image has no apt FFmpeg package, and WAV files are read and written with
 soundfile.
