@@ -66,3 +66,25 @@ def test_read_meminfo_uses_available_not_free(tmp_path):
 
 def test_format_ram_line():
     assert gpu_status.format_ram_line(6144, 16384) == "RAM：6.0 / 16.0 GB（38%）"
+
+
+def test_english_gpu_rows_and_ram_line():
+    text = gpu_status.format_gpu_rows(
+        "NVIDIA L40S, 18636, 46068, 87, 41", name_suffix=" (updated 12 sec ago)", lang="en"
+    )
+    assert text.splitlines() == [
+        "GPU: NVIDIA L40S (updated 12 sec ago)",
+        "VRAM: 18.2 / 45.0 GB (40%)",
+        "Usage: 87% | Temperature: 41°C",
+    ]
+    assert gpu_status.format_ram_line(6144, 16384, "en") == "RAM: 6.0 / 16.0 GB (38%)"
+
+
+@pytest.mark.parametrize(
+    "reported, shown", [("44.50", "44"), ("44.99", "44"), ("41", "41"), ("[N/A]", "[N/A]")]
+)
+def test_temperature_is_shown_without_decimals(reported, shown):
+    row = f"NVIDIA L40S, 2048, 46068, 37, {reported}"
+
+    assert f"溫度：{shown}°C" in gpu_status.format_gpu_rows(row)
+    assert f"Temperature: {shown}°C" in gpu_status.format_gpu_rows(row, lang="en")

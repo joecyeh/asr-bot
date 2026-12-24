@@ -15,7 +15,6 @@ import subprocess
 import tempfile
 import threading
 from collections import deque
-from html import escape
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from time import monotonic
@@ -488,7 +487,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     logger.info(f"User {user.id} ({user.full_name}) started the bot")
 
-    await update.message.reply_text(tt.START_TEXT)
+    await update.message.reply_text(tt.START_TEXT["zh"])
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -540,10 +539,6 @@ async def handle_language_callback(
     await query.edit_message_text(tt.LANGUAGE_SET[lang])
 
 
-# Bot command descriptions (registered with set_my_commands at startup)
-BOT_COMMANDS = tt.BOT_COMMANDS
-
-
 # Engine names shown to users; what they see never mentions Modal, the cloud or "local"
 _ENGINE_DISPLAY = {"modal": "MOSS", "local": "MOSS"}
 
@@ -557,17 +552,17 @@ def _remote_gpu_status_text(query) -> str:
     try:
         status = query()
         if status.kind == "snapshot":
-            text = format_gpu_rows(status.csv_row, name_suffix=f"（{status.age_sec} 秒前更新）")
+            text = format_gpu_rows(status.csv_row, name_suffix=tt.gpu_snapshot_age(status.age_sec))
             if status.ram_used_mb is not None:
                 text += "\n" + format_ram_line(status.ram_used_mb, CONTAINER_MEMORY_MB)
             return text
     except Exception as e:
-        return f"GPU：狀態查詢失敗（{escape(type(e).__name__)}）"
+        return tt.gpu_query_failed(type(e).__name__)
     if status.kind == "starting":
-        return "GPU：啟動中"
+        return tt.GPU_STARTING["zh"]
     if status.containers:
-        return f"GPU：閒置中（滿 {SCALEDOWN_WINDOW_SEC // 60} 分鐘自動關機）"
-    return "GPU：未開機（不計費）"
+        return tt.gpu_idle(SCALEDOWN_WINDOW_SEC // 60)
+    return tt.GPU_OFF["zh"]
 
 
 _LOCAL_GPU_QUERY_TIMEOUT_SEC = 10
@@ -582,7 +577,7 @@ def _local_hardware_status_text() -> str:
     try:
         text = format_gpu_rows(query_nvidia_smi(timeout_sec=_LOCAL_GPU_QUERY_TIMEOUT_SEC))
     except Exception as e:
-        text = f"GPU：狀態查詢失敗（{escape(type(e).__name__)}）"
+        text = tt.gpu_query_failed(type(e).__name__)
     try:
         used_mb, total_mb = read_meminfo_mb()
     except Exception:
@@ -655,7 +650,7 @@ def _stop_keyboard() -> InlineKeyboardMarkup | None:
         max_seq = max(e.seq for e in entries)
         rows.append([
             InlineKeyboardButton(
-                tt.STOP_ALL_BUTTON,
+                tt.STOP_ALL_BUTTON["zh"],
                 callback_data=f"stop:{_STOP_MENU_NONCE}:all:{max_seq}",
             )
         ])
@@ -675,13 +670,13 @@ def _cancel_entries(target: str, max_seq: int | None = None) -> str:
     """
     entries = list(_transcription_queue)
     if not entries:
-        return tt.NOTHING_TO_STOP
+        return tt.NOTHING_TO_STOP["zh"]
     if target == "all":
         hit = [
             e for e in entries if max_seq is None or e.seq <= max_seq
         ]
         if not hit:
-            return tt.STOP_MENU_ALL_DONE
+            return tt.STOP_MENU_ALL_DONE["zh"]
         for e in hit:
             e.cancel_event.set()
         return tt.stop_sent_all(len(hit))
@@ -689,7 +684,7 @@ def _cancel_entries(target: str, max_seq: int | None = None) -> str:
         if str(e.seq) == target:
             e.cancel_event.set()
             return tt.stop_sent(e.display_name, active=idx == 0 and bool(_active_transcription_name))
-    return tt.STOP_ENTRY_GONE
+    return tt.STOP_ENTRY_GONE["zh"]
 
 
 async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -714,9 +709,9 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
     keyboard = _stop_keyboard()
     if keyboard is None:
-        await update.message.reply_text(tt.NOTHING_TO_STOP)
+        await update.message.reply_text(tt.NOTHING_TO_STOP["zh"])
         return
-    await update.message.reply_text(tt.STOP_MENU, reply_markup=keyboard)
+    await update.message.reply_text(tt.STOP_MENU["zh"], reply_markup=keyboard)
 
 
 async def handle_stop_callback(
@@ -740,7 +735,7 @@ async def handle_stop_callback(
     parts = (query.data or "").split(":")
     if len(parts) < 3 or parts[1] != _STOP_MENU_NONCE:
         # An old menu from before a restart: seq has been reset, so do not act on it
-        await query.edit_message_text(tt.STOP_MENU_EXPIRED)
+        await query.edit_message_text(tt.STOP_MENU_EXPIRED["zh"])
         return
     if parts[2] == "all":
         max_seq = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else None
@@ -777,7 +772,7 @@ async def _process_audio(
     global _model, _config
 
     if _config is None:
-        await update.message.reply_text(tt.NOT_READY)
+        await update.message.reply_text(tt.NOT_READY["zh"])
         return
 
     if await _reject_if_unauthorized(update):
@@ -788,14 +783,12 @@ async def _process_audio(
     limit_mb = _max_file_mb()
     if file_size and file_size > limit_mb * 1024 * 1024:
         hint = (
-            "以較低位元率壓縮後再傳（例如 32-64kbps 的 opus/m4a，"
-            "1 小時錄音約 15-28MB），改用 CLI 模式直接處理原始檔，"
-            "或自架 Bot API server 解除限制（見 docker-compose.yml）。"
+            tt.TOO_LARGE_OFFICIAL_HINT
             if limit_mb == _TELEGRAM_MAX_FILE_MB
-            else "請改用 CLI 模式處理此檔案。"
+            else tt.TOO_LARGE_SELF_HOSTED_HINT
         )
         await update.message.reply_text(
-            tt.too_large(file_size / 1024 / 1024, limit_mb, hint)
+            tt.too_large(file_size / 1024 / 1024, limit_mb, hint["zh"])
         )
         return
 
@@ -945,9 +938,6 @@ async def _process_audio(
 
         # 3. Prepare the reply
         output_text = result.formatted_text or result.text
-        # Turn the language code into a name users understand (the output goes through
-        # OpenCC to Traditional Chinese, so zh means 繁體中文)
-        lang_display = {"zh": "繁體中文"}.get(result.language, result.language)
 
         # 4. Always send the transcript back as a txt file, however long
         temp_fd, temp_output = tempfile.mkstemp(suffix=".txt", prefix="transcript_")
@@ -979,7 +969,6 @@ async def _process_audio(
                 elapsed_sec,
                 char_count,
                 len(speakers),
-                lang_display,
                 _engine_display(engine_used) if engine_used else "",
                 queue_sec=queue_sec,
                 audio_damaged=audio_damaged,
@@ -988,7 +977,7 @@ async def _process_audio(
         with open(temp_output, "rb") as doc_file:
             await update.message.reply_document(
                 document=doc_file,
-                filename=f"{stem}_逐字稿.txt",
+                filename=tt.transcript_file_name(stem),
                 caption=tt.caption(display_name),
             )
         logger.info(f"Sent the transcript file ({char_count} characters)")
@@ -1074,7 +1063,7 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     audio = update.message.audio
 
     if audio.file_name and not is_supported_audio(audio.file_name):
-        await update.message.reply_text(tt.UNSUPPORTED_FILE)
+        await update.message.reply_text(tt.UNSUPPORTED_FILE["zh"])
         return
 
     logger.info(
@@ -1096,17 +1085,17 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     doc = update.message.document
 
     if not doc.file_name:
-        await update.message.reply_text(tt.UNKNOWN_FILE_TYPE)
+        await update.message.reply_text(tt.UNKNOWN_FILE_TYPE["zh"])
         return
 
     # An animation (GIF) also sets document, often as .mp4; it keeps the old reply, not the video path
     if update.message.animation:
-        await update.message.reply_text(tt.UNSUPPORTED_FILE)
+        await update.message.reply_text(tt.UNSUPPORTED_FILE["zh"])
         return
 
     video = is_video_file(doc.file_name)
     if not video and not is_supported_audio(doc.file_name):
-        await update.message.reply_text(tt.UNSUPPORTED_FILE)
+        await update.message.reply_text(tt.UNSUPPORTED_FILE["zh"])
         return
 
     logger.info(
@@ -1263,10 +1252,11 @@ def create_bot(model, config: AppConfig) -> Application:
         """Register the Telegram command menu at startup (the suggestions shown when the user types /)."""
         from telegram import BotCommand
 
+        commands = tt.BOT_COMMANDS["zh"]
         await application.bot.set_my_commands(
-            [BotCommand(cmd, desc) for cmd, desc in BOT_COMMANDS]
+            [BotCommand(cmd, desc) for cmd, desc in commands]
         )
-        logger.info(f"Registered {len(BOT_COMMANDS)} command menu entries")
+        logger.info(f"Registered {len(commands)} command menu entries")
         # A long-running container goes through the startup cleanup above only when it
         # restarts, so a daily cleanup runs as a backstop (24-hour threshold: temp files
         # in use are never that old, so they are not deleted)

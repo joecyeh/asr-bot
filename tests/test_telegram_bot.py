@@ -295,7 +295,7 @@ def test_cmd_stop_without_jobs_reports_idle(monkeypatch):
     update = _fake_update()
     asyncio.run(tb.cmd_stop(update, _fake_context([])))
 
-    assert update.message.replies[0] == tt.NOTHING_TO_STOP
+    assert update.message.replies[0] == tt.NOTHING_TO_STOP["zh"]
 
 
 def test_cmd_stop_shows_keyboard_with_states(monkeypatch):
@@ -1537,7 +1537,7 @@ def test_static_texts_have_no_internal_terms():
             failing_query,
         )
     ]
-    texts = [tt.START_TEXT, tt.HELP_TEXT["zh"], *(desc for _, desc in tb.BOT_COMMANDS)]
+    texts = [tt.START_TEXT["zh"], tt.HELP_TEXT["zh"], *(desc for _, desc in tt.BOT_COMMANDS["zh"])]
     texts += tt.progress_plan(True) + tt.progress_plan(True, "local") + gpu_texts
     texts.append(tt.no_audio_track("x.mov").replace("x.mov", ""))
 
@@ -1961,7 +1961,6 @@ def test_completion_summary_and_caption(monkeypatch):
         "處理時間：7 分 43 秒\n"
         "字數：15,826 字\n"
         "語者：2 位\n"
-        "語言：繁體中文\n"
         "模型：MOSS"
     )
     assert message.captions == ["逐字稿：a.m4a"]
@@ -2012,29 +2011,34 @@ def test_start_help_and_command_menu_texts(monkeypatch):
         "傳語音訊息、音檔或影片給我，我會把逐字稿整理成 .txt 傳回來。\n\n"
         "<b>我會幫你</b>\n"
         "• 標註每一段的時間\n"
-        "• 分出不同的說話者\n"
-        "• 輸出繁體中文\n\n"
+        "• 分出不同的說話者\n\n"
         "<b>指令</b>\n"
         "/status　目前狀態\n"
         "/stop　停止轉錄\n"
-        "/help　使用說明"
+        "/help　使用說明\n"
+        "/language　語言 / Language"
     ]
     assert help_.message.replies == [
         "<b>使用說明</b>\n\n"
         "<b>怎麼傳</b>\n"
-        "1. 按住麥克風錄音，放開就送出\n"
-        "2. 或用迴紋針上傳音檔或影片（m4a、mp3、wav、ogg、mov、mp4…）\n"
-        "3. 等處理完成，我會傳回逐字稿 .txt\n\n"
+        "• 按住麥克風錄音，放開就送出\n"
+        "• 或用迴紋針上傳音檔或影片（m4a、mp3、wav、ogg、mov、mp4…）\n\n"
+        "處理完成後，我會傳回逐字稿 .txt。\n\n"
         "<b>指令</b>\n"
-        "/status　目前檔案、排隊件數與 GPU 狀態\n"
-        "/stop　選擇要停止的檔案；/stop all 全部停止\n\n"
-        "逐字稿會附上音檔長度、處理時間與語言。"
+        "/status\n"
+        "目前檔案、排隊件數與 GPU 狀態\n\n"
+        "/stop\n"
+        "選擇要停止的檔案\n"
+        "輸入 /stop all 全部停止\n\n"
+        "/language\n"
+        "切換介面語言（繁體中文、English）"
     ]
-    assert tb.BOT_COMMANDS == [
+    assert tt.BOT_COMMANDS["zh"] == [
         ("start", "開始使用"),
         ("help", "使用說明"),
         ("status", "目前狀態與 GPU"),
         ("stop", "停止轉錄"),
+        ("language", "語言 / Language"),
     ]
 
 
@@ -2381,7 +2385,7 @@ def test_animation_keeps_the_unsupported_reply(monkeypatch):
     update.message.animation = SimpleNamespace(file_name="giphy.mp4", file_id="g", file_size=1)
     update.message.document = SimpleNamespace(file_name="giphy.mp4", file_id="g", file_size=1)
     asyncio.run(tb.handle_document(update, _fake_context()))
-    assert update.message.replies == [tt.UNSUPPORTED_FILE]
+    assert update.message.replies == [tt.UNSUPPORTED_FILE["zh"]]
     assert calls == []
 
 

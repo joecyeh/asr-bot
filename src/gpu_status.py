@@ -30,10 +30,10 @@ def query_nvidia_smi(timeout_sec: float) -> str:
     return proc.stdout.strip()
 
 
-def format_gpu_rows(csv_text: str, name_suffix: str = "") -> str:
+def format_gpu_rows(csv_text: str, name_suffix: str = "", lang: str = "zh") -> str:
     """
-    Lay out the output of `query_nvidia_smi` as the /status GPU text; name_suffix goes
-    after the model name.
+    Lay out the output of `query_nvidia_smi` as the /status GPU text, in Traditional
+    Chinese or English ("en"); name_suffix goes after the model name.
 
     Telegram messages are sent as HTML and the model name comes from an external
     program's output, so it is always escaped.
@@ -43,11 +43,21 @@ def format_gpu_rows(csv_text: str, name_suffix: str = "") -> str:
         name, used, total, util, temp = [x.strip() for x in row.split(",")]
         used_gb, total_gb = int(used) / 1024, int(total) / 1024
         pct = int(used) / int(total) * 100
-        lines.append(
-            f"GPU：{escape(name)}{name_suffix}\n"
-            f"VRAM：{used_gb:.1f} / {total_gb:.1f} GB（{pct:.0f}%）\n"
-            f"使用率：{util}%｜溫度：{temp}°C"
-        )
+        # Newer drivers report 44.50: show whole degrees, cut off and not rounded. A
+        # value that is not a number, such as [N/A], has no point and stays as it is
+        temp = temp.split(".")[0]
+        if lang == "en":
+            lines.append(
+                f"GPU: {escape(name)}{name_suffix}\n"
+                f"VRAM: {used_gb:.1f} / {total_gb:.1f} GB ({pct:.0f}%)\n"
+                f"Usage: {util}% | Temperature: {temp}°C"
+            )
+        else:
+            lines.append(
+                f"GPU：{escape(name)}{name_suffix}\n"
+                f"VRAM：{used_gb:.1f} / {total_gb:.1f} GB（{pct:.0f}%）\n"
+                f"使用率：{util}%｜溫度：{temp}°C"
+            )
     return "\n".join(lines)
 
 
@@ -73,6 +83,9 @@ def read_used_ram_mb(meminfo_path: str = "/proc/meminfo") -> int:
     return read_meminfo_mb(meminfo_path)[0]
 
 
-def format_ram_line(used_mb: float, total_mb: float) -> str:
+def format_ram_line(used_mb: float, total_mb: float, lang: str = "zh") -> str:
     """The /status RAM line: the GPU container's memory (modal) or this machine's (local)."""
-    return f"RAM：{used_mb / 1024:.1f} / {total_mb / 1024:.1f} GB（{used_mb / total_mb * 100:.0f}%）"
+    used_gb, total_gb, pct = used_mb / 1024, total_mb / 1024, used_mb / total_mb * 100
+    if lang == "en":
+        return f"RAM: {used_gb:.1f} / {total_gb:.1f} GB ({pct:.0f}%)"
+    return f"RAM：{used_gb:.1f} / {total_gb:.1f} GB（{pct:.0f}%）"
