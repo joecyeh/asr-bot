@@ -271,13 +271,25 @@ def _fake_callback_update(data, user_id=42, language_code=None):
 
 
 class _MenuBot:
-    """Records each set_my_commands call as (commands, scope, language_code)."""
+    """
+    Records each set_my_commands call as (commands, chat id of the scope, language_code).
 
-    def __init__(self):
+    fail_chat: the call for that chat raises TelegramError (True: every call does).
+    """
+
+    def __init__(self, fail_chat=None):
         self.calls = []
+        self._fail_chat = fail_chat
 
     async def set_my_commands(self, commands, scope=None, language_code=None):
-        self.calls.append(([(c.command, c.description) for c in commands], scope, language_code))
+        from telegram import BotCommandScopeChat
+        from telegram.error import TelegramError
+
+        assert scope is None or isinstance(scope, BotCommandScopeChat), scope
+        chat_id = scope.chat_id if scope else None
+        if self._fail_chat is True or (chat_id is not None and chat_id == self._fail_chat):
+            raise TelegramError("Forbidden: bot was blocked by the user")
+        self.calls.append(([(c.command, c.description) for c in commands], chat_id, language_code))
 
 
 def _fake_context(args=None, bot=None):
@@ -3311,14 +3323,16 @@ def test_language_button_switches_to_traditional_chinese():
 
 
 def test_language_button_on_someone_elses_menu_changes_only_the_presser():
+    bot = _MenuBot()
     menu = _fake_update(user_id=1)
-    asyncio.run(tb.cmd_language(menu, _fake_context()))
-    _press_language("en", user_id=2)
+    asyncio.run(tb.cmd_language(menu, _fake_context(bot=bot)))
+    _press_language("en", user_id=2, bot=bot)
 
     assert _help_title(2) == _HELP_EN
     assert _help_title(1) == _HELP_ZH
     with open(tb._LANGUAGE_FILE, encoding="utf-8") as f:
         assert f.read() == '{"2": "en"}'
+    assert [chat_id for _, chat_id, _ in bot.calls] == [2]
 
 
 def test_outsider_pressing_a_language_button_changes_nothing(monkeypatch):
@@ -3438,3 +3452,78 @@ def test_first_choice_after_a_broken_language_file_replaces_it(monkeypatch):
     assert query.edits == [_LANGUAGE_SET_EN]
     with open(tb._LANGUAGE_FILE, encoding="utf-8") as f:
         assert json.load(f) == {"42": "en"}
+
+
+# --- Command menus: two defaults, and one of their own for whoever chose a language ---
+
+
+def _run_startup_registration(monkeypatch, bot):
+    """create_bot, then run what it registers at startup against the given bot."""
+    app = _create_bot(monkeypatch)
+
+    async def scenario():
+        application = SimpleNamespace(bot=bot, bot_data={})
+        await app.post_init(application)
+        application.bot_data["cleanup_task"].cancel()
+
+    asyncio.run(scenario())
+
+
+def _write_language_file(content):
+    with open(tb._LANGUAGE_FILE, "w", encoding="utf-8") as f:
+        f.write(content)
+
+
+def test_startup_registers_the_two_default_command_menus(monkeypatch):
+    bot = _MenuBot()
+    _run_startup_registration(monkeypatch, bot)
+
+    assert sorted(bot.calls, key=lambda call: call[2] or "") == [
+        (tt.BOT_COMMANDS["en"], None, None),
+        (tt.BOT_COMMANDS["zh"], None, "zh"),
+    ]
+
+
+def test_language_button_registers_the_pressers_own_command_menu():
+    bot = _MenuBot()
+    _press_language("en", bot=bot)
+    _press_language("zh", bot=bot)
+
+    assert bot.calls == [(tt.BOT_COMMANDS["en"], 42, None), (tt.BOT_COMMANDS["zh"], 42, None)]
+
+
+def test_language_is_set_even_when_the_command_menu_cannot_be_registered(bot_log):
+    import json
+
+    query = _press_language("en", language_code="zh-hant", bot=_MenuBot(fail_chat=True))
+
+    assert query.edits == [_LANGUAGE_SET_EN]
+    assert _help_title(language_code="zh-hant") == _HELP_EN
+    with open(tb._LANGUAGE_FILE, encoding="utf-8") as f:
+        assert json.load(f) == {"42": "en"}
+    assert _levels(bot_log).count(logging.WARNING) == 1
+
+
+def test_startup_registers_a_command_menu_for_everyone_who_chose(monkeypatch):
+    _write_language_file('{"42": "en", "7": "zh"}')
+    bot = _MenuBot()
+    _run_startup_registration(monkeypatch, bot)
+
+    assert len(bot.calls) == 4
+    assert bot.calls[:2] == [(tt.BOT_COMMANDS["en"], None, None), (tt.BOT_COMMANDS["zh"], None, "zh")]
+    assert sorted(bot.calls[2:], key=lambda call: call[1]) == [
+        (tt.BOT_COMMANDS["zh"], 7, None), (tt.BOT_COMMANDS["en"], 42, None),
+    ]
+
+
+def test_startup_goes_on_when_one_users_command_menu_cannot_be_registered(monkeypatch, bot_log):
+    _write_language_file('{"42": "en", "7": "zh"}')
+    bot = _MenuBot(fail_chat=42)
+    _run_startup_registration(monkeypatch, bot)
+
+    assert bot.calls == [
+        (tt.BOT_COMMANDS["en"], None, None),
+        (tt.BOT_COMMANDS["zh"], None, "zh"),
+        (tt.BOT_COMMANDS["zh"], 7, None),
+    ]
+    assert _levels(bot_log).count(logging.WARNING) == 1

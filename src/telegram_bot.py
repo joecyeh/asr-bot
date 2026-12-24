@@ -19,8 +19,15 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from time import monotonic
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import (
+    BotCommand,
+    BotCommandScopeChat,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Update,
+)
 from telegram.constants import ParseMode
+from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -495,6 +502,25 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(tt.HELP_TEXT[_user_lang(update.effective_user)])
 
 
+def _command_menu(lang: str) -> list[BotCommand]:
+    return [BotCommand(cmd, desc) for cmd, desc in tt.BOT_COMMANDS[lang]]
+
+
+async def _register_user_command_menu(bot, user_id: int, lang: str) -> None:
+    """
+    Give someone who chose a language a command menu of their own in it: Telegram
+    prefers the menu of a chat over the default ones it picks by app language, and a
+    private chat's ID is the user's ID.
+
+    A failure only leaves the / menu in the other language (the messages themselves are
+    right), so it is logged and not retried; the next startup registers it again.
+    """
+    try:
+        await bot.set_my_commands(_command_menu(lang), scope=BotCommandScopeChat(chat_id=user_id))
+    except TelegramError as e:
+        _get_logger().warning(f"Registering the command menu of user {user_id} failed: {e}")
+
+
 async def cmd_language(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle the /language command: show the two language buttons."""
     if await _reject_if_unauthorized(update):
@@ -536,6 +562,7 @@ async def handle_language_callback(
         logger.error(f"Saving the language choice of user {user.id} failed: {e}")
         await query.edit_message_text(tt.LANGUAGE_NOT_SAVED[_user_lang(user)])
         return
+    await _register_user_command_menu(context.bot, user.id, lang)
     await query.edit_message_text(tt.LANGUAGE_SET[lang])
 
 
@@ -1249,14 +1276,19 @@ def create_bot(model, config: AppConfig) -> Application:
         cleanup_stale_shared_files(config.telegram_local_dir, config.telegram_bot_token, 0.0)
 
     async def _register_commands(application: Application) -> None:
-        """Register the Telegram command menu at startup (the suggestions shown when the user types /)."""
-        from telegram import BotCommand
-
-        commands = tt.BOT_COMMANDS["zh"]
-        await application.bot.set_my_commands(
-            [BotCommand(cmd, desc) for cmd, desc in commands]
+        """
+        Register the Telegram command menus at startup (the suggestions shown when the
+        user types /): English as the default and Traditional Chinese for apps set to
+        zh, then again the own menu of everyone who chose a language. Their menu hides
+        the defaults, so without this they would never see a command added later.
+        """
+        await application.bot.set_my_commands(_command_menu("en"))
+        await application.bot.set_my_commands(_command_menu("zh"), language_code="zh")
+        for user_id, lang in _user_languages.items():
+            await _register_user_command_menu(application.bot, user_id, lang)
+        logger.info(
+            f"Registered the default command menus and those of {len(_user_languages)} user(s)"
         )
-        logger.info(f"Registered {len(commands)} command menu entries")
         # A long-running container goes through the startup cleanup above only when it
         # restarts, so a daily cleanup runs as a backstop (24-hour threshold: temp files
         # in use are never that old, so they are not deleted)
