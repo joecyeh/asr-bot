@@ -169,7 +169,7 @@ def test_rejections_before_download():
         "⚠️ <b>不支援這種檔案</b>\n請傳音檔（m4a、mp3、ogg、flac、wav、opus、aac）或影片（mov、mp4、m4v、mkv、webm…）"
     )
     assert tt.UNKNOWN_FILE_TYPE == "⚠️ <b>認不出檔案類型</b>\n請上傳音檔或影片。"
-    assert tt.UNAUTHORIZED == "你沒有使用這個 Bot 的權限。"
+    assert tt.UNAUTHORIZED["zh"] == "你沒有使用這個 Bot 的權限。"
     assert tt.NOT_READY == "系統還在啟動，請稍後再試。"
 
 
@@ -308,7 +308,7 @@ def test_summary_notice_lists_at_most_three_damaged_spans(gaps, notice):
 
 
 def test_static_texts_have_no_html_special_chars():
-    static = [tt.START_TEXT, tt.HELP_TEXT, tt.no_audio_track("x.mov").replace("x.mov", "")]
+    static = [tt.START_TEXT, tt.HELP_TEXT["zh"], tt.no_audio_track("x.mov").replace("x.mov", "")]
     static += [desc for _, desc in tt.BOT_COMMANDS]
     for text in static:
         bare = text.replace("<b>", "").replace("</b>", "")

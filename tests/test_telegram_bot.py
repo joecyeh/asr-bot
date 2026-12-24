@@ -32,6 +32,18 @@ def _no_invalid_html_sent():
     assert not _html_violations, _html_violations
 
 
+@pytest.fixture(autouse=True)
+def _isolate_language_file(monkeypatch, tmp_path_factory):
+    """
+    Point the language file at an empty temp folder and start with nobody having chosen:
+    pressing a language button or calling create_bot would otherwise read and write the
+    real user_languages.json in the project root.
+    """
+    path = tmp_path_factory.mktemp("language") / "user_languages.json"
+    monkeypatch.setattr(tb, "_LANGUAGE_FILE", str(path))
+    monkeypatch.setattr(tb, "_user_languages", {})
+
+
 # A distinctive fake bot token: the shared directory's folder name is the token, so
 # leak checks grep the logs for it
 _TOKEN = "123456:TESTTOKENxyz"
@@ -237,24 +249,39 @@ class _FakeCallbackQuery:
         return self
 
 
-def _fake_update(user_id=42):
+def _fake_user(user_id=42, language_code=None):
+    """language_code is what the user's Telegram app reports; None when it gives none."""
+    return SimpleNamespace(id=user_id, full_name="Test User", language_code=language_code)
+
+
+def _fake_update(user_id=42, language_code=None):
     return SimpleNamespace(
-        effective_user=SimpleNamespace(id=user_id, full_name="Test User"),
+        effective_user=_fake_user(user_id, language_code),
         message=_FakeMessage(),
         callback_query=None,
     )
 
 
-def _fake_callback_update(data, user_id=42):
+def _fake_callback_update(data, user_id=42, language_code=None):
     return SimpleNamespace(
-        effective_user=SimpleNamespace(id=user_id, full_name="Test User"),
+        effective_user=_fake_user(user_id, language_code),
         message=None,
         callback_query=_FakeCallbackQuery(data),
     )
 
 
-def _fake_context(args=None):
-    return SimpleNamespace(args=args or [])
+class _MenuBot:
+    """Records each set_my_commands call as (commands, scope, language_code)."""
+
+    def __init__(self):
+        self.calls = []
+
+    async def set_my_commands(self, commands, scope=None, language_code=None):
+        self.calls.append(([(c.command, c.description) for c in commands], scope, language_code))
+
+
+def _fake_context(args=None, bot=None):
+    return SimpleNamespace(args=args or [], bot=bot or _MenuBot())
 
 
 # =====================================================
@@ -410,7 +437,7 @@ def test_process_audio_cancel_after_last_poll_discards_result(
 
         update = SimpleNamespace(
             message=_FakeMessage(),
-            effective_user=SimpleNamespace(id=42),
+            effective_user=_fake_user(),
         )
         context = SimpleNamespace(bot=_Bot())
         await tb._process_audio(
@@ -459,7 +486,7 @@ def test_process_audio_cancelled_during_download_skips_transcription(
 
         update = SimpleNamespace(
             message=_FakeMessage(),
-            effective_user=SimpleNamespace(id=42),
+            effective_user=_fake_user(),
         )
         context = SimpleNamespace(bot=_Bot())
         await tb._process_audio(
@@ -756,7 +783,7 @@ def test_process_audio_splits_processing_time_from_queue_wait(monkeypatch):
 
         update = SimpleNamespace(
             message=_Message(),
-            effective_user=SimpleNamespace(id=42),
+            effective_user=_fake_user(),
         )
         context = SimpleNamespace(bot=_Bot())
         first_entry, _ = tb._enqueue_transcription("first.m4a")
@@ -1082,6 +1109,7 @@ def test_process_audio_reports_error_when_processing_msg_fails(monkeypatch):
 
     class _User:
         id = 1
+        language_code = None
 
     class _Upd:
         message = _Msg()
@@ -1207,7 +1235,7 @@ def _run_audio(
             monkeypatch.setattr(tb, "extract_audio_track", extract)
         update = SimpleNamespace(
             message=message or _DocMessage(),
-            effective_user=SimpleNamespace(id=42),
+            effective_user=_fake_user(),
         )
         await tb._process_audio(
             update, SimpleNamespace(bot=_Bot()), file_id="f", file_name=file_name, file_size=5,
@@ -1509,7 +1537,7 @@ def test_static_texts_have_no_internal_terms():
             failing_query,
         )
     ]
-    texts = [tt.START_TEXT, tt.HELP_TEXT, *(desc for _, desc in tb.BOT_COMMANDS)]
+    texts = [tt.START_TEXT, tt.HELP_TEXT["zh"], *(desc for _, desc in tb.BOT_COMMANDS)]
     texts += tt.progress_plan(True) + tt.progress_plan(True, "local") + gpu_texts
     texts.append(tt.no_audio_track("x.mov").replace("x.mov", ""))
 
@@ -1884,10 +1912,14 @@ def test_create_bot_registers_no_model_handlers(monkeypatch):
         "q", User(42, "u", False), chat_instance="c", data="model:modal"
     ))
 
-    assert commands == {"start", "help", "status", "stop"}
-    assert not any(
-        h.check_update(old_button) for h in handlers if isinstance(h, CallbackQueryHandler)
-    )
+    language_button = Update(2, callback_query=CallbackQuery(
+        "q", User(42, "u", False), chat_instance="c", data="lang:en"
+    ))
+
+    assert commands == {"start", "help", "status", "stop", "language"}
+    callback_handlers = [h for h in handlers if isinstance(h, CallbackQueryHandler)]
+    assert not any(h.check_update(old_button) for h in callback_handlers)
+    assert any(h.check_update(language_button) for h in callback_handlers)
 
 
 def test_create_bot_sends_html_by_default(monkeypatch):
@@ -2631,7 +2663,7 @@ def test_cancelling_the_handler_during_extraction_is_not_swallowed(monkeypatch, 
         monkeypatch.setattr(tb, "_queue_notice_lock", asyncio.Lock())
         monkeypatch.setattr(tb, "_transcription_queue", tb.deque())
         monkeypatch.setattr(tb, "extract_audio_track", blocking_extract)
-        update = SimpleNamespace(message=_DocMessage(), effective_user=SimpleNamespace(id=42))
+        update = SimpleNamespace(message=_DocMessage(), effective_user=_fake_user())
         task = asyncio.create_task(tb._process_audio(
             update, SimpleNamespace(bot=_Bot()), file_id="f", file_name="IMG_9269.mov",
             file_size=5, video=True,
@@ -2728,7 +2760,7 @@ def test_video_without_audio_track_lets_the_next_file_run(monkeypatch, tmp_path)
         monkeypatch.setattr(tb, "transcribe_file", _ok_transcribe)
         monkeypatch.setattr(tb, "extract_audio_track", held_extract)
         video_update, audio_update = (
-            SimpleNamespace(message=message, effective_user=SimpleNamespace(id=42))
+            SimpleNamespace(message=message, effective_user=_fake_user())
             for message in (_DocMessage(), _SecondMessage())
         )
         context = SimpleNamespace(bot=_Bot())
@@ -2864,7 +2896,7 @@ def test_outsider_sending_an_unsupported_file_only_gets_unauthorized(monkeypatch
             continue
         update = _receive_update(attr, "evil.exe", user_id=999)
         asyncio.run(handler(update, _fake_context()))
-        assert update.message.replies == [tt.UNAUTHORIZED], attr
+        assert update.message.replies == [tt.UNAUTHORIZED["zh"]], attr
 
 
 def test_outsider_is_rejected_for_every_kind_without_logging_the_file_name(monkeypatch, bot_log):
@@ -2874,7 +2906,7 @@ def test_outsider_is_rejected_for_every_kind_without_logging_the_file_name(monke
         bot_log.clear()
         update = _receive_update(attr, name, user_id=999)
         asyncio.run(handler(update, _fake_context()))
-        assert update.message.replies == [tt.UNAUTHORIZED], attr
+        assert update.message.replies == [tt.UNAUTHORIZED["zh"]], attr
         assert not tb._transcription_queue, attr
         records = [(r.levelno, r.getMessage()) for r in bot_log.records]
         assert len(records) == 1 and records[0][0] == logging.WARNING, records
@@ -3181,3 +3213,224 @@ def test_local_engine_reports_damage_without_speech_as_damaged_audio(monkeypatch
     assert edits[-1] == tt.damaged_audio("a.m4a")
     assert not any("沒有偵測到語音" in e for e in edits)
     assert message.documents == []
+
+
+# --- Interface language: how it is decided, /language, where the choice is kept ---
+
+
+def _help_title(user_id=42, language_code=None):
+    """The first line of the /help reply to this user."""
+    update = _fake_update(user_id, language_code)
+    asyncio.run(tb.cmd_help(update, _fake_context()))
+    return update.message.replies[0].splitlines()[0]
+
+
+def _press_language(lang, user_id=42, language_code=None, bot=None):
+    """Press a language button; returns the callback query stand-in."""
+    update = _fake_callback_update(f"lang:{lang}", user_id, language_code)
+    asyncio.run(tb.handle_language_callback(update, _fake_context(bot=bot)))
+    return update.callback_query
+
+
+def _create_bot(monkeypatch):
+    """create_bot without the startup sweep of the dev machine's /tmp; the globals it sets are restored."""
+    monkeypatch.setattr(tb, "cleanup_stale_temp_files", lambda **k: None)
+    monkeypatch.setattr(tb, "_config", None)
+    monkeypatch.setattr(tb, "_model", None)
+    return tb.create_bot(model=object(), config=AppConfig(telegram_bot_token="123:abc"))
+
+
+def _levels(log):
+    return [record.levelno for record in log.records]
+
+
+_HELP_ZH, _HELP_EN = "<b>使用說明</b>", "<b>How to use</b>"
+_LANGUAGE_SET_EN = (
+    "Interface language set to English.\n"
+    "Files you have already sent keep their earlier language."
+)
+
+
+def test_language_follows_the_telegram_language_code_until_one_is_chosen():
+    for code in ("zh-hant", "zh-hans", "ZH", "zh", "", None):
+        assert _help_title(language_code=code) == _HELP_ZH, code
+    for code in ("en", "en-US", "ja"):
+        assert _help_title(language_code=code) == _HELP_EN, code
+
+
+def test_chosen_language_wins_over_the_telegram_language_code():
+    _press_language("en", user_id=42)
+    _press_language("zh", user_id=7)
+
+    assert _help_title(42, "zh-hant") == _HELP_EN
+    assert _help_title(7, "en") == _HELP_ZH
+
+
+def test_language_of_a_user_who_never_chose_follows_the_app_and_is_not_stored():
+    assert _help_title(42, "en") == _HELP_EN
+    assert _help_title(42, "zh-hant") == _HELP_ZH
+    assert not os.path.exists(tb._LANGUAGE_FILE)
+
+
+def test_language_menu_is_the_same_in_both_languages():
+    for code in (None, "en"):
+        update = _fake_update(language_code=code)
+        asyncio.run(tb.cmd_language(update, _fake_context()))
+
+        assert update.message.replies == ["<b>語言 / Language</b>"]
+        (row,) = update.message.reply_markups[0].inline_keyboard
+        assert [button.text for button in row] == ["繁體中文", "English"]
+        assert [button.callback_data for button in row] == ["lang:zh", "lang:en"]
+
+
+def test_outsider_asking_for_the_language_menu_only_gets_unauthorized(monkeypatch):
+    _whitelist_only_1(monkeypatch)
+    update = _fake_update(999, "en")
+    asyncio.run(tb.cmd_language(update, _fake_context()))
+
+    assert update.message.replies == ["You do not have permission to use this bot."]
+    assert update.message.reply_markups == [None]
+
+
+def test_language_button_switches_to_english():
+    query = _press_language("en", language_code="zh-hant")
+
+    assert query.edits == [_LANGUAGE_SET_EN]
+    assert _help_title(language_code="zh-hant") == _HELP_EN
+
+
+def test_language_button_switches_to_traditional_chinese():
+    query = _press_language("zh", language_code="en")
+
+    assert query.edits == ["介面語言已改為繁體中文。\n已經送出的檔案會沿用原本的語言。"]
+    assert _help_title(language_code="en") == _HELP_ZH
+
+
+def test_language_button_on_someone_elses_menu_changes_only_the_presser():
+    menu = _fake_update(user_id=1)
+    asyncio.run(tb.cmd_language(menu, _fake_context()))
+    _press_language("en", user_id=2)
+
+    assert _help_title(2) == _HELP_EN
+    assert _help_title(1) == _HELP_ZH
+    with open(tb._LANGUAGE_FILE, encoding="utf-8") as f:
+        assert f.read() == '{"2": "en"}'
+
+
+def test_outsider_pressing_a_language_button_changes_nothing(monkeypatch):
+    _whitelist_only_1(monkeypatch)
+    bot = _MenuBot()
+    query = _press_language("en", user_id=999, bot=bot)
+
+    assert query.answers == [("你沒有使用這個 Bot 的權限。", True)]
+    assert query.edits == []
+    assert not os.path.exists(tb._LANGUAGE_FILE)
+    assert bot.calls == []
+    again = _fake_update(999)
+    asyncio.run(tb.cmd_language(again, _fake_context()))
+    assert again.message.replies == ["你沒有使用這個 Bot 的權限。"]
+
+
+def test_language_choices_are_written_to_the_file():
+    import json
+
+    _press_language("en", user_id=42)
+    _press_language("zh", user_id=7)
+
+    with open(tb._LANGUAGE_FILE, encoding="utf-8") as f:
+        assert json.load(f) == {"42": "en", "7": "zh"}
+    assert os.listdir(os.path.dirname(tb._LANGUAGE_FILE)) == ["user_languages.json"]
+
+
+def test_language_choices_are_read_back_at_startup(monkeypatch):
+    with open(tb._LANGUAGE_FILE, "w", encoding="utf-8") as f:
+        f.write('{"42": "en"}')
+
+    _create_bot(monkeypatch)
+
+    assert _help_title(42) == _HELP_EN
+    assert _help_title(7) == _HELP_ZH
+
+
+def test_language_file_is_in_the_project_root_whatever_the_working_directory(tmp_path):
+    # The path is set on import, so the bot is imported from another directory
+    project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+    path = subprocess.run(
+        [sys.executable, "-c", "import src.telegram_bot as tb; print(tb._LANGUAGE_FILE)"],
+        cwd=tmp_path, env={**os.environ, "PYTHONPATH": project_root},
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+
+    assert path == os.path.join(project_root, "user_languages.json")
+    assert os.path.isfile(os.path.join(project_root, "main.py"))
+
+
+def _failing_replace(src, dst):
+    raise OSError(errno.EROFS, "Read-only file system")
+
+
+def test_language_that_cannot_be_saved_stays_as_it_was(monkeypatch, bot_log):
+    with open(tb._LANGUAGE_FILE, "wb") as f:
+        f.write(b'{"7": "en"}')
+    monkeypatch.setattr(tb.os, "replace", _failing_replace)
+    bot = _MenuBot()
+
+    query = _press_language("en", language_code="zh-hant", bot=bot)
+
+    assert query.edits == ["⚠️ <b>語言設定沒有儲存</b>\n請稍後再試一次。"]
+    assert _help_title(language_code="zh-hant") == _HELP_ZH
+    with open(tb._LANGUAGE_FILE, "rb") as f:
+        assert f.read() == b'{"7": "en"}'
+    assert _levels(bot_log).count(logging.ERROR) == 1
+    assert bot.calls == []
+
+
+def test_language_save_failure_is_reported_in_english_to_an_english_user(monkeypatch):
+    monkeypatch.setattr(tb.os, "replace", _failing_replace)
+
+    query = _press_language("zh", language_code="en")
+
+    assert query.edits == ["⚠️ <b>Language setting was not saved</b>\nPlease try again later."]
+    assert _help_title(language_code="en") == _HELP_EN
+
+
+def test_missing_language_file_is_not_a_warning_and_is_not_created(monkeypatch, bot_log):
+    _create_bot(monkeypatch)
+
+    assert logging.WARNING not in _levels(bot_log)
+    assert not os.path.exists(tb._LANGUAGE_FILE)
+
+
+@pytest.mark.parametrize(
+    "content", ["{not json", "[]", '{"42": "fr"}', '{"abc": "en"}', None],
+    ids=["not-json", "not-an-object", "unknown-language", "non-numeric-id", "a-folder"],
+)
+def test_broken_language_file_is_ignored_whole_and_does_not_stop_startup(monkeypatch, bot_log, content):
+    if content is None:
+        os.mkdir(tb._LANGUAGE_FILE)
+    else:
+        with open(tb._LANGUAGE_FILE, "w", encoding="utf-8") as f:
+            f.write(content)
+
+    _create_bot(monkeypatch)
+
+    assert _help_title(42) == _HELP_ZH
+    assert _levels(bot_log).count(logging.WARNING) == 1
+    if content is not None:
+        with open(tb._LANGUAGE_FILE, encoding="utf-8") as f:
+            assert f.read() == content
+
+
+def test_first_choice_after_a_broken_language_file_replaces_it(monkeypatch):
+    import json
+
+    with open(tb._LANGUAGE_FILE, "w", encoding="utf-8") as f:
+        f.write("{not json")
+    _create_bot(monkeypatch)
+
+    query = _press_language("en")
+
+    assert query.edits == [_LANGUAGE_SET_EN]
+    with open(tb._LANGUAGE_FILE, encoding="utf-8") as f:
+        assert json.load(f) == {"42": "en"}

@@ -7,6 +7,7 @@ locally first), runs speech recognition and sends back the transcript.
 
 import asyncio
 import itertools
+import json
 import os
 import uuid
 import shutil
@@ -408,6 +409,64 @@ def _get_logger():
     return get_logger(__name__, level)
 
 
+# Interface language each user chose with /language: a JSON object of Telegram user ID
+# -> "zh" or "en" in the project root (found from this file's location, so the host and
+# the container read the same file, whatever the working directory)
+_LANGUAGE_FILE = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "user_languages.json"
+)
+_user_languages: dict[int, str] = {}
+
+
+def _load_user_languages() -> dict[int, str]:
+    """
+    Read the language file. A missing file means nobody has chosen; one that cannot be
+    read or holds anything but user ID -> zh / en is ignored whole, with a warning, and
+    left as it is until the next choice replaces it.
+    """
+    try:
+        with open(_LANGUAGE_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict) or not all(
+            key.isascii() and key.isdigit() and value in ("zh", "en") for key, value in data.items()
+        ):
+            raise ValueError("its content is not user ID -> zh / en")
+        return {int(key): value for key, value in data.items()}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, RecursionError) as e:
+        _get_logger().warning(f"Ignoring the language file: {e}")
+        return {}
+
+
+def _save_user_language(user_id: int, lang: str) -> None:
+    """
+    Write every choice to a temp file next to the language file and replace the file
+    with it, so a process killed midway never leaves half a file; the choice counts only
+    once that worked. Nothing awaits in here, so two handlers cannot interleave.
+    """
+    chosen = {**_user_languages, user_id: lang}
+    temp_path = _LANGUAGE_FILE + ".tmp"
+    with open(temp_path, "w", encoding="utf-8") as f:
+        json.dump({str(key): value for key, value in chosen.items()}, f)
+    os.replace(temp_path, _LANGUAGE_FILE)
+    _user_languages[user_id] = lang
+
+
+def _user_lang(user) -> str:
+    """
+    The user's interface language, "zh" or "en": what they chose with /language, else
+    what their Telegram app reports (zh…, empty or missing: zh; anything else: en).
+    """
+    if user is None:
+        return "zh"
+    chosen = _user_languages.get(user.id)
+    if chosen:
+        return chosen
+    code = user.language_code or ""
+    return "zh" if not code or code.lower().startswith("zh") else "en"
+
+
 async def _reject_if_unauthorized(update: Update) -> bool:
     """Whitelist check: when TELEGRAM_ALLOWED_USER_IDS is not empty, reject every user not on it."""
     allowed = _config.telegram_allowed_user_ids if _config else frozenset()
@@ -419,7 +478,7 @@ async def _reject_if_unauthorized(update: Update) -> bool:
     _get_logger().warning(
         f"Unauthorized user {user.id if user else '(unknown)'}: audio request rejected"
     )
-    await update.message.reply_text(tt.UNAUTHORIZED)
+    await update.message.reply_text(tt.UNAUTHORIZED[_user_lang(user)])
     return True
 
 
@@ -434,7 +493,51 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Handle the /help command."""
-    await update.message.reply_text(tt.HELP_TEXT)
+    await update.message.reply_text(tt.HELP_TEXT[_user_lang(update.effective_user)])
+
+
+async def cmd_language(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle the /language command: show the two language buttons."""
+    if await _reject_if_unauthorized(update):
+        return
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton(label, callback_data=f"lang:{lang}")
+        for label, lang in tt.LANGUAGE_BUTTONS
+    ]])
+    await update.message.reply_text(tt.LANGUAGE_MENU, reply_markup=keyboard)
+
+
+async def handle_language_callback(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """
+    Handle a language button (data: lang:zh or lang:en): set the language of whoever
+    pressed it, not of whoever asked for the menu.
+
+    The data names nothing that changes between runs, so a menu left from before a
+    restart still works.
+    """
+    logger = _get_logger()
+    query = update.callback_query
+    user = update.effective_user
+
+    allowed = _config.telegram_allowed_user_ids if _config else frozenset()
+    if allowed and (user is None or user.id not in allowed):
+        logger.warning(
+            f"Unauthorized user {user.id if user else '(unknown)'}: language request rejected"
+        )
+        await query.answer(tt.UNAUTHORIZED[_user_lang(user)], show_alert=True)
+        return
+
+    await query.answer()
+    lang = query.data.split(":")[1]
+    try:
+        _save_user_language(user.id, lang)
+    except OSError as e:
+        logger.error(f"Saving the language choice of user {user.id} failed: {e}")
+        await query.edit_message_text(tt.LANGUAGE_NOT_SAVED[_user_lang(user)])
+        return
+    await query.edit_message_text(tt.LANGUAGE_SET[lang])
 
 
 # Bot command descriptions (registered with set_my_commands at startup)
@@ -629,7 +732,7 @@ async def handle_stop_callback(
         logger.warning(
             f"Unauthorized user {user.id if user else '(unknown)'}: stop request rejected"
         )
-        await query.answer(tt.UNAUTHORIZED, show_alert=True)
+        await query.answer(tt.UNAUTHORIZED[_user_lang(user)], show_alert=True)
         return
 
     await query.answer()
@@ -1137,12 +1240,13 @@ def create_bot(model, config: AppConfig) -> Application:
     Returns:
         Application: The Telegram Bot Application.
     """
-    global _model, _config, _active_transcription_name, _shutting_down
+    global _model, _config, _active_transcription_name, _shutting_down, _user_languages
     _model = model
     _config = config
     _shutting_down = False
     _transcription_queue.clear()
     _active_transcription_name = None
+    _user_languages = _load_user_languages()
 
     logger = get_logger(__name__, config.log_level)
     logger.info("Building the Telegram Bot...")
@@ -1213,7 +1317,9 @@ def create_bot(model, config: AppConfig) -> Application:
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("stop", cmd_stop))
+    app.add_handler(CommandHandler("language", cmd_language))
     app.add_handler(CallbackQueryHandler(handle_stop_callback, pattern=r"^stop:"))
+    app.add_handler(CallbackQueryHandler(handle_language_callback, pattern=r"^lang:(zh|en)\Z"))
 
     # Register the message handlers
     app.add_handler(MessageHandler(filters.VOICE, handle_voice))

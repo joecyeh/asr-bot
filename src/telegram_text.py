@@ -103,7 +103,10 @@ UNSUPPORTED_FILE = (
 )
 UNKNOWN_FILE_TYPE = f"{title_line('認不出檔案類型', icon='⚠️')}\n請上傳音檔或影片。"
 # Also used in callback pop-ups (no HTML parsing), so no tags
-UNAUTHORIZED = "你沒有使用這個 Bot 的權限。"
+UNAUTHORIZED = {
+    "zh": "你沒有使用這個 Bot 的權限。",
+    "en": "You do not have permission to use this bot.",
+}
 NOT_READY = "系統還在啟動，請稍後再試。"
 
 
@@ -318,17 +321,34 @@ START_TEXT = (
     "/help　使用說明"
 )
 
-HELP_TEXT = (
-    "<b>使用說明</b>\n\n"
-    "<b>怎麼傳</b>\n"
-    "1. 按住麥克風錄音，放開就送出\n"
-    "2. 或用迴紋針上傳音檔或影片（m4a、mp3、wav、ogg、mov、mp4…）\n"
-    "3. 等處理完成，我會傳回逐字稿 .txt\n\n"
-    "<b>指令</b>\n"
-    "/status　目前檔案、排隊件數與 GPU 狀態\n"
-    "/stop　選擇要停止的檔案；/stop all 全部停止\n\n"
-    "逐字稿會附上音檔長度、處理時間與語言。"
-)
+HELP_TEXT = {
+    "zh": (
+        "<b>使用說明</b>\n\n"
+        "<b>怎麼傳</b>\n"
+        "1. 按住麥克風錄音，放開就送出\n"
+        "2. 或用迴紋針上傳音檔或影片（m4a、mp3、wav、ogg、mov、mp4…）\n"
+        "3. 等處理完成，我會傳回逐字稿 .txt\n\n"
+        "<b>指令</b>\n"
+        "/status　目前檔案、排隊件數與 GPU 狀態\n"
+        "/stop　選擇要停止的檔案；/stop all 全部停止\n\n"
+        "逐字稿會附上音檔長度、處理時間與語言。"
+    ),
+    "en": (
+        "<b>How to use</b>\n\n"
+        "<b>Sending a recording</b>\n"
+        "• Hold the microphone button to record, then release to send\n"
+        "• Or tap the paperclip to upload an audio file or a video (m4a, mp3, wav, ogg, mov, mp4…)\n\n"
+        "When it is done, I will send back the transcript as a .txt file.\n\n"
+        "<b>Commands</b>\n"
+        "/status\n"
+        "Current file, queue and GPU status\n\n"
+        "/stop\n"
+        "Choose a file to stop\n"
+        "Type /stop all to stop everything\n\n"
+        "/language\n"
+        "Switch between Traditional Chinese and English"
+    ),
+}
 
 BOT_COMMANDS = [
     ("start", "開始使用"),
@@ -394,3 +414,19 @@ def stop_sent(name: str, active: bool) -> str:
 
 def stop_sent_all(count: int) -> str:
     return f"已送出停止：全部 {count} 件\n{_STOP_LATER}"
+
+
+# --- /language ---
+
+# One bilingual menu: whoever opens it may be stuck in a language they cannot read
+LANGUAGE_MENU = title_line("語言 / Language")
+LANGUAGE_BUTTONS = [("繁體中文", "zh"), ("English", "en")]
+# Shown in the language just chosen
+LANGUAGE_SET = {
+    "zh": "介面語言已改為繁體中文。\n已經送出的檔案會沿用原本的語言。",
+    "en": "Interface language set to English.\nFiles you have already sent keep their earlier language.",
+}
+LANGUAGE_NOT_SAVED = {
+    "zh": f"{title_line('語言設定沒有儲存', icon='⚠️')}\n請稍後再試一次。",
+    "en": f"{title_line('Language setting was not saved', icon='⚠️')}\nPlease try again later.",
+}

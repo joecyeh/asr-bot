@@ -143,6 +143,9 @@ envs/
 # Log of a bot run directly on the host (under Docker, use docker logs)
 bot.log
 
+# Interface language each user chose with /language (keyed by Telegram user ID)
+user_languages.json
+
 # Local AI and spec tool workflow data
 .claude/
 openspec/
