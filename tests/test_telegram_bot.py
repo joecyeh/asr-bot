@@ -28,6 +28,7 @@ def _isolate_shutdown_flag(monkeypatch):
 def _no_invalid_html_sent():
     """At the end of each test, check that no invalid Telegram HTML was sent (including paths where product code swallows the exception)."""
     _html_violations.clear()
+    _shown.clear()
     yield
     assert not _html_violations, _html_violations
 
@@ -206,6 +207,11 @@ def _check_telegram_html(text):
         _html_violations.append(text)
 
 
+# Everything the fakes showed a user in the current test: replies, edits, pop-ups,
+# button labels, and the names and captions of the files sent
+_shown = []
+
+
 class _FakeSentMessage:
     """The message object returned by reply_text, recording later edit_text contents."""
 
@@ -214,6 +220,7 @@ class _FakeSentMessage:
 
     async def edit_text(self, text):
         _check_telegram_html(text)
+        _shown.append(text)
         self.edits.append(text)
         return self
 
@@ -227,6 +234,9 @@ class _FakeMessage:
 
     async def reply_text(self, text, reply_markup=None):
         _check_telegram_html(text)
+        _shown.append(text)
+        if reply_markup is not None:
+            _shown.extend(button.text for row in reply_markup.inline_keyboard for button in row)
         self.replies.append(text)
         self.reply_markups.append(reply_markup)
         sent = _FakeSentMessage()
@@ -241,10 +251,13 @@ class _FakeCallbackQuery:
         self.edits = []
 
     async def answer(self, text=None, show_alert=False):
+        if text is not None:
+            _shown.append(text)
         self.answers.append((text, show_alert))
 
     async def edit_message_text(self, text, **kwargs):
         _check_telegram_html(text)
+        _shown.append(text)
         self.edits.append(text)
         return self
 
@@ -1164,6 +1177,7 @@ class _DocMessage(_FakeMessage):
 
     async def reply_document(self, document, filename, caption=None):
         _check_telegram_html(caption)
+        _shown.extend([filename, caption])
         self.documents.append(filename)
         self.captions = getattr(self, "captions", []) + [caption]
 
@@ -1201,7 +1215,7 @@ def _fake_extract(tmp_path, seen=None):
 def _run_audio(
     monkeypatch, model, fake_transcribe, after=None, message=None, config=None,
     file_name="a.m4a", probe=True, tmp_path=None, local_path=None, video=False, extract=None,
-    download=None,
+    download=None, user=None,
 ):
     """
     Run _process_audio once on a real worker thread and return the stand-in user message.
@@ -1210,6 +1224,7 @@ def _run_audio(
     file is written to tmp_path/<token>/<local_path> and getFile returns its container path.
     video: process it as a video; extract replaces extract_audio_track (default
     _fake_extract, needs tmp_path). download replaces the HTTP download (async, gets the path).
+    user: who sends the file (default _fake_user(): user 42, no language code).
     """
     if video and extract is None:
         extract = _fake_extract(tmp_path)
@@ -1247,7 +1262,7 @@ def _run_audio(
             monkeypatch.setattr(tb, "extract_audio_track", extract)
         update = SimpleNamespace(
             message=message or _DocMessage(),
-            effective_user=_fake_user(),
+            effective_user=user or _fake_user(),
         )
         await tb._process_audio(
             update, SimpleNamespace(bot=_Bot()), file_id="f", file_name=file_name, file_size=5,
@@ -1696,7 +1711,7 @@ class _GpuStatusModel:
         return self._status
 
 
-def _status_reply(monkeypatch, model, engine="modal", queue=(), active=None):
+def _status_reply(monkeypatch, model, engine="modal", queue=(), active=None, language_code=None):
     async def immediate_to_thread(func, *args, **kwargs):
         return func(*args, **kwargs)
 
@@ -1705,7 +1720,7 @@ def _status_reply(monkeypatch, model, engine="modal", queue=(), active=None):
     monkeypatch.setattr(tb, "_transcription_queue", tb.deque(tb._QueuedTranscription(n) for n in queue))
     monkeypatch.setattr(tb, "_active_transcription_name", active)
     monkeypatch.setattr(tb.asyncio, "to_thread", immediate_to_thread)
-    update = _fake_update()
+    update = _fake_update(language_code=language_code)
     asyncio.run(tb.cmd_status(update, None))
     return update.message.replies[-1]
 
@@ -2094,11 +2109,19 @@ def test_cmd_status_full_layout_with_current_step(monkeypatch):
     )
 
 
-def _status_in_slot(monkeypatch, stages=(), name="voice.ogg", waiting=()):
-    """/status lines while `name` holds the transcription slot after reporting `stages`."""
+def _status_in_slot(
+    monkeypatch, stages=(), name="voice.ogg", waiting=(), language_code=None, gpu=None,
+):
+    """
+    /status lines while `name` holds the transcription slot after reporting `stages`.
+
+    The asker (language_code) is also the one who sent `name`; gpu is the remote GPU
+    status (default: starting).
+    """
     from src.modal_remote import RemoteGpuStatus
 
-    status_obj = tb._TranscriptionStatus(_FakeSentMessage(), name)
+    job_lang = tb._user_lang(_fake_user(language_code=language_code))
+    status_obj = tb._TranscriptionStatus(_FakeSentMessage(), name, job_lang)
 
     async def scenario():
         await status_obj.begin(enable_vocal_separation=True)
@@ -2112,12 +2135,12 @@ def _status_in_slot(monkeypatch, stages=(), name="voice.ogg", waiting=()):
 
     queue = tb.deque(tb._QueuedTranscription(display_name=n) for n in (name, *waiting))
     monkeypatch.setattr(tb, "_config", AppConfig())
-    monkeypatch.setattr(tb, "_model", _GpuStatusModel(RemoteGpuStatus("starting")))
+    monkeypatch.setattr(tb, "_model", _GpuStatusModel(gpu or RemoteGpuStatus("starting")))
     monkeypatch.setattr(tb, "_transcription_queue", queue)
     monkeypatch.setattr(tb, "_active_transcription_name", name)
     monkeypatch.setattr(tb, "_active_status", status_obj)
     monkeypatch.setattr(tb.asyncio, "to_thread", immediate_to_thread)
-    update = _fake_update()
+    update = _fake_update(language_code=language_code)
     asyncio.run(tb.cmd_status(update, None))
     return update.message.replies[-1].splitlines()
 
@@ -3527,3 +3550,433 @@ def test_startup_goes_on_when_one_users_command_menu_cannot_be_registered(monkey
         (tt.BOT_COMMANDS["zh"], 7, None),
     ]
     assert _levels(bot_log).count(logging.WARNING) == 1
+
+
+# --- A job keeps the language it was received in; everything else follows the asker ---
+
+
+class _LoopDocMessage(_DocMessage):
+    """Also remembers the event loop, so the fake transcription's worker thread can run a handler on it."""
+
+    async def reply_text(self, text, reply_markup=None):
+        self.loop = asyncio.get_running_loop()
+        return await super().reply_text(text, reply_markup)
+
+
+def _on_loop(message, coroutine):
+    """Run a handler on the bot's event loop from the worker thread and wait for it."""
+    return asyncio.run_coroutine_threadsafe(coroutine, message.loop).result(timeout=5)
+
+
+def _hello(**fields):
+    from src.transcriber import TranscriptResult
+
+    return TranscriptResult(text="你好", formatted_text="你好", language="zh", **fields)
+
+
+def _english():
+    return _fake_user(language_code="en")
+
+
+def test_job_keeps_its_language_when_the_sender_switches_midway(monkeypatch):
+    from src.modal_remote import RemoteGpuStatus
+
+    message = _LoopDocMessage()
+    status = _fake_update(language_code="zh-hant")
+
+    def fake_transcribe(model, path, config, cancel_event=None, on_progress=None):
+        _send_stage(on_progress, "轉檔")
+        press = _fake_callback_update("lang:en", language_code="zh-hant")
+        _on_loop(message, tb.handle_language_callback(press, _fake_context()))
+        _send_stage(on_progress, "語音辨識")
+        return _hello()
+
+    async def ask_status():
+        await tb.cmd_status(status, None)
+
+    model = _GpuStatusModel(RemoteGpuStatus("idle", containers=0))
+    _run_audio(
+        monkeypatch, model, fake_transcribe, message=message, after=ask_status,
+        user=_fake_user(language_code="zh-hant"),
+    )
+    second = _run_audio(
+        monkeypatch, model, lambda *a, **k: _hello(), file_name="b.m4a",
+        user=_fake_user(language_code="zh-hant"),
+    )
+
+    edits = message.sent[0].edits
+    assert any("→ 語音辨識" in e for e in edits)
+    assert not any("Transcri" in e for e in edits)
+    assert edits[-1].startswith("✅ <b>轉錄完成</b>　a.m4a")
+    assert message.documents == ["a_逐字稿.txt"]
+    assert message.captions == ["逐字稿：a.m4a"]
+    assert status.message.replies[0].startswith("<b>Status</b>")
+    assert second.replies[0].startswith("<b>Receiving</b>　b.m4a")
+
+
+def test_english_job_is_english_from_receipt_to_transcript(monkeypatch):
+    def fake_transcribe(model, path, config, cancel_event=None, on_progress=None):
+        for stage in ("轉檔", "語音辨識 第 1／2 段"):
+            _send_stage(on_progress, stage)
+        return _hello()
+
+    message = _run_audio(monkeypatch, _RemoteModel(), fake_transcribe, user=_english())
+
+    assert message.replies == ["<b>Receiving</b>　a.m4a\nDownloading and checking the file…"]
+    edits = message.sent[0].edits
+    conversion = next(i for i, e in enumerate(edits) if "→ Conversion" in e)
+    recognition = next(i for i, e in enumerate(edits) if "→ Speech recognition　▱▱ 1/2" in e)
+    assert conversion < recognition
+    assert edits[-1].startswith("✅ <b>Transcription complete</b>　a.m4a")
+    assert "Audio length: 5 sec" in edits[-1].splitlines()
+    assert message.documents == ["a_transcript.txt"]
+    assert message.captions == ["Transcript: a.m4a"]
+
+
+def test_stop_reply_follows_the_presser_and_the_stopped_file_keeps_its_own_language(monkeypatch):
+    from src.transcriber import TranscriptionCancelled
+
+    message = _LoopDocMessage()
+    menu = _fake_update(user_id=2, language_code="en")
+    pressed = {}
+
+    def fake_transcribe(model, path, config, cancel_event=None, on_progress=None):
+        _on_loop(message, tb.cmd_stop(menu, _fake_context([])))
+        (button,) = menu.message.reply_markups[0].inline_keyboard[0]
+        pressed["label"] = button.text
+        press = _fake_callback_update(button.callback_data, user_id=2, language_code="en")
+        _on_loop(message, tb.handle_stop_callback(press, _fake_context()))
+        pressed["result"] = press.callback_query.edits
+        raise TranscriptionCancelled("stop")
+
+    _run_audio(monkeypatch, _RemoteModel(), fake_transcribe, message=message, user=_fake_user(1))
+
+    assert menu.message.replies == ["<b>Which file should I stop?</b>"]
+    assert pressed["label"] == "a.m4a (transcribing)"
+    assert pressed["result"] == [
+        "Stop requested: a.m4a\nThe file being transcribed will stop within a few seconds."
+    ]
+    assert message.sent[0].edits[-1] == "<b>已取消</b>　a.m4a"
+
+
+def _raising(error):
+    def fake_transcribe(model, path, config, cancel_event=None, on_progress=None):
+        raise error
+
+    return fake_transcribe
+
+
+def _must_not_transcribe(*args, **kwargs):
+    pytest.fail("must not transcribe")
+
+
+def test_english_user_never_sees_chinese_on_any_path(monkeypatch, tmp_path):
+    from src.modal_remote import RemoteGpuStatus
+    from src.transcriber import TranscriptionCancelled, TranscriptResult
+
+    def staged(model, path, config, cancel_event=None, on_progress=None):
+        for stage in ("上傳中（12.34 MB）", "等待 GPU 啟動", "轉檔", "人聲分離", "語音辨識 第 1／2 段"):
+            _send_stage(on_progress, stage)
+        return _hello()
+
+    def stopped_at_the_end(model, path, config, cancel_event=None, on_progress=None):
+        cancel_event.set()
+        return _hello()
+
+    def send(transcribe, **kwargs):
+        return _run_audio(monkeypatch, _RemoteModel(), transcribe, user=_english(), **kwargs)
+
+    def english_update(user_id=42):
+        return _fake_update(user_id, "en")
+
+    # Every ending of a job
+    send(staged)
+    send(_raising(TranscriptionCancelled("stop")))
+    send(stopped_at_the_end)
+    send(lambda *a, **k: TranscriptResult())
+    send(_raising(RuntimeError("boom")))
+    send(_unreadable_transcribe)
+    send(lambda *a, **k: _hello(audio_damaged=True))
+    send(lambda *a, **k: _hello(audio_damaged=[(31.2, 36.5)]))
+    monkeypatch.setattr(tb, "_probe_duration_sec", lambda path: 18120.0)
+    send(_must_not_transcribe, probe=False)
+    send(
+        _must_not_transcribe, file_name="a.mov", tmp_path=tmp_path,
+        local_path="videos/file_7.mov", video=True, extract=_no_audio_extract,
+    )
+
+    # Stopped before the download
+    for config, megabytes in ((AppConfig(), 25), (_local_config(tmp_path), 2100)):
+        monkeypatch.setattr(tb, "_config", config)
+        asyncio.run(tb._process_audio(
+            english_update(), SimpleNamespace(), "f", "a.m4a", megabytes * 1024 * 1024
+        ))
+    monkeypatch.setattr(tb, "_config", AppConfig())
+    for file_name in ("notes.pdf", None):
+        update = english_update()
+        update.message.document = SimpleNamespace(file_name=file_name, file_id="f", file_size=1)
+        asyncio.run(tb.handle_document(update, _fake_context()))
+    monkeypatch.setattr(tb, "_config", None)
+    asyncio.run(tb._process_audio(english_update(), SimpleNamespace(), "f", "a.m4a", 5))
+    _whitelist_only_1(monkeypatch)
+    update = _receive_update("voice", "voice.ogg", user_id=999)
+    update.effective_user.language_code = "en"
+    asyncio.run(tb.handle_voice(update, _fake_context()))
+    outsider = _fake_callback_update(f"stop:{tb._STOP_MENU_NONCE}:1", user_id=999, language_code="en")
+    asyncio.run(tb.handle_stop_callback(outsider, _fake_context()))
+
+    # /start, /help, /status
+    monkeypatch.setattr(tb, "_config", AppConfig())
+    for command in (tb.cmd_start, tb.cmd_help):
+        asyncio.run(command(english_update(), _fake_context()))
+    snapshot = RemoteGpuStatus(
+        "snapshot", csv_row="NVIDIA L40S, 18636, 46068, 87, 41", age_sec=12, ram_used_mb=6144
+    )
+    _status_reply(monkeypatch, _GpuStatusModel(RemoteGpuStatus("idle", containers=0)), language_code="en")
+    _status_reply(monkeypatch, _GpuStatusModel(RemoteGpuStatus("idle", containers=1)), language_code="en")
+    _status_reply(monkeypatch, _GpuStatusModel(error=ConnectionError("down")), language_code="en")
+    _status_reply(
+        monkeypatch, _GpuStatusModel(RemoteGpuStatus("starting")), queue=["a.m4a"], language_code="en"
+    )
+    _status_in_slot(
+        monkeypatch, ["語音辨識 第 3／8 段"], name="a.m4a", waiting=("b.m4a",), language_code="en",
+        gpu=snapshot,
+    )
+    _status_in_slot(monkeypatch, name="a.m4a", language_code="en")
+
+    # /stop
+    def stop(queue, active=None, args=(), data=None):
+        """Run /stop, or press the button with `data` (a function of the queue entries)."""
+        entries = [tb._QueuedTranscription(display_name=name) for name in queue]
+        monkeypatch.setattr(tb, "_transcription_queue", tb.deque(entries))
+        monkeypatch.setattr(tb, "_active_transcription_name", active)
+        if data is None:
+            return asyncio.run(tb.cmd_stop(english_update(), _fake_context(list(args))))
+        press = _fake_callback_update(data(entries), language_code="en")
+        asyncio.run(tb.handle_stop_callback(press, _fake_context()))
+
+    nonce = tb._STOP_MENU_NONCE
+    stop([])
+    stop(["a.m4a", "b.m4a"], active="a.m4a")
+    stop(["a.m4a", "b.m4a"], active="a.m4a", data=lambda e: f"stop:{nonce}:{e[0].seq}")
+    stop(["a.m4a", "b.m4a"], active="a.m4a", data=lambda e: f"stop:{nonce}:{e[1].seq}")
+    stop(["a.m4a", "b.m4a", "c.m4a"], active="a.m4a", data=lambda e: f"stop:{nonce}:all:{e[2].seq}")
+    stop(["a.m4a", "b.m4a", "c.m4a"], active="a.m4a", args=["all"])
+    stop(["a.m4a"], data=lambda e: f"stop:deadbeef:{e[0].seq}")
+    stop(["a.m4a"], data=lambda e: f"stop:{nonce}:all:0")
+    stop(["a.m4a"], data=lambda e: f"stop:{nonce}:0")
+
+    assert len(_shown) > 60  # every path above showed something
+    for text in _shown:
+        fixed = text.replace("語言 / Language", "")
+        assert not re.search("[\u3400-\u9fff：（）／、，。～｜]", fixed), text
+
+
+def test_english_messages_escape_the_file_name(monkeypatch):
+    from src.transcriber import TranscriptionCancelled
+
+    evil, safe = "a<b>&c.m4a", "a&lt;b&gt;&amp;c.m4a"
+
+    def fake_transcribe(model, path, config, cancel_event=None, on_progress=None):
+        _send_stage(on_progress, "人聲分離")
+        return _hello()
+
+    done = _run_audio(monkeypatch, _RemoteModel(), fake_transcribe, file_name=evil, user=_english())
+    cancelled = _run_audio(
+        monkeypatch, _RemoteModel(), _raising(TranscriptionCancelled("stop")), file_name=evil,
+        user=_english(),
+    )
+    entry = tb._QueuedTranscription(display_name=evil)
+    monkeypatch.setattr(tb, "_transcription_queue", tb.deque([entry]))
+    monkeypatch.setattr(tb, "_active_transcription_name", evil)
+    press = _fake_callback_update(f"stop:{tb._STOP_MENU_NONCE}:{entry.seq}", language_code="en")
+    asyncio.run(tb.handle_stop_callback(press, _fake_context()))
+
+    progress = next(e for e in done.sent[0].edits if "→ Vocal separation" in e)
+    messages = [progress, done.sent[0].edits[-1], cancelled.sent[0].edits[-1], press.callback_query.edits[-1]]
+    assert messages[1].startswith("✅ <b>Transcription complete</b>")
+    assert messages[2].startswith("<b>Cancelled</b>")
+    assert messages[3].startswith("Stop requested: ")
+    for text in messages:
+        assert safe in text and evil not in text
+
+
+@pytest.mark.parametrize("ahead, counted", [(2, "2 files ahead"), (1, "1 file ahead")])
+def test_english_queue_notice_counts_the_files_ahead(monkeypatch, ahead, counted):
+    class _Bot:
+        async def get_file(self, file_id, **kwargs):
+            raise RuntimeError("the test ends at the download")
+
+    async def scenario():
+        monkeypatch.setattr(tb, "_config", AppConfig())
+        monkeypatch.setattr(tb, "_queue_notice_lock", asyncio.Lock())
+        waiting = [tb._QueuedTranscription(f"{i}.m4a") for i in range(ahead)]
+        monkeypatch.setattr(tb, "_transcription_queue", tb.deque(waiting))
+        update = _fake_update(language_code="en")
+        await tb._process_audio(update, SimpleNamespace(bot=_Bot()), "f", "voice.ogg", 5)
+        return update.message.replies[0]
+
+    assert asyncio.run(scenario()) == (
+        f"<b>Queued</b>　voice.ogg\n{counted}. This one starts automatically when its turn comes."
+    )
+
+
+def test_english_transcript_file_is_named_after_the_upload(monkeypatch):
+    def documents(file_name, user):
+        return _run_audio(
+            monkeypatch, _RemoteModel(), lambda *a, **k: _hello(), file_name=file_name, user=user,
+        ).documents
+
+    assert documents("a.m4a", _english()) == ["a_transcript.txt"]
+    assert documents("voice.ogg", _english()) == ["voice_transcript.txt"]
+    assert documents("a.m4a", _fake_user()) == ["a_逐字稿.txt"]
+
+
+def test_english_file_too_large_replies(monkeypatch, tmp_path):
+    def reply(config, megabytes):
+        monkeypatch.setattr(tb, "_config", config)
+        update = _fake_update(language_code="en")
+        asyncio.run(tb._process_audio(update, SimpleNamespace(), "f", "a.m4a", megabytes * 1024 * 1024))
+        return update.message.replies
+
+    assert reply(_local_config(tmp_path), 2100) == [
+        "⚠️ <b>File too large</b> (about 2100 MB)\n"
+        "It is over the current download limit of 2000 MB.\n"
+        "Please process this file in CLI mode instead."
+    ]
+    assert reply(AppConfig(), 25) == [
+        "⚠️ <b>File too large</b> (about 25 MB)\n"
+        "It is over the current download limit of 20 MB.\n"
+        "Compress it at a lower bitrate and send it again (for example opus or m4a at 32-64 kbps; "
+        "a 1-hour recording is about 15-28 MB), process the original file in CLI mode, "
+        "or self-host a Bot API server to lift the limit (see docker-compose.yml)."
+    ]
+
+
+# --- English /status ---
+
+
+def test_english_status_full_layout_with_current_step(monkeypatch):
+    from src.modal_remote import RemoteGpuStatus
+
+    gpu = RemoteGpuStatus(
+        "snapshot", csv_row="NVIDIA L40S, 18636, 46068, 87, 41", age_sec=12, ram_used_mb=6144
+    )
+    lines = _status_in_slot(
+        monkeypatch, ["語音辨識 第 3／8 段"], waiting=("b", "c"), language_code="en", gpu=gpu,
+    )
+
+    assert lines == [
+        "<b>Status</b>",
+        "",
+        "Model: MOSS",
+        "Transcribing: voice.ogg",
+        "Step: Speech recognition 3/8",
+        "Queued: 2 files",
+        "",
+        "GPU: NVIDIA L40S (updated 12 sec ago)",
+        "VRAM: 18.2 / 45.0 GB (40%)",
+        "Usage: 87% | Temperature: 41°C",
+        "RAM: 6.0 / 16.0 GB (38%)",
+    ]
+
+
+def test_english_status_step_line_for_each_step(monkeypatch):
+    stages = ["上傳中（12.34 MB）", "等待 GPU 啟動", "轉檔", "人聲分離", "語音辨識"]
+    steps = [
+        "Preparing", "Upload 12.34 MB", "GPU startup", "Conversion", "Vocal separation",
+        "Speech recognition",
+    ]
+    for count, step in enumerate(steps):
+        lines = _status_in_slot(monkeypatch, stages[:count], language_code="en")
+        assert lines[2:4] == ["Transcribing: voice.ogg", f"Step: {step}"]
+
+
+def test_english_status_preparing_idle_and_one_queued(monkeypatch):
+    from src.modal_remote import RemoteGpuStatus
+
+    model = _GpuStatusModel(RemoteGpuStatus("starting"))
+    preparing = _status_reply(monkeypatch, model, queue=["voice.ogg"], language_code="en")
+    idle = _status_reply(monkeypatch, model, language_code="en")
+    one_queued = _status_in_slot(monkeypatch, name="a.ogg", waiting=("b.ogg",), language_code="en")
+
+    assert "Preparing: voice.ogg" in preparing.splitlines()
+    assert "Queued: no other files" in preparing.splitlines() and "Step:" not in preparing
+    assert "Idle" in idle.splitlines() and "Queued" not in idle
+    assert "Queued: 1 file" in one_queued
+
+
+@pytest.mark.parametrize(
+    "model, gpu_line",
+    [
+        (lambda status: _GpuStatusModel(status("starting")), "GPU: starting up"),
+        (lambda status: _GpuStatusModel(status("idle", containers=1)), "GPU: idle (shuts down after 2 min idle)"),
+        (lambda status: _GpuStatusModel(status("idle", containers=0)), "GPU: off (not billed)"),
+        (lambda status: _GpuStatusModel(error=ConnectionError("down")), "GPU: status check failed (ConnectionError)"),
+    ],
+    ids=["starting", "idle", "off", "query-failed"],
+)
+def test_english_status_gpu_line_without_a_snapshot(monkeypatch, model, gpu_line):
+    from src.modal_remote import RemoteGpuStatus
+
+    lines = _status_reply(monkeypatch, model(RemoteGpuStatus), language_code="en").splitlines()
+
+    assert lines[-1] == gpu_line
+    assert "" not in lines and not any(line.startswith("RAM") for line in lines)
+
+
+def test_english_status_of_the_local_engine_shows_this_machine(monkeypatch):
+    _local_hardware(monkeypatch)
+
+    lines = _status_reply(monkeypatch, object(), engine="local", language_code="en").splitlines()
+
+    assert lines == [
+        "<b>Status</b>",
+        "",
+        "Model: MOSS",
+        "Idle",
+        "",
+        "GPU: NVIDIA GeForce RTX 4060",
+        "VRAM: 2.1 / 8.0 GB (26%)",
+        "Usage: 3% | Temperature: 45°C",
+        "RAM: 3.0 / 7.0 GB (43%)",
+    ]
+
+
+# --- English jobs: only the damage marker of the transcript is translated ---
+
+
+def test_english_transcript_translates_only_the_damage_marker(monkeypatch):
+    from src.asr_base import ASRSegment
+    from src.transcriber import TranscriptResult
+
+    spoken = "[Speaker 1] [00:00 - 00:30]  你好"
+
+    def transcript(user, formatted_text, audio_damaged):
+        result = TranscriptResult(
+            text="你好",
+            formatted_text=formatted_text,
+            language="zh",
+            time_stamps=[ASRSegment(text="你好", start_time=0.0, end_time=30.0, speaker="Speaker 1")],
+            audio_damaged=audio_damaged,
+        )
+        message = _run_audio(
+            monkeypatch, _RemoteModel(), lambda *a, **k: result, message=_ContentDocMessage(), user=user,
+        )
+        return message.contents, message.sent[0].edits[-1], result
+
+    marked = f"{spoken}\n[00:31 - 00:37]（這段聲音損壞，無法辨識）"
+    zh_file, zh_summary, _ = transcript(_fake_user(), marked, [(31.2, 36.5)])
+    en_file, en_summary, en_result = transcript(_english(), marked, [(31.2, 36.5)])
+
+    assert zh_file == [marked + "\n"]
+    assert en_file == [
+        f"{spoken}\n[00:31 - 00:37] (this part of the audio is damaged and could not be transcribed)\n"
+    ]
+    assert "字數：2 字" in zh_summary.splitlines()
+    assert "Characters: 2" in en_summary.splitlines()
+    assert en_result.formatted_text == marked
+
+    intact_zh, _, _ = transcript(_fake_user(), spoken, False)
+    intact_en, _, _ = transcript(_english(), spoken, False)
+    assert intact_en == intact_zh == [spoken + "\n"]

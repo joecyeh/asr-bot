@@ -54,7 +54,7 @@ from .gpu_status import format_gpu_rows, format_ram_line, query_nvidia_smi, read
 from .logger import get_logger
 from . import telegram_text as tt
 from .remote_contract import CONTAINER_MEMORY_MB, SCALEDOWN_WINDOW_SEC
-from .transcriber import TranscriptionCancelled, TranscriptResult, transcribe_file
+from .transcriber import DAMAGE_MARK, TranscriptionCancelled, TranscriptResult, transcribe_file
 
 
 # Model instance (injected by setup_bot)
@@ -195,12 +195,15 @@ class _TranscriptionStatus:
     skipped; a stage edit already in flight finishes first and the final message comes
     after it, so a late stage can never overwrite the final message.
 
-    The message is the step list, redrawn on every new stage.
+    The message is the step list, redrawn on every new stage, in the language the
+    job was received in: a background edit has no update to read the sender's
+    language from, and one message must not change language halfway.
     """
 
-    def __init__(self, message, display_name: str):
+    def __init__(self, message, display_name: str, lang: str = "zh"):
         self._message = message
         self._display_name = display_name
+        self._lang = lang
         self._lock = asyncio.Lock()
         self._finished = False
         self.duration_sec: float | None = None
@@ -210,12 +213,12 @@ class _TranscriptionStatus:
 
     def _render(self) -> str:
         return tt.render_progress(
-            self._display_name, self._plan, self._events, self.duration_sec
+            self._display_name, self._plan, self._events, self.duration_sec, self._lang
         )
 
-    def step_label(self) -> str | None:
-        """The current step for the /status step line; None before any stage."""
-        return tt.progress_step_label(self._events)
+    def step_label(self, lang: str = "zh") -> str | None:
+        """The current step for the /status step line, in the asker's language; None before any stage."""
+        return tt.progress_step_label(self._events, lang)
 
     async def begin(self, enable_vocal_separation: bool, engine: str = "modal") -> None:
         """Take the transcription slot and lay out the step list of the engine."""
@@ -299,13 +302,16 @@ def _finish_queue_entry(entry: _QueuedTranscription) -> None:
         _transcription_queue[0].turn.set()
 
 
-async def _send_queue_notice(update: Update, entry: _QueuedTranscription):
+async def _send_queue_notice(update: Update, entry: _QueuedTranscription, lang: str = "zh"):
     """Send the receipt notice in queue order; returns the Telegram message to edit later."""
     async with _queue_notice_lock:
         # If an earlier entry was rejected or cancelled while waiting for the notice, use
         # the actual position at the time of sending.
         ahead = list(_transcription_queue).index(entry)
-        notice = tt.queued(entry.display_name, ahead) if ahead else tt.receiving(entry.display_name)
+        notice = (
+            tt.queued(entry.display_name, ahead, lang) if ahead
+            else tt.receiving(entry.display_name, lang)
+        )
         return await update.message.reply_text(notice)
 
 
@@ -401,12 +407,14 @@ async def _run_transcription_worker(
         raise cancelled
 
 
-def _duration_limit_message(display_name: str, duration_sec: float | None, config) -> str | None:
+def _duration_limit_message(
+    display_name: str, duration_sec: float | None, config, lang: str = "zh"
+) -> str | None:
     """The rejection message when over the length limit; None when within it or when the length is unknown (None)."""
     limit = config.max_audio_duration_sec if config else 14400.0
     if duration_sec is None or duration_sec <= limit:
         return None
-    return tt.too_long(display_name, duration_sec, limit)
+    return tt.too_long(display_name, duration_sec, limit, lang)
 
 
 def _get_logger():
@@ -494,7 +502,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
     logger.info(f"User {user.id} ({user.full_name}) started the bot")
 
-    await update.message.reply_text(tt.START_TEXT["zh"])
+    await update.message.reply_text(tt.START_TEXT[_user_lang(user)])
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -574,45 +582,47 @@ def _engine_display(engine: str) -> str:
     return _ENGINE_DISPLAY.get(engine.lower(), engine)
 
 
-def _remote_gpu_status_text(query) -> str:
+def _remote_gpu_status_text(query, lang: str = "zh") -> str:
     """The remote engine's GPU lines; to users it is just the GPU, so the text never mentions the cloud or Modal."""
     try:
         status = query()
         if status.kind == "snapshot":
-            text = format_gpu_rows(status.csv_row, name_suffix=tt.gpu_snapshot_age(status.age_sec))
+            text = format_gpu_rows(
+                status.csv_row, name_suffix=tt.gpu_snapshot_age(status.age_sec, lang), lang=lang
+            )
             if status.ram_used_mb is not None:
-                text += "\n" + format_ram_line(status.ram_used_mb, CONTAINER_MEMORY_MB)
+                text += "\n" + format_ram_line(status.ram_used_mb, CONTAINER_MEMORY_MB, lang)
             return text
     except Exception as e:
-        return tt.gpu_query_failed(type(e).__name__)
+        return tt.gpu_query_failed(type(e).__name__, lang)
     if status.kind == "starting":
-        return tt.GPU_STARTING["zh"]
+        return tt.GPU_STARTING[lang]
     if status.containers:
-        return tt.gpu_idle(SCALEDOWN_WINDOW_SEC // 60)
-    return tt.GPU_OFF["zh"]
+        return tt.gpu_idle(SCALEDOWN_WINDOW_SEC // 60, lang)
+    return tt.GPU_OFF[lang]
 
 
 _LOCAL_GPU_QUERY_TIMEOUT_SEC = 10
 
 
-def _local_hardware_status_text() -> str:
+def _local_hardware_status_text(lang: str) -> str:
     """
     The local engine's GPU lines and RAM line: this machine as it is now, one block per
     card, the same whether a file is running or not. No "N 秒前更新" and none of the
     remote states (starting, idle, off).
     """
     try:
-        text = format_gpu_rows(query_nvidia_smi(timeout_sec=_LOCAL_GPU_QUERY_TIMEOUT_SEC))
+        text = format_gpu_rows(query_nvidia_smi(timeout_sec=_LOCAL_GPU_QUERY_TIMEOUT_SEC), lang=lang)
     except Exception as e:
-        text = tt.gpu_query_failed(type(e).__name__)
+        text = tt.gpu_query_failed(type(e).__name__, lang)
     try:
         used_mb, total_mb = read_meminfo_mb()
     except Exception:
         return text
-    return text + "\n" + format_ram_line(used_mb, total_mb)
+    return text + "\n" + format_ram_line(used_mb, total_mb, lang)
 
 
-def _hardware_status_text(engine: str, job_id) -> str:
+def _hardware_status_text(engine: str, job_id, lang: str) -> str:
     """
     The /status GPU block and RAM line, always of the computer that transcribes the audio.
 
@@ -620,8 +630,8 @@ def _hardware_status_text(engine: str, job_id) -> str:
     then runs no model, so its own GPU and RAM are never shown or read.
     """
     if engine == "local":
-        return _local_hardware_status_text()
-    return _remote_gpu_status_text(lambda: _model.remote_gpu_status(job_id))
+        return _local_hardware_status_text(lang)
+    return _remote_gpu_status_text(lambda: _model.remote_gpu_status(job_id), lang)
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -629,6 +639,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if await _reject_if_unauthorized(update):
         return
 
+    lang = _user_lang(update.effective_user)
     engine = _config.asr_engine if _config else "(未知)"
     # Read the job with the lines below, with no await in between: the GPU query
     # starts later on a worker thread, when the slot may already hold another file.
@@ -638,26 +649,26 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     queue_size = len(_transcription_queue)
 
     if active_name:
-        step = _active_status.step_label() if _active_status is not None else None
-        state = tt.status_state(active_name, active=True, step=step)
+        step = _active_status.step_label(lang) if _active_status is not None else None
+        state = tt.status_state(active_name, active=True, step=step, lang=lang)
         waiting = max(0, queue_size - 1)
     elif queue_size:
-        state = tt.status_state(_transcription_queue[0].display_name, active=False)
+        state = tt.status_state(_transcription_queue[0].display_name, active=False, lang=lang)
         waiting = max(0, queue_size - 1)
     else:
-        state = tt.status_state(None)
+        state = tt.status_state(None, lang=lang)
         waiting = None
 
     # The query runs on a worker thread so the event loop is not blocked; the remote
     # one reads the job taken above, so the GPU block belongs to the file shown.
-    gpu_text = await asyncio.to_thread(_hardware_status_text, engine, job_id)
+    gpu_text = await asyncio.to_thread(_hardware_status_text, engine, job_id, lang)
 
     await update.message.reply_text(
-        tt.render_status(_engine_display(engine), state, waiting, gpu_text)
+        tt.render_status(_engine_display(engine), state, waiting, gpu_text, lang)
     )
 
 
-def _stop_keyboard() -> InlineKeyboardMarkup | None:
+def _stop_keyboard(lang: str) -> InlineKeyboardMarkup | None:
     """Build the /stop buttons (one per file plus stop-all); None when the queue is empty."""
     entries = list(_transcription_queue)
     rows = []
@@ -665,7 +676,7 @@ def _stop_keyboard() -> InlineKeyboardMarkup | None:
         active = idx == 0 and bool(_active_transcription_name)
         rows.append([
             InlineKeyboardButton(
-                tt.stop_button(entry.display_name, active),
+                tt.stop_button(entry.display_name, active, lang),
                 callback_data=f"stop:{_STOP_MENU_NONCE}:{entry.seq}",
             )
         ])
@@ -677,16 +688,17 @@ def _stop_keyboard() -> InlineKeyboardMarkup | None:
         max_seq = max(e.seq for e in entries)
         rows.append([
             InlineKeyboardButton(
-                tt.STOP_ALL_BUTTON["zh"],
+                tt.STOP_ALL_BUTTON[lang],
                 callback_data=f"stop:{_STOP_MENU_NONCE}:all:{max_seq}",
             )
         ])
     return InlineKeyboardMarkup(rows)
 
 
-def _cancel_entries(target: str, max_seq: int | None = None) -> str:
+def _cancel_entries(target: str, max_seq: int | None = None, lang: str = "zh") -> str:
     """
-    Set the cancel flags and return the result text. target is "all" or a seq string.
+    Set the cancel flags and return the result text, in the language of whoever asked.
+    target is "all" or a seq string.
 
     max_seq: with target "all", only entries with seq <= max_seq are cancelled
     (the generation boundary of the button menu); None = no limit (a typed /stop all).
@@ -697,21 +709,23 @@ def _cancel_entries(target: str, max_seq: int | None = None) -> str:
     """
     entries = list(_transcription_queue)
     if not entries:
-        return tt.NOTHING_TO_STOP["zh"]
+        return tt.NOTHING_TO_STOP[lang]
     if target == "all":
         hit = [
             e for e in entries if max_seq is None or e.seq <= max_seq
         ]
         if not hit:
-            return tt.STOP_MENU_ALL_DONE["zh"]
+            return tt.STOP_MENU_ALL_DONE[lang]
         for e in hit:
             e.cancel_event.set()
-        return tt.stop_sent_all(len(hit))
+        return tt.stop_sent_all(len(hit), lang)
     for idx, e in enumerate(entries):
         if str(e.seq) == target:
             e.cancel_event.set()
-            return tt.stop_sent(e.display_name, active=idx == 0 and bool(_active_transcription_name))
-    return tt.STOP_ENTRY_GONE["zh"]
+            return tt.stop_sent(
+                e.display_name, active=idx == 0 and bool(_active_transcription_name), lang=lang
+            )
+    return tt.STOP_ENTRY_GONE[lang]
 
 
 async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -724,21 +738,22 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     logger = _get_logger()
     if await _reject_if_unauthorized(update):
         return
+    user = update.effective_user
+    lang = _user_lang(user)
 
     if context.args:
         target = context.args[0].strip().lower()
-        user = update.effective_user
         logger.info(
             f"User {user.id if user else '(unknown)'} asked to stop transcription: {target}"
         )
-        await update.message.reply_text(_cancel_entries(target))
+        await update.message.reply_text(_cancel_entries(target, lang=lang))
         return
 
-    keyboard = _stop_keyboard()
+    keyboard = _stop_keyboard(lang)
     if keyboard is None:
-        await update.message.reply_text(tt.NOTHING_TO_STOP["zh"])
+        await update.message.reply_text(tt.NOTHING_TO_STOP[lang])
         return
-    await update.message.reply_text(tt.STOP_MENU["zh"], reply_markup=keyboard)
+    await update.message.reply_text(tt.STOP_MENU[lang], reply_markup=keyboard)
 
 
 async def handle_stop_callback(
@@ -758,11 +773,12 @@ async def handle_stop_callback(
         return
 
     await query.answer()
+    lang = _user_lang(user)
     # callback data format: stop:<nonce>:<seq> or stop:<nonce>:all:<max_seq>
     parts = (query.data or "").split(":")
     if len(parts) < 3 or parts[1] != _STOP_MENU_NONCE:
         # An old menu from before a restart: seq has been reset, so do not act on it
-        await query.edit_message_text(tt.STOP_MENU_EXPIRED["zh"])
+        await query.edit_message_text(tt.STOP_MENU_EXPIRED[lang])
         return
     if parts[2] == "all":
         max_seq = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else None
@@ -773,7 +789,7 @@ async def handle_stop_callback(
         f"User {user.id if user else '(unknown)'} asked to stop transcription with a button: {target}"
         + (f" (seq<={limit})" if limit else "")
     )
-    await query.edit_message_text(_cancel_entries(target, max_seq=limit))
+    await query.edit_message_text(_cancel_entries(target, max_seq=limit, lang=lang))
 
 
 async def _process_audio(
@@ -798,8 +814,12 @@ async def _process_audio(
     logger = _get_logger()
     global _model, _config
 
+    # The sender's language now is this job's language for every message it sends, to
+    # the end: the sender switching midway does not change a file already sent
+    lang = _user_lang(update.effective_user)
+
     if _config is None:
-        await update.message.reply_text(tt.NOT_READY["zh"])
+        await update.message.reply_text(tt.NOT_READY[lang])
         return
 
     if await _reject_if_unauthorized(update):
@@ -815,7 +835,7 @@ async def _process_audio(
             else tt.TOO_LARGE_SELF_HOSTED_HINT
         )
         await update.message.reply_text(
-            tt.too_large(file_size / 1024 / 1024, limit_mb, hint["zh"])
+            tt.too_large(file_size / 1024 / 1024, limit_mb, hint[lang], lang)
         )
         return
 
@@ -833,8 +853,8 @@ async def _process_audio(
     try:
         # Receipt notices go out one by one in FIFO order, so concurrent API latency
         # cannot swap the order in which 2 and 3 are shown.
-        processing_msg = await _send_queue_notice(update, queue_entry)
-        status = _TranscriptionStatus(processing_msg, display_name)
+        processing_msg = await _send_queue_notice(update, queue_entry, lang)
+        status = _TranscriptionStatus(processing_msg, display_name, lang)
 
         # 1. Download the file
         # In local mode the server fetches the whole file from Telegram before it
@@ -909,7 +929,7 @@ async def _process_audio(
 
         # Length limit: the whole file is decoded into RAM and a very long file would
         # exhaust memory, so stop it before the transcription queue
-        limit_msg = _duration_limit_message(display_name, duration_sec, _config)
+        limit_msg = _duration_limit_message(display_name, duration_sec, _config, lang)
         if limit_msg:
             logger.warning(
                 f"Audio length {duration_sec:.0f}s is over the limit; transcription refused: {file_name or 'voice'}"
@@ -919,7 +939,7 @@ async def _process_audio(
 
         # /stop check: if cancelled during the download, do not take the transcription slot
         if queue_entry.cancel_event.is_set():
-            await status.finish(tt.cancelled(display_name))
+            await status.finish(tt.cancelled(display_name, lang))
             return
 
         # Download and checks are done: only the time from here until this file's turn
@@ -932,7 +952,7 @@ async def _process_audio(
         async with _transcription_slot(status, queue_entry):
             # Cancelled by /stop while queued: skip it when its turn comes
             if queue_entry.cancel_event.is_set():
-                await status.finish(tt.cancelled(display_name))
+                await status.finish(tt.cancelled(display_name, lang))
                 return
             # The engine named in the completion message
             engine_used = _config.asr_engine if _config else ""
@@ -942,14 +962,14 @@ async def _process_audio(
                 )
             except TranscriptionCancelled:
                 logger.info(f"Transcription cancelled by /stop: {display_name}")
-                await status.finish(tt.cancelled(display_name))
+                await status.finish(tt.cancelled(display_name, lang))
                 return
             # /stop can arrive after the client's last poll, while the finished result
             # is on its way back, so check once more before publishing: once a stop
             # was sent, no transcript goes out (as the stop reply promised)
             if queue_entry.cancel_event.is_set():
                 logger.info(f"Transcription finished but was cancelled by /stop; not sending it: {display_name}")
-                await status.finish(tt.cancelled(display_name))
+                await status.finish(tt.cancelled(display_name, lang))
                 return
 
         # Damage found at either step is noticed once; the transcription's value wins
@@ -959,7 +979,8 @@ async def _process_audio(
         if not result.text.strip() and not (result.formatted_text or "").strip():
             # The damaged part may be the one that held the speech, so not "no speech"
             await status.finish(
-                tt.damaged_audio(display_name) if audio_damaged else tt.no_speech(display_name)
+                tt.damaged_audio(display_name, lang) if audio_damaged
+                else tt.no_speech(display_name, lang)
             )
             return
 
@@ -970,10 +991,13 @@ async def _process_audio(
         temp_fd, temp_output = tempfile.mkstemp(suffix=".txt", prefix="transcript_")
         os.close(temp_fd)
 
+        # The transcript is what was said and is never translated. The one fixed text in
+        # it, the pipeline's marker of a damaged span, is replaced for an English job
+        file_text = output_text.replace(DAMAGE_MARK, tt.DAMAGE_MARK_EN) if lang == "en" else output_text
         with open(temp_output, "w", encoding="utf-8") as f:
-            f.write(output_text)
+            f.write(file_text)
             # End with a newline, as a text file should
-            if not output_text.endswith("\n"):
+            if not file_text.endswith("\n"):
                 f.write("\n")
 
         stem = os.path.splitext(file_name)[0] if file_name else "transcript"
@@ -999,13 +1023,14 @@ async def _process_audio(
                 _engine_display(engine_used) if engine_used else "",
                 queue_sec=queue_sec,
                 audio_damaged=audio_damaged,
+                lang=lang,
             )
         )
         with open(temp_output, "rb") as doc_file:
             await update.message.reply_document(
                 document=doc_file,
-                filename=tt.transcript_file_name(stem),
-                caption=tt.caption(display_name),
+                filename=tt.transcript_file_name(stem, lang),
+                caption=tt.caption(display_name, lang),
             )
         logger.info(f"Sent the transcript file ({char_count} characters)")
 
@@ -1014,7 +1039,7 @@ async def _process_audio(
         logger.warning(f"No usable audio track in the video ({e}): {_redact_token(src)}")
         try:
             # The user may have deleted the status message, as in the general error ending
-            await status.finish(tt.no_audio_track(display_name))
+            await status.finish(tt.no_audio_track(display_name, lang))
         except Exception:
             pass
 
@@ -1025,7 +1050,9 @@ async def _process_audio(
             # A stop sent between two polls can be overtaken by this error; the stop
             # reply promised a cancellation. The user may also have deleted the message
             stopped = queue_entry.cancel_event.is_set()
-            await status.finish(tt.cancelled(display_name) if stopped else tt.damaged_audio(display_name))
+            await status.finish(
+                tt.cancelled(display_name, lang) if stopped else tt.damaged_audio(display_name, lang)
+            )
         except Exception:
             pass
 
@@ -1034,7 +1061,7 @@ async def _process_audio(
         try:
             # Error details stay in the server log, so internal paths and the like do not
             # leak to users
-            user_msg = tt.failed(display_name)
+            user_msg = tt.failed(display_name, lang)
             if status is not None:
                 await status.finish(user_msg)
             else:
@@ -1090,7 +1117,7 @@ async def handle_audio(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     audio = update.message.audio
 
     if audio.file_name and not is_supported_audio(audio.file_name):
-        await update.message.reply_text(tt.UNSUPPORTED_FILE["zh"])
+        await update.message.reply_text(tt.UNSUPPORTED_FILE[_user_lang(update.effective_user)])
         return
 
     logger.info(
@@ -1112,17 +1139,17 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     doc = update.message.document
 
     if not doc.file_name:
-        await update.message.reply_text(tt.UNKNOWN_FILE_TYPE["zh"])
+        await update.message.reply_text(tt.UNKNOWN_FILE_TYPE[_user_lang(update.effective_user)])
         return
 
     # An animation (GIF) also sets document, often as .mp4; it keeps the old reply, not the video path
     if update.message.animation:
-        await update.message.reply_text(tt.UNSUPPORTED_FILE["zh"])
+        await update.message.reply_text(tt.UNSUPPORTED_FILE[_user_lang(update.effective_user)])
         return
 
     video = is_video_file(doc.file_name)
     if not video and not is_supported_audio(doc.file_name):
-        await update.message.reply_text(tt.UNSUPPORTED_FILE["zh"])
+        await update.message.reply_text(tt.UNSUPPORTED_FILE[_user_lang(update.effective_user)])
         return
 
     logger.info(

@@ -73,6 +73,12 @@ def _format_time(seconds: float) -> str:
     return f"{minutes:02d}:{secs:02d}"
 
 
+# Fixed text after the time range on the transcript line that marks a span of audio that
+# could not be read. The bot looks for it to show English users an English marker, so
+# changing it means releasing the bot and the GPU container together
+DAMAGE_MARK = "（這段聲音損壞，無法辨識）"
+
+
 def format_gap(gap: tuple[float, float]) -> tuple[str, str]:
     """
     Start and end of an unreadable span as users see them: whole seconds, the start
@@ -111,7 +117,7 @@ def _format_transcript_with_timestamps(
 
     def gap_line(gap) -> str:
         start, end = format_gap(gap)
-        return f"[{start} - {end}]（這段聲音損壞，無法辨識）"
+        return f"[{start} - {end}]{DAMAGE_MARK}"
 
     pending_gaps = list(gaps or [])
     result_parts = []
