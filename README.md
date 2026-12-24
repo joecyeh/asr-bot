@@ -52,7 +52,7 @@ only step 2 differs between the two.
 - **Vocal enhancement (optional)**: Demucs estimates the vocal stem, then mixes it with the original signal (80% vocals + 20% original by default) to reduce separation artifacts
 - **VAD pre-processing**: Silero VAD finds speech once, and MOSS windows the file at its silences
 - **Robustness**: repetitive-hallucination filtering, falling back to the original audio when vocal enhancement removes most of the speech, retrying a window that runs out of GPU memory at half the size, and lifecycle-based temporary-file cleanup
-- **Telegram Bot**: audio and video input (including iPhone .mov), optional self-hosted Bot API, user whitelist, FIFO processing queue, a progress list of the steps, `/status` with the current step and the GPU doing the work, and transcript delivery as `.txt` files with duration and processing-time statistics
+- **Telegram Bot**: audio and video input (including iPhone .mov), optional self-hosted Bot API, user whitelist, an interface in Traditional Chinese or English that each user picks for themselves, FIFO processing queue, a progress list of the steps, `/status` with the current step and the GPU doing the work, and transcript delivery as `.txt` files with duration and processing-time statistics
 
 ---
 
@@ -316,6 +316,7 @@ time: their polling loops will compete for updates.
 | `/help` | Usage instructions |
 | `/status` | Current file and step, queue, model, and the GPU and RAM of the machine doing the transcription |
 | `/stop` | Stop a transcription (buttons, or `/stop all`) |
+| `/language` | Switch the interface between Traditional Chinese and English, for yourself only |
 
 ### Self-hosted Telegram Bot API
 
@@ -460,7 +461,8 @@ pull request. GPU
 behaviour (decode speed, VRAM, multi-file residency) is covered by the tools in
 [`scripts/`](scripts/README.md).
 
-The Telegram interface is in Traditional Chinese on purpose; code comments,
+The Telegram interface comes in Traditional Chinese and English, with both
+wordings of each message side by side in `src/telegram_text.py`; code comments,
 docstrings and logs are in English.
 
 ### Development process
@@ -536,7 +538,8 @@ behaviour is clear.
 
 Not in the repository: `envs/` (the model environments, weights and caches of
 local GPU mode, also used by the benchmark tools), `data/` (your recordings, transcripts and benchmark
-output) and `.env`. `.gitignore` also excludes every audio and video format and `transcript*.txt`
+output), `user_languages.json` (the interface language each user chose) and `.env`.
+`.gitignore` also excludes every audio and video format and `transcript*.txt`
 so a private recording or video cannot be committed by accident.
 
 ---

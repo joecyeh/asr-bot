@@ -26,7 +26,7 @@
 - **人聲增強（可選）**：Demucs 估計 vocal stem，再與原音混合，以降低人聲分離造成的失真；預設為 80% vocals + 20% original
 - **VAD 前處理**：Silero VAD 只跑一次，MOSS 依其中的靜音切窗
 - **穩健性**：重複幻覺過濾、人聲增強把大部分語音濾掉時改用原音、視窗 GPU 記憶體不足時減半重試，以及依生命週期清除暫存檔
-- **Telegram Bot**：收音檔或影片（含 iPhone .mov）、可選自架 Bot API、使用者白名單、FIFO 轉錄佇列、逐步顯示的進度清單、`/status` 顯示目前步驟與負責轉錄的 GPU 狀態，以及附音檔時長與處理時間的 `.txt` 逐字稿
+- **Telegram Bot**：收音檔或影片（含 iPhone .mov）、可選自架 Bot API、使用者白名單、介面可切換繁體中文與英文（每個人各自選）、FIFO 轉錄佇列、逐步顯示的進度清單、`/status` 顯示目前步驟與負責轉錄的 GPU 狀態，以及附音檔時長與處理時間的 `.txt` 逐字稿
 
 ---
 
@@ -234,6 +234,7 @@ docker compose -f docker-compose.yml -f docker-compose.local-gpu.yml up -d --bui
 | `/help` | 使用說明 |
 | `/status` | 目前檔案與步驟、佇列、模型，以及負責轉錄那台電腦的 GPU 與 RAM |
 | `/stop` | 停止轉錄（按鈕，或 `/stop all` 停止全部） |
+| `/language` | 切換介面語言（繁體中文、English），只改自己的 |
 
 ### 自架 Telegram Bot API
 
@@ -329,7 +330,8 @@ uv pip install --python .venv/bin/python pytest==9.2.0
 上每次推送到 `main` 和每個 PR 都會跑。GPU 相關行為（解碼速度、VRAM、多檔常駐）由
 [`scripts/`](scripts/README.md) 的工具量測。
 
-Telegram 介面刻意使用繁體中文；程式的註解、docstring 與日誌則用英文。
+Telegram 介面有繁體中文與英文兩份，每則訊息的兩種文字並排放在 `src/telegram_text.py`；
+程式的註解、docstring 與日誌用英文。
 
 ### 開發方式
 
@@ -399,7 +401,8 @@ flowchart TD
 ```
 
 不在版控內：`envs/`（本機 GPU 模式的模型環境、權重與快取，基準測試工具也會用到）、`data/`（你的錄音、
-逐字稿與基準輸出）與 `.env`。`.gitignore` 另外排除所有音訊與影片格式與 `逐字稿*.txt`，
+逐字稿與基準輸出）、`user_languages.json`（每個人選的介面語言）與 `.env`。
+`.gitignore` 另外排除所有音訊與影片格式與 `逐字稿*.txt`，
 避免私人錄音、錄影被誤 commit。
 
 ---

@@ -8,6 +8,13 @@ after a full-width space, then a blank line and "label：value" details; a tip g
 the last line. Icons mark only results and warnings, at the start of the line: ✅ on
 the completion title, ❌ on the failure titles, ⚠️ on the warning titles and on the
 damage notice that ends a completion message.
+
+Every text comes in Traditional Chinese ("zh") and English ("en"), side by side: a
+function takes lang ("zh" when left out) and a fixed text is a dict keyed by language.
+The layout code is one and the same for both. English keeps the full-width space after
+a title and after a step name, and writes details as "Label: value" with half-width
+punctuation and k/n. The steps go by their Chinese names in here, which is what the
+pipeline reports, and only their shown names are English.
 """
 
 import math
